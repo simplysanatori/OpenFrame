@@ -158,11 +158,21 @@ void halo_loading_screen_progress(float progress, char const *caption)
 	if (strncmp(caption, loading_screen_caption, sizeof(loading_screen_caption) - 1))
 	{
 		int width = 0, height = 0;
-		/* (in the menus' font, Cyborg Interface Gothic, its capitals ten of
-		the 480 lines tall, set at LOADING_PRESENTATION_CAPTION_SCALE times
-		their size: the presenter draws it at the screen's pixels) */
-		unsigned char *coverage = caption[0] ? text_hires_line("ui\\large_ui", caption,
-			10.0f * LOADING_PRESENTATION_CAPTION_SCALE, &width, &height) : NULL;
+		char capitals[sizeof(loading_screen_caption)];
+		unsigned char *coverage;
+		size_t index;
+
+		/* (lettered as the words over it are, "LOADING...": in capitals, in
+		the menus' titles' face, OpenCE, the words' own (the menus' heading
+		font, pc\heading), its capitals 15 of the 480 lines tall, theirs 22,
+		set at LOADING_PRESENTATION_CAPTION_SCALE times their size: the
+		presenter draws it at the screen's pixels, lit as the words are) */
+		snprintf(capitals, sizeof(capitals), "%s", caption);
+		for (index = 0; capitals[index]; index++)
+			if (capitals[index] >= 'a' && capitals[index] <= 'z')
+				capitals[index] = (char)(capitals[index] - 'a' + 'A');
+		coverage = capitals[0] ? text_hires_line("pc\\heading", capitals,
+			15.0f * LOADING_PRESENTATION_CAPTION_SCALE, &width, &height) : NULL;
 
 		snprintf(loading_screen_caption, sizeof(loading_screen_caption), "%s", caption);
 		xgpu_backend_loading_caption(coverage, (unsigned long)width, (unsigned long)height);
@@ -519,7 +529,7 @@ static void assets_check(void)
 		return;
 	snprintf(message, sizeof(message),
 		"The game's own files are incomplete: %s.\n\nIt holds the menus, the high-res HUD and the text. "
-		"Reinstall or update OpenH1 so that the " EMBEDDED_ASSETS_FILE " that came with this version is "
+		"Reinstall or update GOAT H1 so that the " EMBEDDED_ASSETS_FILE " that came with this version is "
 		"beside it.", problem);
 	platform_log("assets: %s: quitting", problem);
 	if (!quiet)
@@ -1534,6 +1544,13 @@ int platform_audio_devices(int recording, char (*names)[PLATFORM_AUDIO_DEVICE_NA
 
 	if (maximum < 1 || !platform_sdl_initialize())
 		return 0;
+	/* (debug.audio_device_name's, first: a long name's menus tested) */
+	{
+		const char *fake = config_string("debug.audio_device_name");
+
+		if (fake && fake[0] && !strchr(fake, '|') && strlen(fake) < PLATFORM_AUDIO_DEVICE_NAME_SIZE)
+			snprintf(names[count++], PLATFORM_AUDIO_DEVICE_NAME_SIZE, "%s", fake);
+	}
 	devices = recording ? SDL_GetAudioRecordingDevices(&device_count) : SDL_GetAudioPlaybackDevices(&device_count);
 	for (index = 0; devices && index < device_count && count < maximum; index++)
 	{
@@ -3505,6 +3522,18 @@ void platform_pump_events(void)
 #endif
 	static int null_renderer = -1;
 
+	{
+		static BOOL trace_at_exit;
+
+		/* (debug.input_trace: and as the game ends, a game without a window
+		too) */
+		if (!trace_at_exit)
+		{
+			trace_at_exit = TRUE;
+			if (config_boolean("debug.input_trace"))
+				atexit(input_trace_at_exit);
+		}
+	}
 	if (!platform_window)
 	{
 		if (null_renderer < 0)
@@ -3532,17 +3561,6 @@ void platform_pump_events(void)
 #ifndef HALO_ANDROID
 	test_menu_mouse();
 #endif
-	{
-		static BOOL trace_at_exit;
-
-		/* (debug.input_trace: and as the game ends) */
-		if (!trace_at_exit)
-		{
-			trace_at_exit = TRUE;
-			if (config_boolean("debug.input_trace"))
-				atexit(input_trace_at_exit);
-		}
-	}
 	pthread_mutex_lock(&input_lock);
 #ifndef HALO_ANDROID
 	/* (the scoreboard closed, or no longer offering it: the pointer goes) */

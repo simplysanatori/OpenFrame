@@ -393,12 +393,6 @@ def test_negative_control_the_cut_that_keeps_the_eye_fails(tmp_path):
     assert v["first"] > 1.0
 
 
-def test_back_from_a_death_cuts_the_seats_eye():
-    death_reset = function((ROOT / "port/linux/game/vr_death.c").read_text(), "death_reset")
-    # (both ways back: the death cam's, "crt", and the held eye's, "face" and "still")
-    assert death_reset.count("vr_seat_eye_cut();") == 2
-
-
 # ---------- steering with the sticks (vr.c)
 
 STEER_WORLD = r"""

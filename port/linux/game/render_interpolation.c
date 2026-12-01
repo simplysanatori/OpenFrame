@@ -137,6 +137,7 @@ the frame takes its view.
 #include "sim_rate.h"
 #include "demo.h"
 #include "network_standard.h"
+#include "vehicle_riding.h" /* port: port/linux/game/vehicle_riding.c */
 
 /* port/linux/src/port_config.c */
 int config_boolean(const char *name);
@@ -552,6 +553,23 @@ static struct interpolated_camera interpolated_cameras[MAXIMUM_LOCAL_PLAYERS];
 static struct newest_vehicle newest_vehicles[MAXIMUM_LOCAL_PLAYERS];
 /* ... and its last steps */
 static struct newest_history newest_histories[MAXIMUM_LOCAL_PLAYERS];
+/* each local player's view on foot drawn from its newest step
+(render_interpolation_newest_camera): that step's place and motion, carried
+on until the next, and the difference blended away where the next met it */
+static struct newest_camera_blend
+{
+	boolean valid;
+	long unit_index;
+	long step;
+	double frame_time;
+	real_point3d position;
+	real_vector3d velocity;
+	/* (and how fast the step before it went: a turn through standing still
+	is not a start from it) */
+	real speed_earlier;
+	real_vector3d blend;
+	real blend_age;
+} newest_camera_blends[MAXIMUM_LOCAL_PLAYERS];
 static struct interpolated_first_person interpolated_first_person[MAXIMUM_LOCAL_PLAYERS];
 /* an object to be drawn from a place of this tick's choosing rather than
 from where it was the tick before (render_interpolation_object_from) */
@@ -1258,6 +1276,7 @@ void render_interpolation_reset(void)
 	/* (and nothing of the last map's to glide from, or carry on) */
 	memset(newest_vehicles, 0, sizeof(newest_vehicles));
 	memset(newest_histories, 0, sizeof(newest_histories));
+	memset(newest_camera_blends, 0, sizeof(newest_camera_blends));
 	/* (the particles held back and the ghosts are the last map's) */
 	later_particle_count = 0;
 	for (index = 0; index < MAXIMUM_GHOSTS; index++)
@@ -3094,6 +3113,22 @@ static struct observer_result const *render_interpolation_direct_camera(
 		angles.pitch = PIN(angles.pitch + pitch, control->pitch_minimum, control->pitch_maximum);
 	}
 	player_aiming_vector_from_facing(local_player_get_player_index(local_player_index), &direct->forward, &angles);
+	/* (a dead player's unit keeps its last turn: its ticks no longer reset it) */
+	{
+		long unit_index = player_control_get_unit_index(local_player_index);
+
+		if (unit_index != NONE && !TEST_FLAG(object_get(unit_index)->object.damage_flags, _object_dead_bit))
+		{
+			/* (the facing holds this tick's whole turn by the vehicle the
+			player stands on, which is drawn only part of the way into the
+			tick; vehicle_riding.c) */
+			real kept_dyaw = vehicle_riding_kept_dyaw(local_player_index);
+
+			/* (no turn kept: the rotation by zero is skipped, for the frame's camera only) */
+			if (kept_dyaw != 0.f)
+				vehicle_riding_turn_vector(&direct->forward, -(1.0f - render_interpolation_fraction())*kept_dyaw);
+		}
+	}
 	observer_up_from_forward(&direct->forward, &direct->up);
 	return direct;
 }
@@ -3149,7 +3184,89 @@ step, and its eye by its crouch's change
 (bipeds.c's biped_eye_rise_ahead), so that it moves every frame at 30 as at
 60. The first-person weapon, posed from it, goes with it (render_interpolation_
 first_person). What the netcode glides (correction) is kept. Everything else
-is drawn as before. */
+is drawn as before.
+
+Carried on by its velocity, the view meets the next step short of or past
+where that step leaves it whenever the step changed the velocity: at 30 (a
+Legacy game) a strafe's turn, the player speeding up or slowing a tick at a
+time, put the view past the next step and back every tick, the view stepping
+back and on about a hundredth of a world unit at 30 Hz while the player
+turned (an A-D strafe stuttered). As the local player's vehicle is
+(render_interpolation_newest_blend), the difference is blended away over a
+tick from where the view was drawn (newest_camera_blend), but not from
+standing (a start is drawn at once; a strafe's turn passes through it) nor
+one larger than the steps' acceleration could misjudge (a teleport, a respawn, a correction, which glides
+as before); across only, so that a jump, a landing and a fall show at once. */
+static real newest_blend_left(real age);
+
+static void newest_camera_blend(
+	short local_player_index,
+	long unit_index,
+	real_point3d const *position,
+	real_vector3d const *velocity,
+	real since,
+	real_vector3d *left)
+{
+	struct newest_camera_blend *blend = &newest_camera_blends[local_player_index];
+	double frame_time = (double)interpolation_tick + (double)interpolation_fraction;
+	long step = interpolation_tick * interpolation_substep_count + sim_substep_next();
+	real remaining;
+
+	if (!blend->valid || blend->unit_index != unit_index || !(frame_time >= blend->frame_time) ||
+		frame_time - blend->frame_time > NEWEST_HISTORY_GAP || step < blend->step)
+	{
+		blend->blend = *global_zero_vector3d;
+		blend->blend_age = NEWEST_BLEND_TIME;
+	}
+	else
+	{
+		blend->blend_age += (real)(frame_time - blend->frame_time);
+		if (step != blend->step)
+		{
+			/* (the step before carried on to now, with what was left of its blend, against the new step) */
+			real since_before = since + (real)(step - blend->step) / (real)interpolation_substep_count;
+			real before_left = newest_blend_left(blend->blend_age);
+			real_vector3d difference;
+			real speed_before = (real)sqrt(blend->velocity.i * blend->velocity.i +
+				blend->velocity.j * blend->velocity.j);
+			real most = NEWEST_ACCELERATION_MAXIMUM * since_before;
+
+			difference.i = blend->position.x + blend->velocity.i * since_before + blend->blend.i * before_left -
+				(position->x + velocity->i * since);
+			difference.j = blend->position.y + blend->velocity.j * since_before + blend->blend.j * before_left -
+				(position->y + velocity->j * since);
+			/* (across only: a jump's start, a landing and a fall are drawn at once, as before) */
+			difference.k = 0.0f;
+			/* (so written that a difference not a number is none) */
+			if ((speed_before >= NEWEST_STANDING || blend->speed_earlier >= NEWEST_STANDING) &&
+				difference.i * difference.i + difference.j * difference.j <= most * most)
+			{
+				blend->blend = difference;
+			}
+			else
+			{
+				blend->blend = *global_zero_vector3d;
+			}
+			blend->blend_age = 0.0f;
+		}
+	}
+	remaining = newest_blend_left(blend->blend_age);
+	left->i = blend->blend.i * remaining;
+	left->j = blend->blend.j * remaining;
+	left->k = blend->blend.k * remaining;
+	if (!blend->valid || blend->step != step || blend->unit_index != unit_index)
+	{
+		blend->speed_earlier = blend->valid && blend->unit_index == unit_index ? (real)sqrt(
+			blend->velocity.i * blend->velocity.i + blend->velocity.j * blend->velocity.j) : 0.0f;
+		blend->position = *position;
+		blend->velocity = *velocity;
+	}
+	blend->valid = TRUE;
+	blend->unit_index = unit_index;
+	blend->step = step;
+	blend->frame_time = frame_time;
+}
+
 static void render_interpolation_newest_camera(
 	short local_player_index,
 	struct observer_result const *observer,
@@ -3176,9 +3293,20 @@ static void render_interpolation_newest_camera(
 	if (velocity.i * velocity.i + velocity.j * velocity.j + velocity.k * velocity.k <=
 		CAMERA_CUT_DISTANCE * CAMERA_CUT_DISTANCE)
 	{
+		real_vector3d left;
+
 		drawn->position.x += velocity.i * since;
 		drawn->position.y += velocity.j * since;
 		drawn->position.z += velocity.k * since;
+		/* (from where the view was drawn as the step came) */
+		newest_camera_blend(local_player_index, unit_index, &observer->position, &velocity, since, &left);
+		drawn->position.x += left.i;
+		drawn->position.y += left.j;
+		drawn->position.z += left.k;
+	}
+	else
+	{
+		newest_camera_blends[local_player_index].valid = FALSE;
 	}
 	/* (and its eye on with its crouch, which goes down or up a step at a
 	time as the unit's place does) */
@@ -4981,6 +5109,42 @@ real render_interpolation_first_person_phase(short local_player_index)
 	if (game_time_get_paused())
 		return 0.0f;
 	phase = (double)game_time_get() + (double)interpolation_fraction - first_person_updated_time;
+	return phase < 0.0 ? 0.0f : phase > 1.0 ? 1.0f : (real)phase;
+}
+
+/* A Spartan link feed's first-person weapon (spartan_link.c; its slot's
+animations are first_person_weapons.c's feeds', advanced with the players'):
+sampled at the frame's time as the player's own view drawn from the newest
+step is, so that it moves every frame however seldom the feed is drawn (one
+feed a frame, in turn), which a blend between the poses drawn at the last
+two ticks (render_interpolation_first_person) could not: a feed drawn every
+other frame or less has none at the tick before. Its world is drawn between
+the ticks, a tick behind the weapon, which is posed at the feed's camera
+and so moves with nothing of the world's. -1 with the frames' interpolation
+off, drawn by the tick as before */
+real render_interpolation_first_person_feed_phase(void)
+{
+	double phase;
+
+	if (!interpolation_rendering)
+		return -1.0f;
+	if (game_time_get_paused())
+		return 0.0f;
+	phase = (double)game_time_get() + (double)interpolation_fraction - first_person_updated_time;
+	return phase < 0.0 ? 0.0f : phase > 1.0 ? 1.0f : (real)phase;
+}
+
+/* The phase (render_interpolation_first_person_phase) of the step running
+now, at its end, where the frames after it go on from: a state's change made
+in it (a shot of a sub-step, a message of the tick's own work) is blended
+from the pose there (first_person_weapons.c). The tick's own work before its
+fast phase ends with its first sub-step, as the first-person weapons'
+update in it does: 1 before that update, 0 after it */
+real render_interpolation_first_person_step_phase(void)
+{
+	real end = sim_substep_in_macro_step() ? 1.0f / (real)sim_substep_count() : sim_substep_end_fraction();
+	double phase = (double)game_time_get() + (double)end - first_person_updated_time;
+
 	return phase < 0.0 ? 0.0f : phase > 1.0 ? 1.0f : (real)phase;
 }
 

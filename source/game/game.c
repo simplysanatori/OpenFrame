@@ -159,6 +159,7 @@ struct game_options;
 #include "items/projectiles.h"
 #include "main/main.h"
 #include "menu_pictures.h" /* port: port/linux/game/menu_pictures_render.c */
+#include "vehicle_hijack.h" /* port: port/linux/game/vehicle_hijack.c */
 #include "main/console.h"
 #include "math/real_math.h"
 #include "memory/data.h"
@@ -185,7 +186,9 @@ struct game_options;
 #include "structures/structures.h"
 #include "units/units.h"
 #include "units/vehicles.h"
+#include "units/bipeds.h" /* port: bipeds_riding_latch */
 #include "network_coop.h" /* port: port/linux/game/network_coop.c */
+#include "mcc_loading.h" /* port: port/linux/game/mcc_loading.c */
 #ifdef HALO_PROFILE
 #include "profile_console.h" /* port: port/linux/game/profile_console.c */
 #endif
@@ -442,6 +445,12 @@ static void game_tick_macro_step(
 	if (!(network_game_distributed_client() && network_coop_active()))
 		profile_scope(game_tick_hs_section, hs_update();)
 	profile_scope(game_tick_recorded_animations_section, recorded_animations_update();)
+	/* port: the vehicle hijacks under way (port/linux/game/vehicle_hijack.c):
+	the vault's place, the blow, the throw and the seat taken, before the
+	objects' update poses the units there (and their nodes are kept for the
+	frames between the ticks: render_interpolation.c) and the tick's
+	sub-steps move them on, as any unit's movement */
+	vehicle_hijack_tick();
 	profile_scope(game_tick_objects_section, objects_update();)
 
 	return;
@@ -522,6 +531,11 @@ void game_initial_pulse(
 	void)
 {
 	struct data_iterator iterator;
+
+	/* port: the map's declared value before scripts run; a load must not read
+	it again (vehicle_riding.c) */
+	vehicle_riding_map_start();
+	bipeds_riding_latch();
 
 	data_iterator_new(&iterator, player_data);
 	while (data_iterator_next(&iterator))
@@ -730,12 +744,14 @@ boolean game_load(
 		game_options_verify(options));
 
 	random_seed_debug_log(TRUE);
+	mcc_loading_begin(options->map_name); /* port: no-op for Xbox/CE loads */
 	csmemcpy(&game_globals->options, options, sizeof(*options));
 	if (scenario_load(options->map_name))
 	{
 		game_globals->map_loaded = TRUE;
 	}
 
+	mcc_loading_end(game_globals->map_loaded); /* port: includes failed MCC loads */
 	return game_globals->map_loaded;
 }
 
@@ -811,6 +827,8 @@ void game_initialize_for_new_map(
 	hs_initialize_for_new_map();
 	recorded_animations_initialize_for_new_map();
 	cheats_initialize_for_new_map();
+	/* port: no hijack under way (port/linux/game/vehicle_hijack.c) */
+	vehicle_hijack_reset();
 
 	game_globals->active = TRUE;
 	halo_load_trace("objects.begin", NULL); /* port: loading measurement */

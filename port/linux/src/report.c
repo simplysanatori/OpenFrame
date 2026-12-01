@@ -1279,7 +1279,7 @@ void report_where_text(const struct report_where *where, char *text, size_t size
 	{
 		WHERE_PRINT("- Network: %s, ", where->network == 1 ? "hosting" : "joined");
 		if (where->rate > 0)
-			WHERE_PRINT("OpenH1 %ld Tick", where->rate);
+			WHERE_PRINT("GOAT H1 %ld Tick", where->rate);
 		else
 			WHERE_PRINT("Legacy");
 		WHERE_PRINT(", %d player%s", where->players, where->players == 1 ? "" : "s");

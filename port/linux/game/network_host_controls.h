@@ -20,6 +20,10 @@ enum
 	_host_controls_ban,
 	_host_controls_move_team,
 	_host_controls_mute,
+	/* (network co-op: the player brought beside the host's, the host's
+	player to them: network_host_controls_teleport) */
+	_host_controls_bring,
+	_host_controls_go_to,
 	NUMBER_OF_HOST_CONTROLS_ACTIONS
 };
 
@@ -133,6 +137,11 @@ struct host_controls_player_view
 	(network_host_controls_team_moves_for) */
 	boolean teams;
 	boolean team_moves;
+	/* a network co-op game, and whether the host may bring the player to
+	its own and go to them (players.c's players_coop_host_can_teleport) */
+	boolean coop;
+	boolean bring;
+	boolean go_to;
 };
 
 /* whose pause menu it is, for its rows */
@@ -150,6 +159,10 @@ struct host_controls_pause_view
 	/* the menus have Host Controls' and Basic Training's screens */
 	boolean host_controls_screen;
 	boolean training_screen;
+	/* the pause is this machine's first local player's (split screen's
+	player 1: network_host_controls_local_player), whose alone the host's
+	rows are */
+	boolean first_player;
 };
 
 /* what a game is, for moving its players between teams */
@@ -215,6 +228,11 @@ short network_host_controls_maximum_step(short const *values, short count, short
 boolean network_host_controls_ban_parse(char const *line, struct host_controls_ban *ban);
 /* the rows the pause menu gets (_host_controls_pause_*: a bit each) */
 unsigned long network_host_controls_pause_rows_for(struct host_controls_pause_view const *view);
+/* whether a screen's local player (NONE: a screen of no one player's, as
+the lobby's) has this machine's host's controls, the first of its local
+players (NONE: none, as in the menus) being the host's: in split screen,
+player 1 alone */
+boolean network_host_controls_local_player_for(short local_player_index, short first_local_player_index);
 /* BOTS stepped (no wrapping round): no fewer than none, no more than
 BOTS_MAXIMUM or than the game holds (most_players) beside its players; the
 count left once the host takes out a bot of those playing (one fewer than
@@ -246,6 +264,10 @@ boolean network_host_controls_same_player(struct host_controls_player const *pla
 /* whether this machine hosts a network game under way, or is in its lobby
 (Host Controls is its, its pause menu's, the lobby's and the scoreboard's) */
 boolean network_host_controls_available(void);
+/* ... whether the local player's screens (its pause menu, its scoreboard)
+offer the host's controls, this machine's or its admin's: its first local
+player's alone (network_host_controls_local_player_for) */
+boolean network_host_controls_local_player(short local_player_index);
 /* ... in the lobby (its players those of the game's record) */
 boolean network_host_controls_in_lobby(void);
 /* the game's players (but those who quit), their count */
@@ -262,6 +284,12 @@ game's OpenH1 machines alone hear it (network_host_controls_team_moves) */
 boolean network_host_controls_move_team(long player_index);
 /* whether teams may move in this game */
 boolean network_host_controls_team_moves(void);
+/* (the co-op host) the player brought beside the host's player (go_to
+FALSE), or the host's player to them (TRUE), as a BSP switch moves the
+players (players.c's players_coop_host_teleport); the player's machine
+told, an OpenH1 one (_distributed_message_host_teleport): the brought
+player turned the host's way and both told on their screens */
+boolean network_host_controls_teleport(long player_index, boolean go_to);
 
 /* (the host) the players' own team changes in the lobby refused (but the
 host machine's) */

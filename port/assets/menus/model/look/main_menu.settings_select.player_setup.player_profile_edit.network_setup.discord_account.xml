@@ -3,10 +3,11 @@
 <model>
 	<look name="main_menu/settings_select/player_setup/player_profile_edit/network_setup/discord_account/discord_account_screen" picture="main_menu/parts/background_tall">
 		<at widget="main_menu/settings_select/player_setup/player_profile_edit/network_setup/discord_account/header_discord_account" x="0" y="0"/>
+		<at widget="main_menu/settings/profile" x="0" y="0"/>
 		<at widget="main_menu/settings_select/player_setup/player_profile_edit/network_setup/discord_account/options_menu" x="0" y="0"/>
 	</look>
 	<look name="main_menu/settings_select/player_setup/player_profile_edit/network_setup/discord_account/header_discord_account" type="text" box="24 0 616 40" wide="-106 0" past="-143 0">
-		<text font="heading" color="#FF2995FD" at="0 9" string_list="main_menu/settings/tall_titles" index="15" scale="1.4 1.4"/>
+		<text font="heading" color="#FF2995FD" at="0 9" string_list="main_menu/settings/tall_titles" index="18" scale="1.4 1.4"/>
 	</look>
 	<look name="main_menu/settings_select/player_setup/player_profile_edit/network_setup/discord_account/options_menu" type="column_list">
 		<at widget="main_menu/settings_select/player_setup/player_profile_edit/network_setup/discord_account/section_0" x="28" y="50"/>
@@ -21,7 +22,7 @@
 		<at widget="main_menu/settings_select/player_setup/player_profile_edit/network_setup/discord_account/op_link_share" x="28" y="278"/>
 		<at widget="main_menu/settings_select/player_setup/player_profile_edit/network_setup/discord_account/button_bar" x="0" y="448"/>
 	</look>
-	<look name="main_menu/settings_select/player_setup/player_profile_edit/network_setup/discord_account/button_bar" role="buttons" type="column_list" box="0 0 640 28">
+	<look name="main_menu/settings_select/player_setup/player_profile_edit/network_setup/discord_account/button_bar" role="buttons" type="column_list" box="0 0 640 28" place="foot">
 		<at widget="main_menu/settings_select/player_setup/player_profile_edit/network_setup/discord_account/button_defaults" x="24" y="1"/>
 		<at widget="main_menu/settings_select/player_setup/player_profile_edit/network_setup/discord_account/button_ok" x="358" y="1"/>
 		<at widget="main_menu/settings_select/player_setup/player_profile_edit/network_setup/discord_account/button_cancel" x="488" y="1"/>

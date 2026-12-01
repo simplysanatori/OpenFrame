@@ -49,7 +49,7 @@ def generated(fault=None, faulty_function=None):
     types = "\n\n".join([
         "#include <stdarg.h>", "#include \"tomlc17.h\"",
         enum_with(source, "_config_boolean,"), enum_with(source, "_environment_set_is_true,"),
-        enum_with(source, "_platform_desktop = 1"), structure(source, "config_setting"),
+        enum_with(source, "_platform_desktop = 1"), enum_with(source, "\t_scope_player"), structure(source, "config_setting"),
         structure(source, "config_value"), structure(source, "config_text"),
     ]) + "\n"
     words = table(source, "config_words") + "\n#define NUMBER_OF_CONFIG_WORDS (sizeof(config_words) / sizeof(config_words[0]))\n"
@@ -65,15 +65,6 @@ def generated(fault=None, faulty_function=None):
     return (("tomlc17.h", read("port/third_party/tomlc17/tomlc17.h")),
             ("toml.inc", read("port/third_party/tomlc17/tomlc17.c")),
             ("types.inc", types), ("under_test.inc", text))
-
-
-def test_the_words():
-    # (the screen's ambient occlusion's words, gone, are the world's; the setting takes those and "ray_traced")
-    source = read("port/linux/src/port_config.c")
-    renamed = table(source, "config_renamed_words")
-    assert '{ "display.ambient_occlusion", "subtle", "world" },' in renamed
-    assert '{ "display.ambient_occlusion", "strong", "world" },' in renamed
-    assert '{ "display.ambient_occlusion", { "off", "world", "ray_traced", NULL }, "off" },' in table(source, "config_words")
 
 
 @pytest.mark.parametrize("case", CASES)

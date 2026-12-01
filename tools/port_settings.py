@@ -635,6 +635,11 @@ SETTINGS_PANEL_X, SETTINGS_PANEL_WIDTH, SETTINGS_PANEL_BOTTOM = 388, 224, 400
 # (its words SETTINGS_PANEL_INSET in from its sides)
 SETTINGS_PANEL_INSET = 12
 SETTINGS_PANEL_WORDS = SETTINGS_PANEL_WIDTH - 2 * SETTINGS_PANEL_INSET
+# (the room under the panel's name and value for their lines past the first,
+# wrapped: the name's one more of small_ui's 20, the value's six more of
+# large_ui's 26, a device's longest name; menu_functions.c's
+# SETTINGS_PANEL_NAME_LINES, _VALUE_LINES)
+SETTINGS_PANEL_NAME_MORE, SETTINGS_PANEL_VALUE_MORE = 1 * 20, 6 * 26
 # the footer's band (bitmaps/gradient's line, at 409, over Defaults, OK and
 # Cancel): a page's rows, packed for any platform, end above it
 # (test_port_settings.py's test_settings_rows_fit). The list does not scroll
@@ -688,6 +693,9 @@ SETTINGS_STILL_RADIUS, SETTINGS_STILL_RIM = 4.75, 1.5
 SETTINGS_PICTURE_RIM = "#2995ff"
 SETTINGS_BLUE = "#FF2896FF"
 SETTINGS_DIM = "#FF6F9CD0"
+# the profile Settings edits, in its title's band: its words' box, at the band's right (as the hand-written
+# screens' <header detail=>: menu_screen_tall.inc's TALL_DETAIL_X and _Y)
+SETTINGS_PROFILE_X, SETTINGS_PROFILE_Y, SETTINGS_PROFILE_WIDTH = 372, 11, 240
 SETTINGS = "main_menu/settings"
 SETTINGS_TITLE = f"{SETTINGS}/header_settings"
 # (Settings' tabs' prompts, its own: _settings_shared)
@@ -795,9 +803,15 @@ SEGMENT_NOT = {"display.vrr", "display.resolution", "display.window_size", "disp
 #   at 16:9 and wider, in between on a screen between them (menu_tags.c's pc_menu_text_scale); laid out in its
 #   font and drawn larger by the high-res text's distance fields (rasterizer_text_set_scale), about its box's
 #   middle
+# - on a touchscreen, the footer raised TALL_FOOT_LIFT (tall_foot): its line (TALL_BACKGROUND's _touch picture), what
+#   is placed in its band (flagged foot) and the panels that reach down to it (flagged above_foot, the lift shorter,
+#   their pictures' _touch), so that its prompts' words clear a phone's safe area at the screen's foot
 # Settings' tabs and pages are laid out in it (SETTINGS_TALL); another screen opts in by writing its widgets in
 # it too (tall_widgets).
 TALL_BAND, TALL_FOOTER = 40, 37
+# (the footer's prompts' words end 11 units above the screen's foot, a phone's safe area there 25.6: menu_tags.c's
+# TALL_FOOT_LIFT, menu_layout.c's MENU_LAYOUT_PHONE_FOOT)
+TALL_FOOT_LIFT = 16
 TALL_BACKGROUND = "main_menu/parts/background_tall"
 TALL_TITLE_SCALE = 1.4
 # (the words of the titles that are the PC version's pictures, not TITLES')
@@ -810,6 +824,40 @@ PAST_HALF = PAST_EXTRA // 2
 def past(dx: float = 0, dw: float = 0):
     """a widget's past attribute: moved dx, dw wider, on a 21:9 screen past 16:9 (None: neither)"""
     return f"{round(dx)} {round(dw)}" if round(dx) or round(dw) else None
+
+
+def touch_picture(name: str) -> str:
+    """the picture a look's picture is on a touchscreen, where the menus have it (menu_tags.c's look_make): the
+    tall layout's drawn for its footer's lift"""
+    return f"{name}_touch"
+
+
+def _flagged(element, flag: str) -> None:
+    flags = (element.get("flags") or "").split()
+    if flag not in flags:
+        element.set("flags", " ".join([*flags, flag]))
+
+
+def tall_foot(widgets: dict) -> None:
+    """the tall layout's footer raised on a touchscreen (TALL_FOOT_LIFT), in widgets (<widget> elements by name, all
+    in the tall layout): the bars placed in its band (a list placed at or below its line, 480 - TALL_FOOTER: not
+    the rows the engine lays out past it, scrolled) flagged foot, moved up by the lift there (and what is in it: menu_tags.c's ui_widget_port_foot_offset); a panel that reaches
+    down to its line (its foot within the lift above it) flagged above_foot, the lift shorter there, its picture's
+    _touch (tall_foot_pictures)"""
+    line = 480 - TALL_FOOTER
+    for element in widgets.values():
+        for child in element.iter("child"):
+            if int(child.get("y", 0)) >= line and child.get("widget") in widgets and \
+                    widgets[child.get("widget")].get("type") == "column_list":
+                _flagged(widgets[child.get("widget")], "foot")
+    for element in widgets.values():
+        if element.get("bitmap") and int(element.get("height", 480)) >= TALL_PANEL_LEAST and \
+                line - TALL_FOOT_LIFT < int(element.get("top", 0)) + int(element.get("height", 480)) <= line:
+            _flagged(element, "above_foot")
+
+
+# (a panel, not a row: tall_foot's above_foot)
+TALL_PANEL_LEAST = 100
 
 
 def tall_title(name: str, strings: str, index: int) -> list:
@@ -886,6 +934,11 @@ SETTINGS_PAST_VALUES = SETTINGS_PAST_ROWS - SETTINGS_PAST_LABELS
 DISPLAY_MODES = [("FULLSCREEN", "fullscreen"), ("BORDERLESS", "borderless"), ("WINDOWED", "windowed")]
 # input.left_stick_dead_zone's and right's: the game's own (-1), or a part of
 # the stick's travel
+# Modern aim's acceleration zone (input.aim_style "modern"): its angle from
+# side to side, in degrees, and the push that starts it, in percent of the
+# stick's travel (-1 the game's own)
+MODERN_AIM_ANGLES = [(str(degrees), str(degrees)) for degrees in range(0, 46, 5)]
+MODERN_AIM_THRESHOLDS = [("DEFAULT", "-1")] + [(f"{percent}%", str(percent)) for percent in range(50, 101, 5)]
 STICK_DEAD_ZONES = [("DEFAULT (27%)", "-1")] + [(f"{percent}%", str(percent)) for percent in range(0, 51, 5)]
 # display.fov's stops: the game's own (0), or degrees; any of 20 to 160
 # typed, above 150 drawn only with Panini Projection on (panini_projection.h's
@@ -986,17 +1039,30 @@ CONTROL_COMMAND_ROWS = {f"command_{n}" for n in range(1, CONTROL_ROWS + 1)}
 # (an action's row: its name, then its two bindings' columns, to the row's end)
 CONTROL_BINDINGS_X, CONTROL_BINDING_WIDTH = (136, 240), 104
 STREAMER = ("interface_settings/streamer_mode", "streamer_mode_screen")
+# (Audio's voice chat, a page of its own)
+VOICE_CHAT = ("audio_settings/voice_chat", "voice_chat_screen")
 # (Online's Discord account: port/linux/src/player_link.c)
 DISCORD_ACCOUNT = ("network_setup/discord_account", "discord_account_screen")
 # (the server browsers' Filters, which their FILTERS opens too: menu_functions.c's
 # browser_filters_read; its title the PC version's Filters')
 BROWSER_FILTERS = ("network_setup/browser_filters", "browser_filters_screen")
+# Mods' MCC PACKAGES (port/linux/game/mcc_maps.c): the MCC maps installed,
+# their campaign missions and collections; its MCC DOWNLOADS opens the copies
+# received from hosts (_mcc_downloads), and a host's MCC map asks before it
+# downloads (_mcc_download, which mcc_share.c opens by its name)
+MCC_PACKAGES = ("network_setup/mcc_packages", "mcc_packages_screen")
+# Button Remapping's CONTROLLER BUTTONS (port/linux/game/controller_glyphs.c,
+# hud_hires_tags.c): the HUD's buttons drawn as the controller playing has
+# them, Xbox, PlayStation or Switch, in the style chosen for each
+CONTROLLER_BUTTONS = ("gamepad_setup/button_remapping/controller_buttons", "controller_buttons_screen")
+MCC_DOWNLOADS = f"{PE}/network_setup/mcc_downloads"
+MCC_DOWNLOAD = f"{PE}/network_setup/mcc_download"
 BROWSER_FILTERS_TITLE = "main_menu/multiplayer_type_select/join_game/filters/header_filters"
 BROWSER_PINGS = [("ANY", "0")] + [(f"UNDER {ms} MS", str(ms)) for ms in (300, 250, 150, 100, 50)]
 # the Filters page's TICK RATE and GAME TYPE (network.browser_tick and
 # network.browser_game_type: menu_functions.c's browser_tick_words and
 # browser_type_words, in their order)
-BROWSER_TICKS = [("ANY", "any"), ("OPENH1 30", "30"), ("OPENH1 60", "60"), ("OPENH1 120", "120"),
+BROWSER_TICKS = [("ANY", "any"), ("GOAT H1 30", "30"), ("GOAT H1 60", "60"), ("GOAT H1 120", "120"),
                  ("LEGACY", "legacy")]
 BROWSER_GAME_TYPES = [("ANY", "any"), ("SLAYER", "slayer"), ("TEAM SLAYER", "team_slayer"),
                       ("CAPTURE THE FLAG", "ctf"), ("ODDBALL", "oddball"), ("KING OF THE HILL", "king"),
@@ -1144,6 +1210,24 @@ PAGES = {
             ("MUSIC VOLUME", "audio.music_volume", VOLUMES, "The music's volume.", None),
             ("EFFECTS VOLUME", "audio.effects_volume", VOLUMES,
              "Every other sound: weapons, vehicles, the world and the characters' speech.", None),
+            (SECTION, "MULTIPLAYER"),
+            # (voice chat: this machine's own, port/linux/game/network_voice.c)
+            ("VOICE CHAT ›", None, _page_screen(*VOICE_CHAT),
+             "Talking to the other players in network games, your microphone and their voices' volume.", None,
+             "voice_chat_settings"),
+            # (port/linux/game/hit_sounds.c, and the host's rule for its
+            # games: network_standard.c's network_standard_hit_sounds_allowed)
+            ("HIT SOUNDS", "audio.hit_sounds", ON_OFF,
+             "A short beep each time you damage another player, as the host dealt it. A host may forbid them in "
+             "its games.|The beep is a placeholder for now.", None),
+            ("ALLOW HIT SOUNDS", "network.allow_hit_sounds", YES_NO,
+             "In the games you host, whether the players may hear their hit sounds. A Legacy game's players "
+             "cannot be told.", None),
+        ],
+    },
+    VOICE_CHAT[0]: {
+        "screen": VOICE_CHAT[1], "title": "VOICE CHAT",
+        "rows": [
             # voice chat: this machine's own (port/linux/game/network_voice.c)
             (SECTION, "VOICE CHAT"),
             ("VOICE CHAT", "audio.voice_chat",
@@ -1250,12 +1334,17 @@ PAGES = {
             ("WEAPON PICKUP", "game.auto_pickup", [("HOLD (XBOX)", "false"), ("WALK OVER (CE)", "true")],
              "Multiplayer, with a weapon slot empty: Hold picks up a weapon as you hold the action button, as on "
              "the Xbox; Walk Over as you walk over it, as in Custom Edition. Online: the host's choice.", None),
+            # (port/linux/game/vehicle_hijack.c: a network game's host's,
+            # network_standard.c's network_standard_vehicle_hijack)
+            ("VEHICLE HIJACKING", "game.vehicle_hijack", ON_OFF,
+             "Hold the action button beside an enemy's Ghost, Warthog or landed Banshee to throw the rider out "
+             "and take it. Online: the host's choice.", None),
             # (port/linux/game/map_share.c: this machine's part in another's
             # game)
             (SECTION, "MAP SHARING"),
             ("DOWNLOAD MAPS", "network.map_download", ON_OFF,
-             "Joining a game on a Custom Edition map you do not have downloads it from the players, if they "
-             "share it.", "desktop android"),
+             "Joining a game on a map you do not have downloads it, if it is shared: a Custom Edition map from "
+             "the players, an MCC map from the host, after asking.", "desktop android"),
             ("HELP SEND MAPS", "network.map_seed", ON_OFF,
              "In another player's game, sends its map to the players who join without it, as a torrent's peers "
              "do.", "desktop android"),
@@ -1353,8 +1442,8 @@ PAGES = {
              "GitHub issue filled in with it: say what happened, drag in the report's file, submit. F8 does the "
              "same in a game, its screenshot that moment.", None, "report", "port settings report"),
             (SECTION, "ABOUT"),
-            ("OPENH1", None, None,
-             "Halo: Combat Evolved, the Xbox game, on this computer, played from your own copy of its maps. OpenH1 "
+            ("GOAT H1", None, None,
+             "Halo: Combat Evolved, the Xbox game, on this computer, played from your own copy of its maps. GOAT H1 "
              "is a free fan project.", None, "about"),
         ],
     },
@@ -1371,6 +1460,11 @@ PAGES = {
             ("MODS FOLDER", None, None,
              "Each mod is a folder in the mods folder, beside the maps folder, with its mod.toml and its tags. "
              "Mods are turned on and off from the main menu's Settings, not in a game.", None, "mods_folder"),
+            # (Online's MAP SHARING has no room for it: MCC_PACKAGES)
+            (SECTION, "MASTER CHIEF COLLECTION"),
+            ("MCC PACKAGES ›", None, _page_screen(*MCC_PACKAGES),
+             "The Master Chief Collection's maps: finding them, their campaign missions and collections, and "
+             "the copies downloaded from hosts.", None),
         ],
     },
     # ---- the pages the rows open
@@ -1438,7 +1532,7 @@ PAGES = {
             ("TICK RATE", "game.sim_rate", [("ORIGINAL (30)", "30"), ("60", "60"), ("120", "120")],
              "How often the world updates each second, in games on this device (campaign, split screen, bots). "
              "60 and 120 respond faster and take more of the processor. Online games play at their host's tick "
-             "rate: an OpenH1 game's (OpenH1 60 Tick), a Legacy game's 30.", None),
+             "rate: a GOAT H1 game's (GOAT H1 60 Tick), a Legacy game's 30.", None),
             # (game.enhanced_animations: the preset's, Classic's off, as the
             # Xbox played; a network game's turning is its host's:
             # network_standard_turns_with_aim)
@@ -1655,7 +1749,8 @@ PAGES = {
             ("INVERT TURNING", "input.invert_look_horizontal", YES_NO,
              "Pushing the right stick right turns the view left. For every controller on this device.", None),
             ("GYRO & FLICK STICK ›", None, _page_screen(*GYRO),
-             "Aim by turning a controller that has a gyroscope, and the right stick as a flick stick.", None),
+             "Aim by turning a controller that has a gyroscope; the right stick's aim style (Classic or "
+             "Modern), and the right stick as a flick stick.", None),
             ("INVERT FLIGHT", "profile.flight_inversion", YES_NO,
              "Flying vehicles pitch as aircraft do: pushing up flies down.", None),
             ("AUTO-CENTER LOOK", "profile.autocenter", YES_NO, "Levels the view while you walk.", None),
@@ -1698,6 +1793,11 @@ PAGES = {
             # (an action's: its name, button and words controller_remap_menu.inl's)
             *[("", None, None, "", None, f"pad_{n}", "port controller bind", REMAP_HANDLERS)
               for n in range(1, REMAP_ROWS + 1)],
+            # (the Controller page has no room for it: CONTROLLER_BUTTONS)
+            (SECTION, "BUTTON PICTURES"),
+            ("CONTROLLER BUTTONS ›", None, _page_screen(*CONTROLLER_BUTTONS),
+             "The HUD's buttons drawn as your controller has them, Xbox, PlayStation or Switch, and the style "
+             "of each.", None),
         ],
     },
     KEY_BINDINGS[0]: {
@@ -1734,7 +1834,7 @@ PAGES = {
             (SECTION, "GYRO AIMING"),
             ("GYRO", None, None,
              "Whether a controller with a gyroscope is connected: a DualSense, a DualShock 4, a Switch Pro "
-             "Controller or Joy-Cons, a Steam Deck.|With Steam Input, turn it off for OpenH1.", None, "gyro_found"),
+             "Controller or Joy-Cons, a Steam Deck.|With Steam Input, turn it off for GOAT H1.", None, "gyro_found"),
             ("GYRO AIMING", "input.gyro_aim",
              [("OFF", "off"), ("ALWAYS ON", "on"), ("HOLD TO AIM", "hold"), ("HOLD TO PAUSE", "pause"),
               ("THUMB ON STICK", "touch")],
@@ -1762,6 +1862,16 @@ PAGES = {
              "for a second and a half.|It also does so whenever it is held still.", None,
              "gyro_calibrate", "port settings gyro calibrate"),
             (SECTION, "RIGHT STICK"),
+            ("AIM STYLE", "input.aim_style", [("CLASSIC", "classic"), ("MODERN", "modern")],
+             "Classic aims as the original: a diagonal turns faster, and can speed up the turn as a full push "
+             "does. Modern aims as MCC's: the same speed whichever way you push, and only a push straight to the "
+             "side speeds up the turn.|The mouse and touch controls are not changed.", None),
+            ("ACCELERATION ANGLE", "input.modern_aim_acceleration_angle", MODERN_AIM_ANGLES,
+             "Modern aim: how far from straight to the side, in degrees, a full push still speeds up the turn. "
+             "Lower keeps more diagonals from speeding it up.", None),
+            ("ACCELERATION START", "input.modern_aim_acceleration_threshold", MODERN_AIM_THRESHOLDS,
+             "Modern aim: how far you push the stick before the turn speeds up. Default is the game's own, as "
+             "Classic's.", None),
             ("FLICK STICK", "input.flick_stick", ON_OFF,
              "Point the right stick and you turn at once to face that way: right, a quarter turn; down, about "
              "face. Turn it round its rim and you turn with it. Aim up and down with the gyro.|With the default "
@@ -1839,11 +1949,52 @@ PAGES = {
              "network game's, a dedicated server's, one still being timed.", None),
             (SECTION, "GAME"),
             ("TICK RATE", "network.browser_tick", BROWSER_TICKS,
-             "Lists only the games of this tick rate.|OpenH1 games play at 30, 60 or 120 ticks a second; Legacy "
+             "Lists only the games of this tick rate.|GOAT H1 games play at 30, 60 or 120 ticks a second; Legacy "
              "games are OpenCE's netcode.", None),
             ("GAME TYPE", "network.browser_game_type", BROWSER_GAME_TYPES,
              "Lists only the games of this type.|Slayer is free for all; SWAT, Infection and Gun Game are "
-             "OpenCE's. Pro 2v2 is PRO 2V2's games.", None),
+             "GOAT H1's. Pro 2v2 is PRO 2V2's games.", None),
+        ],
+    },
+    CONTROLLER_BUTTONS[0]: {
+        "screen": CONTROLLER_BUTTONS[1], "title": "CONTROLLER BUTTONS",
+        "rows": [
+            (SECTION, "DETECTION"),
+            ("AUTO DETECTION", "input.auto_button_detection", ON_OFF,
+             "Draws the HUD's buttons as the controller you play with has them: Xbox, PlayStation or Switch, in "
+             "the styles below. Off: Interface's BUTTON STYLE for every controller.|Needs HIGH-RES HUD.", None),
+            (SECTION, "STYLES"),
+            ("XBOX", "display.hud_button_style_xbox",
+             [("CLASSIC", "classic"), ("GEMS", "gems"), ("DARK GEMS", "menu_gems"), ("MODERN", "xbox_modern")],
+             "An Xbox controller's buttons. Modern: today's Xbox controller's.", None),
+            ("PLAYSTATION", "display.hud_button_style_ps",
+             [("CLASSIC", "ps_classic"), ("GEMS", "ps_gems"), ("DARK GEMS", "ps_dark_gems"), ("MODERN", "ps_modern")],
+             "A PlayStation controller's buttons.", None),
+            ("SWITCH", "display.hud_button_style_switch",
+             [("CLASSIC", "switch_classic"), ("GEMS", "switch_gems"), ("MODERN", "switch_modern")],
+             "A Switch controller's buttons.", None),
+            ("BUMPERS", "display.hud_bumper_style", [("ORIGINAL XBOX", "original"), ("MODERN XBOX", "modern")],
+             "The Xbox's bumpers as the original controller's black and white buttons, or as LB and RB.", None),
+        ],
+    },
+    MCC_PACKAGES[0]: {
+        "screen": MCC_PACKAGES[1], "title": "MCC PACKAGES",
+        "rows": [
+            # (port/linux/src/steam_workshop.c and port/linux/game/mcc_maps.c)
+            (SECTION, "MCC MAPS"),
+            ("STEAM DISCOVERY", "game.workshop_maps", ON_OFF,
+             "Finds the Halo CE Workshop maps Steam has installed on this computer. The MCC packages in the "
+             "game's own folder come first.", "desktop"),
+            ("CAMPAIGN MISSIONS", "game.mcc_campaigns", ON_OFF,
+             "Uses a package's campaign details for its missions' order and progress. Online, the host chooses "
+             "the next map.", None),
+            ("COLLECTION FOLDERS", "game.mcc_collections", ON_OFF,
+             "Groups the installed MCC packages into folders, by the collection list the game comes with. Works "
+             "without Steam.", None),
+            (SECTION, "DOWNLOADED"),
+            ("MCC DOWNLOADS ›", None, f"{MCC_DOWNLOADS}/screen",
+             "The MCC maps downloaded from hosts: their space, and removing them. The original packages and "
+             "saved games are kept.", None),
         ],
     },
     DISCORD_ACCOUNT[0]: {
@@ -1964,6 +2115,8 @@ SETTINGS_SEARCH_WORDS = {
     "crosshair": ["lowered_reticle", "lowered_reticle_amount"],
     "viewmodel": ["viewmodel_visible", "viewmodel_fov", "weapon_position"],
     "gun": ["viewmodel_visible", "viewmodel_fov", "weapon_position"],
+    "aim": ["aim_style", "modern_aim_acceleration_angle", "modern_aim_acceleration_threshold"],
+    "acceleration": ["aim_style", "modern_aim_acceleration_angle", "modern_aim_acceleration_threshold"],
     "deadzone": ["stick_dead_zones", "left_stick_dead_zone", "right_stick_dead_zone"],
     "rumble": ["vibration"],
     "keybinds": ["key_bindings"], "keys": ["key_bindings"],
@@ -2246,6 +2399,8 @@ def option_row_heights() -> list:
     """the rows' heights the screens have (their pictures': parts_pictures)"""
     pitches = {OPTION_ROW_PITCH, SERVER_SETTINGS_SPACING, SETUP_OPTION_PITCH}
     pitches |= {spec.get("spacing", OPTION_ROW_PITCH) for spec in [*SCREENS.values(), *VR_SCREENS.values()]}
+    # (co-op's options' screens and map sharing's, fitted: _server_settings)
+    pitches |= {setup_option_pitch(rows, True) for _, _, _, rows in [*COOP_SETUP_SCREENS, MAP_SHARE_SETUP]}
     return sorted({option_row_height(pitch) for pitch in pitches})
 
 
@@ -2535,6 +2690,9 @@ SETTINGS_ROW_ENABLED = {
     # while it is on)
     "vrr": "!vrr_system",
     "vrr_cap_margin": "vrr=on+!vrr_system vrr=auto+vrr_found+!vrr_system",
+    # (Modern aim's tunables only while it aims: input.aim_style)
+    "modern_aim_acceleration_angle": "aim_style=modern",
+    "modern_aim_acceleration_threshold": "aim_style=modern",
 }
 
 
@@ -2803,6 +2961,8 @@ def _settings_page(folder: str, page: dict, g: SettingsLayout = SETTINGS_CLASSIC
                       # (the search, the menu engine's: SETTINGS_SEARCH)
                       '<on event="y" run="port settings search"/>',
                       f'<child widget="{header}"/>',
+                      # (the profile it edits, at the title's right: SETTINGS_PROFILE)
+                      f'<child widget="{SETTINGS}/profile"/>',
                       *([f'<child widget="{SETTINGS_TAB_PROMPTS}/tab_prompt_previous" x="{WIDE_MARGIN}" '
                          f'y="{g.tabs_top}"/>',
                          f'<child widget="{SETTINGS_TAB_PROMPTS}/tab_prompt_next" '
@@ -2902,6 +3062,15 @@ def _settings_shared(g: SettingsLayout = SETTINGS_CLASSIC) -> list:
     else:
         lines = _widget(SETTINGS_TITLE, [("controller", 1), ("left", 35), ("top", 11), ("width", 605), ("height", 59),
                                          ("bitmap", SETTINGS_TITLE), ("wide", WIDE_LEFT)], [])
+    # the profile Settings edits, at the right of its title's band, as Select Profile's band has player 1's
+    # (menu_functions.c's settings_profile_text: PROFILE: and its name; a split screen game's player's,
+    # PLAYER 2 and its name), past 16:9 at the screen's right as the title is at its left
+    lines += _settings_text(f"{SETTINGS}/profile", [("left", SETTINGS_PROFILE_X), ("top", SETTINGS_PROFILE_Y),
+                                                    ("width", SETTINGS_PROFILE_WIDTH), ("height", 18),
+                                                    ("color", SETTINGS_DIM), ("align", "right"),
+                                                    ("text_flags", "no_focus_test"), ("wide", WIDE_RIGHT),
+                                                    ("past", gp(PAST_HALF))],
+                            ['<data input="port settings profile"/>'])
     for kind, top in (("tab", g.tab_top), ("page", g.page_top)):
         # (menu_functions.c's settings_panel_show fills it in, and shows the
         # Quality row's pictures)
@@ -2934,9 +3103,15 @@ def _settings_shared(g: SettingsLayout = SETTINGS_CLASSIC) -> list:
     # (the words' box as tall as the panel's room for them: settings_panel_show
     # cuts them to it)
     text_height = 220 if g is SETTINGS_CLASSIC else g.panel_bottom - g.tab_top - 52 - 6
-    lines += _settings_text(f"{SETTINGS}/panel_name", [("width", SETTINGS_PANEL_WORDS), ("height", 18), ("color", SETTINGS_DIM),
+    # (the name and the value wrapped, as many lines as settings_panel_show
+    # gives them, SETTINGS_PANEL_NAME_LINES and _VALUE_LINES: a long device's
+    # name whole, issue 899; the value SETTINGS_PANEL_VALUE_UNDER_NAME under
+    # the name)
+    lines += _settings_text(f"{SETTINGS}/panel_name", [("width", SETTINGS_PANEL_WORDS),
+                                                      ("height", 18 + SETTINGS_PANEL_NAME_MORE), ("color", SETTINGS_DIM),
                                                       ("wide", grown), ("past", grown_past)])
-    lines += _settings_text(f"{SETTINGS}/panel_value", [("width", SETTINGS_PANEL_WORDS), ("height", 24), ("font", "ui\\large_ui"),
+    lines += _settings_text(f"{SETTINGS}/panel_value", [("width", SETTINGS_PANEL_WORDS),
+                                                       ("height", 24 + SETTINGS_PANEL_VALUE_MORE), ("font", "ui\\large_ui"),
                                                        ("color", "#FFFFFFFF"), ("wide", grown), ("past", grown_past)])
     lines += _settings_text(f"{SETTINGS}/panel_text", [("width", SETTINGS_PANEL_WORDS), ("height", text_height), ("color", SETTINGS_BLUE),
                                                       ("wide", grown), ("past", grown_past)])
@@ -3136,8 +3311,15 @@ def tall_widgets() -> list:
     lines = []
     for folder, page in PAGES.items():
         lines += _settings_page(folder, page, SETTINGS_TALL)
-    return lines + _settings_shared(SETTINGS_TALL) + _settings_search(SETTINGS_TALL) + _browser_tall_widgets() + \
-        _missions_tall_widgets()
+    # (Settings' footer raised on a touchscreen: tall_foot)
+    root = ElementTree.fromstring("<menus>" + "\n".join(lines + _settings_shared(SETTINGS_TALL) +
+                                                       _settings_search(SETTINGS_TALL)) + "</menus>")
+    tall_foot({element.get("name"): element for element in root.iter("widget")})
+    settings = []
+    for element in root:
+        element.tail = None
+        settings.append(ElementTree.tostring(element, encoding="unicode"))
+    return settings + _browser_tall_widgets() + _missions_tall_widgets()
 
 
 def settings_files() -> dict:
@@ -3150,9 +3332,73 @@ def settings_files() -> dict:
     files[SETTINGS.replace("/", ".") + ".xml"] = _settings_shared()
     files[SETTINGS_SEARCH.replace("/", ".") + ".xml"] = _settings_search()
     files[f"{PE}/vr_setup".replace("/", ".") + ".xml"] += _vr_item()
+    files[MCC_DOWNLOADS.replace("/", ".") + ".xml"] = _mcc_downloads()
+    files[MCC_DOWNLOAD.replace("/", ".") + ".xml"] = _mcc_download()
     return {name: ['<?xml version="1.0" encoding="UTF-8"?>',
                    "<!-- The port's settings screen, in the PC version's style (tools/port_settings.py) -->",
                    "<menus>", *lines, "</menus>", ""] for name, lines in files.items()}
+
+
+def _mcc_screen(base: str, title: str, text: str, handlers: list, rows: list) -> list:
+    """an MCC screen of words and a column of choices (MCC DOWNLOADS, a host's
+    MCC map's question): its title, its words (the game's, its input text
+    each frame, wrapped to the box), and its choices (name, words, what A
+    does, place), each a row of the menus' lists; menu_functions.c's "port
+    mcc ... update" shows those that can be chosen and puts the focus on one,
+    by its place among the list's children (the words first)"""
+    children = [f'<child widget="{base}/description" x="40" y="80"/>'] + \
+        [f'<child widget="{base}/{name}" x="{x}" y="{y}"/>' for name, _, _, (x, y) in rows] + \
+        [f'<child widget="{base}/title" x="40" y="24"/>']
+    lines = _widget(f"{base}/screen", [("type", "column_list"), ("width", 640), ("height", 480),
+                                       ("bitmap", "bitmaps/gradient"),
+                                       ("flags", "pass_unhandled_to_focused_child up_down_tabs_children")],
+                    handlers + children)
+    lines += _widget(f"{base}/title", [("type", "text"), ("width", 560), ("height", 40), ("text", title),
+                                       ("font", "ui\\large_ui"), ("color", "#FFFFFFFF"),
+                                       ("text_flags", "no_focus_test")], [])
+    lines += _widget(f"{base}/description", [("type", "text"), ("controller", 1), ("width", 560), ("height", 200),
+                                             ("font", "ui\\small_ui"), ("color", "#FFFFFFFF")],
+                     [f'<data input="{text}"/>'])
+    for name, words, handler, _ in rows:
+        lines += _widget(f"{base}/{name}", [("type", "text"), ("width", 250), ("height", 28),
+                                            ("bitmap", "bitmaps/list_item_bkd"), ("text", words or None),
+                                            ("font", "ui\\large_ui"), ("color", SETTINGS_BLUE), ("align", "center"),
+                                            ("text_y", 4)],
+                         [f'<on event="a" {handler}/>', f'<on event="start" {handler}/>',
+                          '<on event="left_mouse" run="mouse emit accept event"/>'])
+    return lines
+
+
+def _mcc_download() -> list:
+    """a host's MCC map this machine does not have (mcc_share.c opens it by its
+    name, over the game's join, which goes on behind it): what it is and its
+    size, DOWNLOAD FROM HOST, OPEN IN STEAM (its Workshop page, where Steam
+    is), OPEN IN BROWSER, and CANCEL (and B)"""
+    return _mcc_screen(MCC_DOWNLOAD, "MCC MAP DOWNLOAD", "port mcc share text",
+                       ['<on event="b" run="port mcc share cancel"/>',
+                        '<on event="back" run="port mcc share cancel"/>',
+                        '<on event="deleted" run="port mcc share closed"/>',
+                        '<data input="port mcc share update"/>'],
+                       [("download", "DOWNLOAD FROM HOST", 'run="port mcc share download"', (195, 300)),
+                        ("workshop", "OPEN IN STEAM", 'run="port mcc share workshop"', (195, 334)),
+                        ("browser", "OPEN IN BROWSER", 'run="port mcc share browser"', (195, 368)),
+                        ("cancel", "CANCEL", 'run="port mcc share cancel"', (195, 402))])
+
+
+def _mcc_downloads() -> list:
+    """Online's MCC PACKAGES' MCC DOWNLOADS: the MCC maps downloaded from
+    hosts, one at a time (its name, its size and the space they all take),
+    PREVIOUS and NEXT through them, REMOVE SELECTED (asking again first: its
+    words are menu_functions.c's, which a text of its own would take the
+    place of each frame), and BACK (and B)"""
+    return _mcc_screen(MCC_DOWNLOADS, "MCC DOWNLOADS", "port mcc downloads text",
+                       ['<on event="created" run="port mcc downloads open"/>',
+                        '<on event="b" back="true"/>', '<on event="back" back="true"/>',
+                        '<data input="port mcc downloads update"/>'],
+                       [("previous", "PREVIOUS", 'run="port mcc downloads previous"', (60, 300)),
+                        ("next", "NEXT", 'run="port mcc downloads next"', (330, 300)),
+                        ("remove", None, 'run="port mcc downloads remove"', (195, 340)),
+                        ("back", "BACK", 'back="true"', (195, 390))])
 
 
 def replaced(folder: str) -> bool:
@@ -3178,11 +3424,12 @@ def _svg(width: int, height: int, body: list) -> str:
                       f'viewBox="0 0 {width} {height}">', *body, "</svg>", ""])
 
 
-def tall_background_svg() -> str:
+def tall_background_svg(footer_height: int = TALL_FOOTER) -> str:
     """the tall layout's background (TALL_BACKGROUND), as bitmaps/gradient is drawn (4 wide, repeated across;
     its 512 rows the screen's 480 and room under them): the slim header's band, dark, its line under it, the
-    gradient's body to the footer's line, and the footer's band, as bitmaps/gradient's are"""
-    footer = 480 - TALL_FOOTER
+    gradient's body to the footer's line, and the footer's band, as bitmaps/gradient's are (footer_height: the
+    footer's, its touch picture's raised by TALL_FOOT_LIFT)"""
+    footer = 480 - footer_height
     return "\n".join([
         '<svg xmlns="http://www.w3.org/2000/svg" width="4" height="512" viewBox="0 0 4 512">', "<defs>",
         f'<linearGradient id="g0" gradientUnits="userSpaceOnUse" x1="0" y1="{TALL_BAND + 1}" x2="0" y2="{footer}">',
@@ -3275,10 +3522,13 @@ def settings_pictures() -> list:
                                                        "#2299ff", 2)]), SEGMENT_LEAST, tall_segment)]),
     ]
     for kind, top in (("tab", tall.tab_top), ("page", tall.page_top)):
-        height = tall.panel_bottom - top
-        pictures.append((tall.panel_picture.format(kind=kind), [(_svg(SETTINGS_PANEL_WIDTH, height, [
-            _rounded(SETTINGS_PANEL_WIDTH, height, 1, 9.5, "#000e23", 0.88, "#2995ff", 2)]),
-            SETTINGS_PANEL_WIDTH, height)]))
+        # (and on a touchscreen the footer's lift shorter: tall_foot)
+        for name, height in ((tall.panel_picture.format(kind=kind), tall.panel_bottom - top),
+                             (touch_picture(tall.panel_picture.format(kind=kind)),
+                              tall.panel_bottom - top - TALL_FOOT_LIFT)):
+            pictures.append((name, [(_svg(SETTINGS_PANEL_WIDTH, height, [
+                _rounded(SETTINGS_PANEL_WIDTH, height, 1, 9.5, "#000e23", 0.88, "#2995ff", 2)]),
+                SETTINGS_PANEL_WIDTH, height)]))
     pictures.append((f"{SETTINGS}/still_frame", [
         (_svg(still_w, still_h, [_rounded(still_w, still_h, rim / 2, radius - rim / 2, stroke="#1d4f8a",
                                           stroke_width=rim)]), still_w, still_h),
@@ -3364,6 +3614,10 @@ PLAYER_OPTIONS_ROWS = ['number_of_lives', 'maximum_health', 'shields', 'respawn_
 # GUN TURRETS and CUSTOM (menu_functions.c's VEHICLE_PRESET_PC), and its help
 # among the sets' (its rows' values' in turn: gametype_option_help)
 VEHICLE_EDIT = "main_menu/settings_select/multiplayer_setup/vehicle_options_edit"
+# the gametype's VEHICLE RIDING (vehicle_riding.c), a row of the vehicle
+# options (_vehicle_options_extras), and its help (its values' in turn:
+# gametype_option_help)
+VEHICLE_RIDING_HELP = "Players standing on a vehicle are carried by it.\\nOff: as the original game, riders slide off."
 AIM_ASSIST_HELP = [
     "Players keep their current mouse aim assist setting.",
     "Disable mouse aim assist for mouse/keyboard players.\\nController and touch aim assist are unchanged.",
@@ -3419,6 +3673,10 @@ OPENCE_ROWS = [
         "A melee kill takes the victim back a weapon."]),
 ]
 OPENCE_ITEM = f"{PLAYLIST_EDIT}/playlist_edit_opence_item"
+# the game's name, as players read it (#1031), and the editor's row and
+# header for these rules (its widgets keep their opence_ names)
+GOAT_H1 = "GOAT H1"
+OPENCE_OPTIONS = f"{GOAT_H1} OPTIONS"
 
 # Capture the Flag's KILLS SCORE and KILLS PER CAPTURE (game_engine_ctf.c)
 # and King of the Hill's MULTI-HILL (game_engine_king.c), OpenCE's (#467):
@@ -3459,10 +3717,10 @@ GAMETYPE_RULES_EXTRAS = {
 GAMETYPE_RULES_STEP = 30
 
 STRING_INSERTS = {
-    # (the gametype editor's OPENCE OPTIONS' words, after the PC version's:
+    # (the gametype editor's GOAT H1 OPTIONS' words, after the PC version's:
     # menu_functions.c's playlist_edit_description)
     f"{PLAYLIST_EDIT}/playlist_edit_list_extended_dsc_text": [(8, [
-        "Choose the rules of OpenCE's\\ngametypes: SWAT, Infection,\\nGun Game and Hardcore.\\nThis gametype:"])],
+        f"Choose the rules of {GOAT_H1}'s\\ngametypes: SWAT, Infection,\\nGun Game and Hardcore.\\nThis gametype:"])],
     f"{PLAYER_EDIT}/player_options_labels": [(8, ["AIM ASSIST:", "SHIELD EFFECTS:"])],
     f"{PLAYER_EDIT}/cap_player_options": [(28, AIM_ASSIST_HELP + SHIELD_EFFECTS_HELP)],
     # (Teamplay Options' voice chat and vote kick rows, after its own:
@@ -3477,9 +3735,10 @@ STRING_INSERTS = {
                                                                for text in helps])]
        for folder, screen in GAMETYPE_RULES_EXTRAS.items()},
     f"{VEHICLE_EDIT}/var_vehicle_set": [(8, ["PC"])],
+    f"{VEHICLE_EDIT}/vehicle_options_labels": [(9, ["VEHICLE RIDING:"])],
     f"{VEHICLE_EDIT}/cap_vehicle_options": [(17, [
         "Every vehicle the map places will spawn, as in\\nHalo PC.",
-    ])],
+    ]), (7, [VEHICLE_RIDING_HELP] * 2)],
     f"{SLAYER_EDIT}/cap_slayer": [(11, [
         "Seventy-five kills to win. Settle in for a long\\nfight.",
         "A hundred kills to win. Made for big games.",
@@ -3523,8 +3782,9 @@ STRING_OVERRIDES.update({
         "Play Slayer against computer\\nplayers, alone or with\\nfriends on this screen.",
         "Make your own gametypes:\\nthe rules, weapons and\\nvehicles, kept for next time.",
     ],
-    # (and the port's OPENCE: OpenCE's gametypes, port/linux/game/game_modes.c)
-    "main_menu/gametype_select/var_gametype_banks": ["STANDARD", "OPENCE", "CUSTOM"],
+    # (and the port's own gametypes, port/linux/game/game_modes.c, by the
+    # game's name: GOAT_H1)
+    "main_menu/gametype_select/var_gametype_banks": ["STANDARD", GOAT_H1, "CUSTOM"],
     # (the PC's weapon sets, then the Xbox's NO GRENADES: menu_functions.c's
     # gametype_options maps them to the engine's)
     "main_menu/settings_select/multiplayer_setup/item_options_edit/item_options_labels": ["INFINITE GRENADES:", "WEAPON SET:", "VEHICLE SET:", "STARTING EQUIPMENT:",
@@ -3649,7 +3909,11 @@ WIDGET_PATCHES = {
     # reopen the main menu when it closes the last screen, as the lobby does.
     f"{MT}/connected/connected_map_select_wrapper": {"set": {
         "flags": "pass_unhandled_to_focused_child pause_game main_menu_if_no_history tag_controller_index force_handle_mouse",
-    }},
+    }, "handlers": [
+        # (B goes up out of an MCC collection's folder first: menu_functions.c's mcc_host_back)
+        '<on event="b" run="port mcc host folder back"/>',
+        '<on event="back" run="port mcc host folder back"/>',
+    ]},
     # (CAMPAIGN opens the port's Campaign menu, CONTINUE, CHOOSE MISSION and
     # CO-OP, and a new profile's campaign its difficulties, of the first
     # mission: _campaign_menu, _difficulties)
@@ -3677,6 +3941,9 @@ WIDGET_PATCHES = {
     # (Quit's game data input notes the main menu shown, over which the
     # update question opens: _update)
     "main_menu/main_menu_item_quit_game": {"inputs": ["port update question"]},
+    # (the gametype's VEHICLE RIDING, under RESPAWN TIME: _vehicle_options_extras)
+    f"{VEHICLE_EDIT}/vehicle_options_menu": {"insert_before": {
+        f"{VEHICLE_EDIT}/op_team": [f'<child widget="{VEHICLE_EDIT}/op_vehicle_riding" x="54" y="100"/>']}},
     f"{PLAYER_EDIT}/player_options_menu": {"insert_before": {
         f"{PLAYER_EDIT}/player_button_bar": [
             f'<child widget="{PLAYER_EDIT}/op_aim_assist" x="54" y="289"/>',
@@ -3688,6 +3955,25 @@ WIDGET_PATCHES = {
     f"{PLAYLIST_EDIT}/edit_playlist_select_list": {
         "insert_before": {f"{PLAYLIST_EDIT}/playlist_edit_button_bar": [f'<child widget="{OPENCE_ITEM}"/>']},
         "inputs": ["port playlist edit desc"]},
+    # (the gametype editor left with changes not saved: B, Back and CANCEL ask
+    # first, the hand-written question, screens/save_changes.xml; with
+    # nothing changed they go back as before: menu_functions.c's
+    # edit_leave_ask)
+    f"{PLAYLIST_EDIT}/gametype_edit_screen": {"handlers": [
+        '<on event="created" run="close if not editing profile"/>',
+        '<on event="b back" run="port edit leave" open="screens/save_changes"/>']},
+    # (Step 1's BACK: the gametype's type's words and picture, not the PC
+    # version's SAVE CHANGES question's: gametype_select_description)
+    f"{PLAYLIST_EDIT}/game_type_select/gametype_select_list": {"inputs": ["port gametype select desc"]},
+    # (its panel's picture: the gametype's own, as Game Options' list shows
+    # it (game_type_select's rules_options, a frame for each game type),
+    # whichever row has the focus; the PC version's pictures of the rows
+    # have no redraw. Its icon (up to 172 units wide and high, from the
+    # frame's top) in the middle of the panel, above the words:
+    # menu_functions.c's playlist_edit_description)
+    f"{PLAYLIST_EDIT}/playlist_edit_ext_desc_pic": {"set": {
+        "bitmap": f"{PLAYLIST_EDIT}/game_type_select/rules_options",
+        "left": 307, "top": 82, "width": 256, "height": 190}},
     # (the profile settings' picture: on Gamepad Setup's row, the profile's
     # button settings, BITMAP_FRAMES; menu_functions.c's
     # profile_gamepad_layout)
@@ -3756,7 +4042,26 @@ WIDGET_PATCHES = {
         '<on event="b" run="port map list back"/>',
         '<on event="back" run="port map list back"/>',
     ]},
-    "main_menu/solo_level_select/solo_level_select_list": {"swap": {"main_menu/new_select/list_item_0": MAP_KIND_CHOOSER}},
+    # (B goes up out of an MCC collection's folder first, on either list's
+    # screen: menu_functions.c's mcc_solo_back and mcc_host_back)
+    "main_menu/solo_level_select/solo_level_select_list": {
+        "swap": {"main_menu/new_select/list_item_0": MAP_KIND_CHOOSER}, "handlers": [
+            '<on event="created" run="initialize sp level list solo"/>',
+            '<on event="deleted" run="dispose sp level list"/>',
+            '<on event="custom_activation" run="solo level set map" '
+            'open="main_menu/difficulty_select/difficulty_select_list_screen"/>',
+            '<on event="b" run="port mcc solo folder back"/>',
+            '<on event="back" run="port mcc solo folder back"/>',
+        ]},
+    "main_menu/solo_level_select/solo_level_select_screen": {"handlers": [
+        '<on event="b" run="port mcc solo folder back"/>',
+        '<on event="back" run="port mcc solo folder back"/>',
+    ]},
+    f"{MT}/mp_map_select/mp_map_select_screen": {"handlers": [
+        '<on event="created" run="net server defer start"/>',
+        '<on event="b" run="port mcc host folder back"/>',
+        '<on event="back" run="port mcc host folder back"/>',
+    ]},
     # (their descriptions: the port's, _map_description)
     # (Item Options' loadout rows, over its buttons)
     "main_menu/settings_select/multiplayer_setup/item_options_edit/item_options_menu": {"insert_before": {
@@ -3934,7 +4239,25 @@ def pause_pictures() -> list:
                                                  4 if piece == "center" else 16, 256)
                                                 for height in PAUSE_BOX_EXTRA_HEIGHTS])
                  for piece in ("left", "center", "right")]
+    pictures += [("dialog/dialog_foot", [(dialog_foot_svg(), 256, DIALOG_FOOT)])]
     return pictures
+
+
+# a pop-up's box (the hand-written screens' <dialog>, menu_screen.c): the
+# Quit question's alert_bkd, cut above its bottom band, and its foot, this
+# tall from this row of it (the bottom band's line 2 rows down), drawn
+# under the cut so that the box is as tall as its words need
+DIALOG_FOOT = 32
+DIALOG_FOOT_ROW = 128
+
+
+def dialog_foot_svg() -> str:
+    """the foot of the Quit question's box (alert_bkd's redraw): its bottom
+    band, its border's bottom and corners"""
+    svg = (Path(__file__).resolve().parent.parent / "port/assets/menus/svg/shell/bitmaps/alert_bkd.svg").read_text()
+    head = svg[:svg.index(">") + 1]
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" '
+            f'height="{DIALOG_FOOT}" viewBox="0 {DIALOG_FOOT_ROW} 256 {DIALOG_FOOT}">' + svg[len(head):])
 
 
 # the button bars' buttons (bitmaps/text_button_background: the PC version's
@@ -4106,9 +4429,9 @@ def _password_screen() -> list:
 # (network.game_mode and network.sim_rate: menu_functions.c's
 # server_settings_game_modes, in this order), each choice's help
 GAME_MODES = [
-    ("OPENH1 30 TICK", "OpenH1 and OpenCE players, all at 30 ticks."),
-    ("OPENH1 60 TICK", "OpenH1 players at 60 ticks, OpenCE players at 30."),
-    ("OPENH1 120 TICK", "OpenH1 players at 120 ticks, OpenCE players at 30."),
+    ("GOAT H1 30 TICK", "GOAT H1 and OpenCE players, all at 30 ticks."),
+    ("GOAT H1 60 TICK", "GOAT H1 players at 60 ticks, OpenCE players at 30."),
+    ("GOAT H1 120 TICK", "GOAT H1 players at 120 ticks, OpenCE players at 30."),
     ("LEGACY", "OpenCE's own netcode for everyone, at 30 ticks."),
 ]
 # (each one line: the help shows one)
@@ -4220,13 +4543,26 @@ def _server_settings() -> list:
              for line in lines]
     # (co-op's options' screens and map sharing's)
     for key, title, _, screen_rows in [*COOP_SETUP_SCREENS, MAP_SHARE_SETUP]:
-        lines += _setup_option_screen(f"{base}/{key}", key, screen_rows)
+        lines += _setup_option_screen(f"{base}/{key}", key, screen_rows, fit=True)
     # (no Defaults: the bar is START and CANCEL; B cancels the name's edit
     # first)
     lines = [line.replace(f'<child widget="{base}/button_defaults" y="1"/>', "") for line in lines]
     lines = [line.replace('<on event="b" back="true"/>', SCREEN_BACK[0])
              .replace('<on event="back" back="true"/>', SCREEN_BACK[1]) for line in lines]
-    return lines
+    # (Start is START GAME on the whole screen: the screen's own handler, which takes it before the focused row
+    # does, never a row's A (GAME NAME's rename, a setting's screen); A still edits the row)
+    start = f'<on event="start" run="ss start game" open="{MT}/lobby/lobby_screen"/>'
+    started, widget = [], None
+    for line in lines:
+        named = re.match(r'\t<widget name="([^"]+)"', line)
+        if named:
+            widget = named.group(1)
+        if widget and widget.startswith(f"{base}/op_") and line.strip().startswith('<on event="start"'):
+            continue
+        started.append(line)
+        if named and widget == f"{base}/server_settings_screen":
+            started.append(f"\t\t{start}")
+    return started
 
 
 MAXIMUM_PLAYERS = [2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128]
@@ -4240,12 +4576,19 @@ COOP_ENEMIES_MULTIPLIERS = [2, 4, 8, 16, 32]
 # and its rows (as TEAMPLAY_ROWS: each spinner's key, label, words and the
 # help of each of them; SETUP_ROW_SETTINGS gives their settings' values)
 COOP_SETUP_SCREENS = [
-    ("coop_options", "CO-OP OPTIONS", "Friendly fire, the enemies and player collisions,\\nfor this game.", [
+    ("coop_options", "CO-OP OPTIONS", "Team wipes, friendly fire, enemies and collisions,\\nfor this game.", [
         ("coop_friendly_fire", "FRIENDLY FIRE:", ["OFF", "ON", "SHIELD ONLY", "EXPLOSIVES ONLY"], [
             "Players can not be hurt by weapons and explosives\\nfired by the other players.",
             "Players can be hurt by weapons or explosives\\nfired by the other players.",
             "Damage from the other players will only reduce\\nshields. Health will be unaffected.",
             "Players can be hurt by damage from explosives\\nfired by the other players.",
+        ]),
+        # (network.coop_team_wipe: network_coop.c's checkpoint revert after a
+        # team wipe)
+        ("coop_team_wipe", "TEAM WIPE:", ["AUTO", "REVERT CHECKPOINT", "RESPAWN ONLY"], [
+            "Private games revert the checkpoint; public games\\nonly respawn. A changed team or missing save\\nalways uses respawn only.",
+            "Revert the checkpoint after everyone dies. A changed\\nteam or missing save uses respawn only.",
+            "Respawn at checkpoint positions after everyone dies.\\nThe world keeps its progress.",
         ]),
         ("coop_extra_enemies", "EXTRA ENEMIES:", ["PER PLAYER", "STATIC MULTIPLIER", "NONE"], [
             "Enemy squads grow with the players: by the value of\\n'Per Player' for each player past the first.",
@@ -4277,6 +4620,9 @@ COOP_SETUP_SCREENS = [
             "Players can hurt and kill their AI allies, as in\\nthe campaign.",
             "Players can not hurt their AI allies, so that no\\none can kill Keyes or the Marines a level needs.",
         ]),
+        # (network.vehicle_riding: vehicle_riding.c, as the gametype's VEHICLE
+        # RIDING is for multiplayer)
+        ("coop_vehicle_riding", "VEHICLE RIDING:", ["ON", "OFF"], [VEHICLE_RIDING_HELP] * 2),
     ]),
     ("voice_options", "VOICE AND VOTING", "Voice chat, text chat, pings and votes to kick a\\nplayer, for this game.",
      TEAMPLAY_ROWS),
@@ -4284,7 +4630,7 @@ COOP_SETUP_SCREENS = [
 # Server Setup's map sharing (port/linux/game/map_share.c), for any game,
 # laid out as co-op's options are (its key, its title, its row's help and
 # its rows: SETUP_ROW_SETTINGS gives their settings' values)
-MAP_SHARE_UPLOADS = (256, 512, 1024, 2048, 4096, 8192, 16384, 20480)
+MAP_SHARE_UPLOADS = (256, 512, 1024, 2048, 4096, 8192, 16384, 20480, 51200, 102400, 256000)
 MAP_SHARE_SETUP = ("map_share_options", "MAP SHARING",
                    "Sending players who join without the game's\\nCustom Edition map the map, and how fast.", [
     ("map_share", "SHARE MAPS:", ["ON", "OFF"], [
@@ -4306,7 +4652,15 @@ TITLES.update({f"{MT}/server_settings/{key}/header_{key}": title
 SETUP_OPTION_SAME_PLACE = set()
 
 
-def _setup_option_screen(base: str, key: str, rows: list) -> list:
+def setup_option_pitch(rows: list, fit: bool) -> int:
+    """a setup options screen's step between its rows: with fit, closer than
+    SETUP_OPTION_PITCH for more rows than fit at it, the last clear of the
+    help at 341 (_setup_option_screen)"""
+    places = len([row_key for row_key, *_ in rows if row_key not in SETUP_OPTION_SAME_PLACE])
+    return min(SETUP_OPTION_PITCH, (341 - 1 - 73 - 28) // max(1, places - 1)) if fit else SETUP_OPTION_PITCH
+
+
+def _setup_option_screen(base: str, key: str, rows: list, fit: bool = False) -> list:
     """a screen of options laid out as the gametype's are (Teamplay
     Options'), its spinners setting config.toml's settings (menu_functions.c's
     "port setup options init" and "port setup options save", OK), each
@@ -4322,11 +4676,14 @@ def _setup_option_screen(base: str, key: str, rows: list) -> list:
                                            ("font", "ui\\large_ui"), ("color", "#FFFFFFFF")], [])
     children = ['<data input="game settings lists text update"/>',
                 '<on event="created" run="port setup options init"/>']
+    # (with fit, closer than SETUP_OPTION_PITCH for more rows than fit at it, the last clear of the help at
+    # 341: CO-OP OPTIONS', all shown at once, which menu_functions.c packs at the same step)
+    pitch = setup_option_pitch(rows, fit)
     place = -1
     for row_key, *_ in rows:
         if row_key not in SETUP_OPTION_SAME_PLACE:
             place += 1
-        children.append(f'<child widget="{base}/op_{row_key}" x="54" y="{73 + SETUP_OPTION_PITCH * place}"/>')
+        children.append(f'<child widget="{base}/op_{row_key}" x="54" y="{73 + pitch * place}"/>')
     children.append(f'<child widget="{base}/{key}_button_bar" y="414"/>')
     lines += _widget(f"{base}/{key}_menu", [("type", "column_list"), ("width", 640), ("height", 480),
                                            ("flags", "pass_unhandled_to_focused_child up_down_tabs_children"),
@@ -4338,13 +4695,13 @@ def _setup_option_screen(base: str, key: str, rows: list) -> list:
     lines += _button(f"{base}/{key}_button_ok", 1, ['<on event="a" run="port setup options save" back="true"/>',
                                                      '<on event="start" run="port setup options save" back="true"/>'])
     for index, (row_key, label, strings, _) in enumerate(rows):
-        lines += _option_row(f"{base}/op_{row_key}", SETUP_OPTION_PITCH,
+        lines += _option_row(f"{base}/op_{row_key}", pitch,
                              [f'<child widget="{base}/{row_key}_label"/>',
                               f'<child widget="{base}/{row_key}_spinner" x="{OPTION_VALUE_X}"/>'])
-        lines += _option_label(f"{base}/{row_key}_label", SETUP_OPTION_PITCH, OPTION_VALUE_X - 6,
+        lines += _option_label(f"{base}/{row_key}_label", pitch, OPTION_VALUE_X - 6,
                                [("string_list", f"{base}/{key}_labels"), ("string_index", index)])
         lines += _widget(f"{base}/{row_key}_spinner",
-                         [("type", "spinner"), *option_spinner_pairs(SETUP_OPTION_PITCH),
+                         [("type", "spinner"), *option_spinner_pairs(pitch),
                           ("string_list", f"{base}/var_{row_key}"), ("list_flags", "items_from_strings")],
                          ['<on event="left_mouse" run="mouse spinner 1wide click"/>'])
         lines += _strings(f"{base}/var_{row_key}", strings)
@@ -4442,6 +4799,8 @@ SETUP_ROW_SETTINGS = {
                                 [str(multiplier) for multiplier in COOP_ENEMIES_MULTIPLIERS]),
     "coop_player_collisions": ("network.coop_player_collisions", ["true", "false"]),
     "coop_ally_friendly_fire": ("network.coop_ally_friendly_fire", ["true", "false"]),
+    "coop_team_wipe": ("network.coop_team_wipe", ["auto", "revert", "respawn"]),
+    "coop_vehicle_riding": ("network.vehicle_riding", ["true", "false"]),
     "map_share": ("network.map_share", ["true", "false"]),
     "map_share_upload": ("network.map_share_upload", [str(kb) for kb in MAP_SHARE_UPLOADS]),
 }
@@ -4482,13 +4841,14 @@ def settings_look_roles() -> dict:
 
 
 # Server Setup's help, in its help_strings' order: each row's (its key, op_<key>), or each of its choices' (LISTING's
-# and GAME's), the first none's; the setup screens' nodes have each row's place in it (tools/menu_nodes.py's help,
+# and GAME's), the first none's; a row's button as its icon ("%a-button"), drawn as the controller's button or, while
+# the keyboard plays, its key (Enter); the setup screens' nodes have each row's place in it (tools/menu_nodes.py's help,
 # help_choices), which menu_functions.c's setup_help shows
 SERVER_SETTINGS_HELP = [
     (None, [""]),
-    ("server_name", ["The name the game shows in the lists of games.\\nEnter changes it."]),
+    ("server_name", ["The name the game shows in the lists of games.\\nPress %a-button to change it."]),
     ("max_players", ["The most players the game takes (up to 128)."]),
-    ("invite", ["Players join this game by its invite link, or your\\nDiscord invite. Enter copies the link again."]),
+    ("invite", ["Players join this game by its invite link, or your\\nDiscord invite. Press %a-button to copy it again."]),
     ("game_type", ["The gametype and its rules, for this game."]),
     ("player_options", ["Lives, health, shields and respawning, for this game."]),
     ("item_options", ["Weapons, grenades and starting equipment, for\\nthis game."]),
@@ -4498,7 +4858,7 @@ SERVER_SETTINGS_HELP = [
     ("listing", ["Anyone can see and join your game: it is listed\\nin everyone's Server Browser.",
                  "Only players with your invite link can join."]),
     *((key, [help_text]) for key, _, help_text, _ in COOP_SETUP_SCREENS),
-    ("password", ["Players from the Server Browser must type it to\\njoin (an invite link needs none). Enter sets it."]),
+    ("password", ["Players from the Server Browser must type it to\\njoin (an invite link needs none). Press %a-button\\nto set it."]),
     (MAP_SHARE_SETUP[0], [MAP_SHARE_SETUP[2]]),
     ("game_mode", [help_text for _, help_text in GAME_MODES]),
 ]
@@ -5065,6 +5425,29 @@ def _item_options_extras() -> list:
     return lines
 
 
+def _vehicle_options_extras() -> list:
+    """the gametype's VEHICLE RIDING, a row of the vehicle options, under
+    RESPAWN TIME (WIDGET_PATCHES)"""
+    base = VEHICLE_EDIT
+    key = "vehicle_riding"
+    lines = _widget(f"{base}/op_{key}", [("width", 512), ("height", 28),
+        ("flags", "pass_unhandled_to_focused_child"), ("bitmap", "bitmaps/option_bkds"),
+        ("color", "#FF2896FF")], [f'<child widget="{base}/{key}_label"/>',
+        f'<child widget="{base}/{key}_spinner" x="286" y="1"/>'])
+    lines += _widget(f"{base}/{key}_label", [("type", "text"), ("controller", 1),
+        ("width", 280), ("height", 22), ("string_list", f"{base}/vehicle_options_labels"),
+        ("string_index", 9), ("font", "ui\\large_ui"), ("color", "#FF2896FF"),
+        ("text_x", 13), ("text_y", 4)], [])
+    lines += _widget(f"{base}/{key}_spinner", [("type", "spinner"), ("top", 2),
+        ("width", 206), ("height", 20), ("flags", "pass_unhandled_to_focused_child left_right_tabs_items"),
+        ("string_list", f"{base}/var_{key}"), ("font", "ui\\large_ui"),
+        ("color", "#FF2896FF"), ("align", "center"), ("text_y", 4),
+        ("list_flags", "items_from_strings"), ("header_bitmap", "bitmaps/arrow_sm_left"),
+        ("footer_bitmap", "bitmaps/arrow_sm_right"), ("header_bounds", "7 -13 19 -7"),
+        ("footer_bounds", "7 208 19 214")], ['<on event="left_mouse" run="mouse spinner 1wide click"/>'])
+    return lines + _strings(f"{base}/var_{key}", ["ON", "OFF"])
+
+
 def _player_options_extras() -> list:
     """The host's aim-assist policy and shield effects, hidden while editing
     saved gametypes."""
@@ -5092,7 +5475,7 @@ def _player_options_extras() -> list:
 
 
 def _opence_options() -> list:
-    """the gametype editor's OPENCE OPTIONS: its row, after the editor's own
+    """the gametype editor's GOAT H1 OPTIONS (OPENCE_OPTIONS): its row, after the editor's own
     (as they are laid out), and its screen, as the gametype's options' are
     (_setup_option_screen), its spinners the gametype's (menu_functions.c's
     gametype_options), its header its words (no picture of its own)"""
@@ -5100,10 +5483,10 @@ def _opence_options() -> list:
     lines = [line.replace("port setup options init", "mp profile init opence options")
              .replace("port setup options save", "mp profile set opence options")
              .replace(f'bitmap="{OPENCE_EDIT}/header_opence"',
-                      'type="text" text="OPENCE OPTIONS" font="ui\\large_ui" color="#FFFFFFFF" text_x="13" text_y="16"')
+                      f'type="text" text="{OPENCE_OPTIONS}" font="ui\\large_ui" color="#FFFFFFFF" text_x="13" text_y="16"')
              for line in lines]
     lines += _widget(OPENCE_ITEM, [("type", "text"), ("left", 51), ("top", 309), ("width", 232), ("height", 32),
-                                   ("bitmap", "bitmaps/list_item_bkd"), ("text", "OPENCE OPTIONS"),
+                                   ("bitmap", "bitmaps/list_item_bkd"), ("text", OPENCE_OPTIONS),
                                    ("font", "ui\\large_ui"), ("color", "#FF2896FF"), ("text_x", 13), ("text_y", 5)],
                      [f'<on event="a" open="{OPENCE_EDIT}/opence_screen"/>',
                       f'<on event="start" open="{OPENCE_EDIT}/opence_screen"/>',
@@ -5213,8 +5596,11 @@ def _map_kind() -> list:
                       ("footer_bounds", f"{arrow_top} {MAP_KIND_ROW[0] - MAP_KIND_ARROW_INSET - left - ARROW_SM_WIDTH} "
                                         f"{arrow_top + 12} {MAP_KIND_ROW[0] - MAP_KIND_ARROW_INSET - left}")],
                      ['<on event="left_mouse" run="mouse spinner 1wide click"/>'])
+    # (and the MCC maps installed, of either kind: menu_functions.c's MCC
+    # browsers, mcc_maps.c)
     lines += _strings("main_menu/new_select/var_map_kinds",
-                      ["SINGLEPLAYER", "MULTIPLAYER", "CUSTOM SINGLEPLAYER", "CUSTOM MULTIPLAYER"])
+                      ["SINGLEPLAYER", "MULTIPLAYER", "CUSTOM SINGLEPLAYER", "CUSTOM MULTIPLAYER", "MCC SINGLEPLAYER",
+                       "MCC MULTIPLAYER"])
     return lines
 
 
@@ -5273,6 +5659,7 @@ def _map_description(kind: str) -> list:
         children += [f'<child widget="{folder}/difficulty_indicator" x="{badges_left + MAP_DESC_BADGE_STEP * index}" '
                      f'y="{badges_top}"/>' for index in range(3)]
     children += [f'<child widget="{other[0]}/{other[1]}_right_{part}"/>' for part in ("name", "pic", "data")]
+    children += [f'<child widget="main_menu/new_select/mcc_folder_{part}"/>' for part in ("name", "help")]
     lines = _widget(f"{folder}/{description}", [("width", 640), ("height", 480)],
                     ['<child widget="main_menu/current_profile_name"/>', f'<child widget="{item}"/>'])
     lines += _widget(item, [("controller", 1), ("left", x), ("top", top), ("width", width), ("height", bottom - top)],
@@ -5292,6 +5679,16 @@ def _map_description(kind: str) -> list:
     # (New Game's words end above its badges; the Map screen's, which has none, at the column's foot)
     words_bottom = badges_top - MAP_DESC_GAP if kind == "solo" else bottom
     lines += words("data", words_top, words_bottom - words_top, f"{folder}/map_data", "ui\\small_ui")
+    # (an MCC collection's folder, in the place of a map: its name and what
+    # to do, menu_functions.c's mcc_browser_description; the solo list's
+    # description has them, which the Map screen's shows too)
+    if kind == "solo":
+        for part, part_top, part_bottom, font in (("name", name_top, words_top, "ui\\large_ui"),
+                                                  ("help", words_top, words_bottom, "ui\\small_ui")):
+            lines += _widget(f"main_menu/new_select/mcc_folder_{part}",
+                             [("type", "text"), ("controller", 1), ("left", x), ("top", part_top), ("width", width),
+                              ("height", part_bottom - part_top), ("font", font), ("color", SETTINGS_BLUE),
+                              ("align", "center"), ("text_flags", "wrap")], [])
     return lines
 
 
@@ -5480,7 +5877,7 @@ def part_dot(size: int) -> str:
 # the list's left and width, its rows, the details panel beside it, and each
 # column's place and width in a row (menu_functions.c's browser_row_show
 # places the tick badge and the lock after the name)
-BROWSER_TABS = [("tab_all", "ALL"), ("tab_dedicated", "DEDICATED"), ("tab_openh1", "OPENH1"),
+BROWSER_TABS = [("tab_all", "ALL"), ("tab_dedicated", "DEDICATED"), ("tab_openh1", "GOAT H1"),
                 ("tab_legacy", "LEGACY"), ("tab_coop", "CO-OP"), ("tab_favorites", "FAVORITES")]
 BROWSER_LIST_X, BROWSER_LIST_WIDTH = 28, 404
 BROWSER_HEADERS_TOP = 104
@@ -5670,7 +6067,7 @@ LOBBY_PROMPTS = [
 ]
 # the items' descriptions, in menu_functions.c's _multiplayer_item_* order
 HUB_DESCRIPTIONS = [
-    "Every public game on the Internet, OpenH1 and Legacy. Press %a-button to see them all.",
+    "Every public game on the Internet, GOAT H1 and Legacy. Press %a-button to see them all.",
     "Games hosted on your Wi-Fi or local network appear here as they open.",
     "Join a friend's game with the invite link they sent you.",
     "Host a game on the Internet: friends join with your invite link.",
@@ -5737,8 +6134,14 @@ def parts_pictures() -> list:
             'fill-opacity="0.45"/>']), HUB_ITEM[0], PART_SECTION_HEIGHT)]),
         *((part_panel(*panel[2:]), [(framed(*panel[2:], "#000e23", 0.88, "#2995ff", 9.5), *panel[2:])])
           for panel in (BROWSER_PANEL, BROWSER_TALL["BROWSER_PANEL"])),
-        # (the tall layout's background: BROWSER_TALL's)
+        # (and on a touchscreen the tall panel the footer's lift shorter: tall_foot)
+        (touch_picture(part_panel(*BROWSER_TALL["BROWSER_PANEL"][2:])),
+         [(framed(BROWSER_TALL["BROWSER_PANEL"][2], BROWSER_TALL["BROWSER_PANEL"][3] - TALL_FOOT_LIFT, "#000e23",
+                  0.88, "#2995ff", 9.5),
+           BROWSER_TALL["BROWSER_PANEL"][2], BROWSER_TALL["BROWSER_PANEL"][3] - TALL_FOOT_LIFT)]),
+        # (the tall layout's background: BROWSER_TALL's; and on a touchscreen its footer raised: tall_foot)
         (TALL_BACKGROUND, [(tall_background_svg(), 4, 512)]),
+        (touch_picture(TALL_BACKGROUND), [(tall_background_svg(TALL_FOOTER + TALL_FOOT_LIFT), 4, 512)]),
         (part_panel(*HUB_PANEL[2:]), [(framed(*HUB_PANEL[2:], "#000e23", 0.88, "#2995ff", 9.5), *HUB_PANEL[2:])]),
         *((part_pill(width), pill(width)) for width in (BROWSER_TICK_BADGE, BROWSER_PILL, BROWSER_WIDE_PILL)),
         (part_button(join_w, join_h), [(framed(join_w, join_h, "#1e5fd1", 0.9, "#5aa9ff"), join_w, join_h),
@@ -5747,6 +6150,7 @@ def parts_pictures() -> list:
                                            (framed(join_w, join_h, "#2a6fe0", 1.0, "#b8dbff"), join_w, join_h),
                                            (framed(join_w, join_h, "#2a6fe0", 1.0, "#b8dbff"), join_w, join_h)]),
         *lobby_pictures(framed, highlight),
+        *screen_pictures(framed, highlight),
         *touch_pictures(),
         # (the searches' fields, magnifying glass and X: Lucide's,
         # port/assets/icons/lucide)
@@ -5806,6 +6210,111 @@ def lobby_pictures(framed, highlight) -> list:
         (part_button(start_w, start_h), [(framed(start_w, start_h, "#1e5fd1", 0.9, "#5aa9ff"), start_w, start_h),
                                          (framed(start_w, start_h, "#2a6fe0", 1.0, "#b8dbff"), start_w, start_h)]),
     ]
+
+
+# the hand-written screens' tall layout's parts (port/linux/game/menu_screen_tall.inc): a table of lanes' (the
+# lobby's teams, screens/lobby.xml) width, its lanes' top and bottom, the gap between two lanes and their rows'
+# inset and height, on the computer and on a touchscreen; a panel's choice's size (its width the panel's inside)
+# and an outlined button's
+SCREEN_LANES = {"computer": (404, 74, 436), "touch": (364, 76, 410)}
+# (under a lineup, a tall screen's own <spartan>: the lobby's, on the computer, 80 tall and 4 over the lanes)
+SCREEN_LANES_LINEUP = {"computer": (404, 74 + 80 + 4, 436)}
+SCREEN_LANE_GAP, SCREEN_LANE_INSET, SCREEN_LANE_ROW = 12, 8, 18
+SCREEN_CHOICE_HEIGHTS = {"computer": (148, 22), "touch": (188, 32)}
+SCREEN_PANEL_BUTTON = (148, 24)
+# a chat under a table (<chat>: the lobby's, 3 lines), on the computer and on a touchscreen: its line's and its line
+# typed's heights, its inner margin and the gap over it (the table's foot over it)
+SCREEN_CHAT_LINES = (3,)
+SCREEN_CHAT = {"computer": (15, 20), "touch": (16, 40)}
+SCREEN_CHAT_INSET, SCREEN_CHAT_GAP = 6, 8
+
+
+def screen_chat_sizes() -> list:
+    """(layout, width, height) of each chat's panel, and (width, height) of its line typed, each layout's"""
+    sizes = []
+    for layout, (width, _, _) in SCREEN_LANES.items():
+        line, typed = SCREEN_CHAT[layout]
+        for lines in SCREEN_CHAT_LINES:
+            sizes.append((layout, width, 2 * SCREEN_CHAT_INSET + lines * line + typed + 2,
+                          (width - 2 * SCREEN_CHAT_INSET, typed)))
+    return sizes
+
+
+def screen_lane_sizes(lanes: int = 2) -> list:
+    """(table width, lane width, lanes' height, a lane's row's width) of a table of lanes, each layout's: alone,
+    over a chat, and under a lineup"""
+    sizes = []
+    for layout, (width, top, bottom) in [*SCREEN_LANES.items(), *SCREEN_LANES_LINEUP.items()]:
+        lane = (width - (lanes - 1) * SCREEN_LANE_GAP) // lanes
+        feet = [bottom] + [bottom - height - SCREEN_CHAT_GAP for chat_layout, _, height, _ in screen_chat_sizes()
+                           if chat_layout == layout]
+        for foot in feet:
+            sizes.append((width, lane, foot - top, lane - 2 * SCREEN_LANE_INSET))
+    return sizes
+
+
+def screen_pictures(framed, highlight) -> list:
+    """the hand-written screens' parts at their sizes: a table of lanes' panels (each a team's, red's edge then
+    blue's by the frame, and the panel across them), its rows (a player's, focused, marked as its own (framed),
+    and its own focused: the generated lobby's rows'), a panel's choices' rows (lit with the focus) and its
+    outlined buttons, and a touchscreen's panel beside the lanes"""
+    pictures = []
+    for _, width, height, (typed_w, typed_h) in screen_chat_sizes():
+        pictures.append((part_panel(width, height), [(framed(width, height, "#000e23", 0.88, "#2995ff", 9.5), width,
+                                                      height)]))
+        pictures.append((part_highlight(typed_w, typed_h), highlight(typed_w, typed_h)))
+    for width, lane, height, row in screen_lane_sizes():
+        pictures.append((part_team_panel(lane, height), [(framed(lane, height, "#081a40", 0.9, edge, 9.5), lane, height)
+                                                         for _, edge in LOBBY_TEAM_COLORS]))
+        pictures.append((part_panel(width, height), [(framed(width, height, "#081a40", 0.9, "#1f4f9a", 9.5), width,
+                                                      height)]))
+        if any(name == f"{PARTS}/lane_row_{row}x{SCREEN_LANE_ROW}" for name, _ in pictures):
+            continue
+        pictures.append((f"{PARTS}/lane_row_{row}x{SCREEN_LANE_ROW}", [
+            (framed(row, SCREEN_LANE_ROW, "#0b2252", 0.9, "none", 5), row, SCREEN_LANE_ROW),
+            (framed(row, SCREEN_LANE_ROW, "#002244", 0.9, "#2299ff", 5), row, SCREEN_LANE_ROW),
+            # (marked as its own: a dim edge, so that only the focus lights a row)
+            (framed(row, SCREEN_LANE_ROW, "#0e2a63", 1.0, "#1f4f9a", 5), row, SCREEN_LANE_ROW),
+            (framed(row, SCREEN_LANE_ROW, "#0d3a7a", 1.0, "#b8dbff", 5), row, SCREEN_LANE_ROW)]))
+    for width, height in SCREEN_CHOICE_HEIGHTS.values():
+        pictures.append((part_highlight(width, height), highlight(width, height)))
+    button_w, button_h = SCREEN_PANEL_BUTTON
+    pictures.append((part_outline(button_w, button_h), [
+        (framed(button_w, button_h, "none", 1.0, "#2f7fff"), button_w, button_h),
+        (framed(button_w, button_h, "#0d3a7a", 0.9, "#b8dbff"), button_w, button_h)]))
+    # (a profile color's swatch, Profile Color's rows' (screens/cell_swatch): the colors' in their list's order, then
+    # random's, the colors in quarters)
+    pictures.append((part_swatch(SCREEN_SWATCH), swatch_frames(SCREEN_SWATCH)))
+    # (a touchscreen's panel beside the lanes, from their top: the touch layouts' own size, touch_pictures')
+    return pictures
+
+
+# the player profiles' colors (source/saved games/player_profile.c's profile_color_table), in the color picker's
+# order, and a swatch's size
+PROFILE_COLORS = ["#FFFFFF", "#000000", "#FE0000", "#0201E3", "#707E71", "#FFFF01", "#00FF01", "#FF56B9", "#AB10F4",
+                  "#01FFFF", "#6493ED", "#FF7F00", "#1ECC91", "#006401", "#603814", "#C69C6C", "#9D0B0E", "#F5999E"]
+SCREEN_SWATCH = 16
+
+
+def part_swatch(size: int) -> str:
+    """a profile color's swatch: each color's by the frame, then random's"""
+    return f"{PARTS}/swatch_{size}"
+
+
+def swatch_frames(size: int) -> list:
+    """part_swatch's frames: a rounded square of each profile color, edged so black's shows on the menus' blue; and
+    random's, four of the colors in its quarters"""
+    edge = '  <rect x="1" y="1" width="{0:g}" height="{0:g}" rx="3" fill="none" stroke="#C9DCF7" stroke-opacity="0.7" ' \
+        'stroke-width="1"/>'.format(size - 2)
+    frames = [(_svg(size, size, [_rounded(size, size, 1, 3, color), edge]), size, size) for color in PROFILE_COLORS]
+    half = size / 2
+    quarters = [f'  <rect x="{x:g}" y="{y:g}" width="{half:g}" height="{half:g}" fill="{color}" '
+                f'clip-path="url(#swatch)"/>' for (x, y), color in
+                zip(((0, 0), (half, 0), (0, half), (half, half)), ("#FE0000", "#FFFF01", "#0201E3", "#00FF01"))]
+    clip = (f'  <clipPath id="swatch"><rect x="1" y="1" width="{size - 2:g}" height="{size - 2:g}" rx="3"/>'
+            '</clipPath>')
+    frames.append((_svg(size, size, [clip, *quarters, edge]), size, size))
+    return frames
 
 
 def _part_text(name: str, pairs: list) -> list:
@@ -6305,6 +6814,7 @@ def _browser_tall_widgets() -> list:
     classic = parsed(_browsers())
     with _browser_geometry(BROWSER_TALL):
         tall = parsed(_browsers())
+    tall_foot(tall)
     lines = []
     for name, element in tall.items():
         if element.get("wide") and not element.get("past") and not BROWSER_TALL_CENTRED.search(name) and \
@@ -7077,7 +7587,8 @@ def _host_controls() -> list:
     lines += _widget(f"{base}/header_host_controls", [("controller", 1), ("left", 35), ("top", 11), ("width", 363),
                                                       ("height", 59), ("bitmap", f"{base}/header_host_controls"),
                                                       ("wide", WIDE_LEFT)], [])
-    lines += _part_text(f"{base}/host_counts", [("left", 420), ("top", 46), ("width", 192), ("height", 18),
+    # (wide enough for "12 PLAYERS   120 TICK   LOBBY" past the title's art, which ends at 398)
+    lines += _part_text(f"{base}/host_counts", [("left", 404), ("top", 46), ("width", 208), ("height", 18),
                                                ("font", "ui\\small_ui"), ("color", PART_DIM), ("align", "right"),
                                                ("wide", WIDE_RIGHT)])
     # (the column titles, each tab's: menu_functions.c's host_controls_headers)
@@ -8507,6 +9018,7 @@ def _missions_tall_widgets() -> list:
                                                *CAMPAIGN_PROMPT_BACK[3:])]))
     finally:
         _MISSIONS_TALL = False
+    tall_foot(tall)
     # (past 16:9, the footer's prompts and the band's tabs to the screen's edges, as the title is)
     for name, dx in ((f"{CAMPAIGN}/prompt_back", -PAST_HALF), (f"{CAMPAIGN}/prompt_play", PAST_HALF),
                      (f"{CAMPAIGN}/tab_halo", PAST_HALF), (f"{CAMPAIGN}/tab_custom", PAST_HALF),
@@ -9000,12 +9512,34 @@ def model_files() -> dict:
     return {MODEL_FILE: lines + ["</model>", ""]}
 
 
+def _solo_new_profile() -> list:
+    """the new engine's SOLO with no profile (port/linux/game/menu_screen.c's "open solo"): the profile's name
+    asked, as the main menu's CAMPAIGN asks it ("new game if no plyr profiles"), then the profile made ("new campaign
+    decision") and Choose Mission opened at once, where SOLO goes with a profile. The classic engine's CAMPAIGN goes on
+    to the first mission's difficulties instead (main_menu/new_campaign_creating_profile)"""
+    return _widget(f"{CAMPAIGN}/solo_creating_profile",
+                   [("width", 640), ("height", 480), ("flags", "pass_unhandled_to_focused_child no_history"),
+                    ("auto_close", 1)],
+                   [f'<on event="deleted" run="new campaign decision" open="{CAMPAIGN}/mission_screen"/>'])
+
+
+def _coop_join_new_profile() -> list:
+    """co-op's JOIN with no profile (port/linux/game/menu_screen.c's "coop join"): the profile's name asked, then the
+    profile made ("new campaign decision") and the co-op list opened at once, as JOIN with a profile, and as HOST goes
+    on to Choose Mission (_solo_new_profile). Select Profile's own (pm_empty_creating_profile) came back to co-op's
+    screen, JOIN to be chosen again"""
+    return _widget(f"{CAMPAIGN}/coop_join_creating_profile",
+                   [("width", 640), ("height", 480), ("flags", "pass_unhandled_to_focused_child no_history"),
+                    ("auto_close", 1)],
+                   ['<on event="deleted" run="new campaign decision" open="screens/coop_join"/>'])
+
+
 def campaign_files() -> dict:
     head = ['<?xml version="1.0" encoding="UTF-8"?>',
             "<!-- The campaign's screens: the Campaign menu, Choose Mission and Choose Difficulty "
             "(tools/port_settings.py) -->", "<menus>"]
     return {CAMPAIGN.replace("/", ".") + ".xml": head + _campaign_menu() + _missions() + _difficulties() +
-            ["</menus>", ""]}
+            _solo_new_profile() + _coop_join_new_profile() + ["</menus>", ""]}
 
 
 def multiplayer_files() -> dict:
@@ -9040,6 +9574,7 @@ def multiplayer_files() -> dict:
            _map_description(kind) + ["</menus>", ""] for kind in MAP_DESCRIPTIONS},
         "main_menu/settings_select/multiplayer_setup/item_options_edit".replace("/", ".") + ".port.xml": head + _item_options_extras() + ["</menus>", ""],
         PLAYER_EDIT.replace("/", ".") + ".port.xml": head + _player_options_extras() + ["</menus>", ""],
+        VEHICLE_EDIT.replace("/", ".") + ".port.xml": head + _vehicle_options_extras() + ["</menus>", ""],
         TEAMPLAY_EDIT.replace("/", ".") + ".port.xml": head + _teamplay_options_extras() + ["</menus>", ""],
         **{folder.replace("/", ".") + ".port.xml": head + _gametype_rules_extras(folder) + ["</menus>", ""]
            for folder in GAMETYPE_RULES_EXTRAS},
