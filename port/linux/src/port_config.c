@@ -584,7 +584,11 @@ static const struct config_setting config_settings[] =
 		"edges, with none of the classic shadows' work on the processor; where\n"
 		"the GPU and its Vulkan driver have ray queries (\"classic\" elsewhere,\n"
 		"Metal included). docs/world-ao.md, \"Ray-traced shadows\"." RAY_TRACING_CHOOSES },
-	{ "display.contact_shadows", _config_boolean, "true", "HALO_CONTACT_SHADOWS", _environment_value, _platform_all,
+	/* OpenFrame: false (OpenH1's is true): the headset's eyes never draw them
+	(d3d8_device.c's contact_shadows_targets), and the casters' packing costs
+	the game thread a little each frame */
+	{ "display.contact_shadows", _config_boolean, "false", "HALO_CONTACT_SHADOWS", _environment_value,
+		_platform_all,
 		"Small, sharp shadows where the objects meet the level (under their\n"
 		"feet, against a wall), found from the depth on the GPU, beside the\n"
 		"classic shadows; not drawn where display.shadows \"ray_traced\" is\n"
