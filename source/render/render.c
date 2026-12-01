@@ -95,6 +95,9 @@ symbols in this file:
 #include "near_clip.h" /* port: port/linux/game/near_clip.c */
 #include "world_ao.h" /* port: port/linux/game/world_ao.c */
 #include "motion_vectors.h" /* port: port/linux/game/motion_vectors.c */
+#include "royale_beam.h" /* port: port/linux/game/royale_beam.c */
+#include "royale_fx.h" /* port: port/linux/game/royale_fx.c */
+#include "projectile_muzzle.h" /* port: port/linux/game/projectile_muzzle.c */
 
 #ifdef HALO_VR
 #include "../../port/linux/src/vr.h"
@@ -630,43 +633,59 @@ static void render_window(
 		/* port: and every light's */
 		render_enumerate_lights(FALSE);
 
-		rasterizer_decals_begin(_decal_layer_light);
-		for (rendered_cluster_index = 0;
-			rendered_cluster_index < render.rendered_cluster_count;
-			rendered_cluster_index++)
+		/* port: (no decals in a Spartan link feed: spartan_link.c) */
+		if (!render_link_pass)
 		{
-			rasterizer_decals_draw(rendered_cluster_get(rendered_cluster_index)->cluster_index);
+			rasterizer_decals_begin(_decal_layer_light);
+			for (rendered_cluster_index = 0;
+				rendered_cluster_index < render.rendered_cluster_count;
+				rendered_cluster_index++)
+			{
+				rasterizer_decals_draw(rendered_cluster_get(rendered_cluster_index)->cluster_index);
+			}
+			rasterizer_decals_end();
 		}
-		rasterizer_decals_end();
 
-		rasterizer_decals_begin(_decal_layer_alpha_tested);
-		for (rendered_cluster_index = 0;
-			rendered_cluster_index < render.rendered_cluster_count;
-			rendered_cluster_index++)
+		/* port: (no decals in a Spartan link feed: spartan_link.c) */
+		if (!render_link_pass)
 		{
-			rasterizer_decals_draw(rendered_cluster_get(rendered_cluster_index)->cluster_index);
+			rasterizer_decals_begin(_decal_layer_alpha_tested);
+			for (rendered_cluster_index = 0;
+				rendered_cluster_index < render.rendered_cluster_count;
+				rendered_cluster_index++)
+			{
+				rasterizer_decals_draw(rendered_cluster_get(rendered_cluster_index)->cluster_index);
+			}
+			rasterizer_decals_end();
 		}
-		rasterizer_decals_end();
 
 		structure_render_diffuse_texture();
 
-		rasterizer_decals_begin(_decal_layer_primary);
-		for (rendered_cluster_index = 0;
-			rendered_cluster_index < render.rendered_cluster_count;
-			rendered_cluster_index++)
+		/* port: (no decals in a Spartan link feed: spartan_link.c) */
+		if (!render_link_pass)
 		{
-			rasterizer_decals_draw(rendered_cluster_get(rendered_cluster_index)->cluster_index);
+			rasterizer_decals_begin(_decal_layer_primary);
+			for (rendered_cluster_index = 0;
+				rendered_cluster_index < render.rendered_cluster_count;
+				rendered_cluster_index++)
+			{
+				rasterizer_decals_draw(rendered_cluster_get(rendered_cluster_index)->cluster_index);
+			}
+			rasterizer_decals_end();
 		}
-		rasterizer_decals_end();
 
-		rasterizer_decals_begin(_decal_layer_secondary);
-		for (rendered_cluster_index = 0;
-			rendered_cluster_index < render.rendered_cluster_count;
-			rendered_cluster_index++)
+		/* port: (no decals in a Spartan link feed: spartan_link.c) */
+		if (!render_link_pass)
 		{
-			rasterizer_decals_draw(rendered_cluster_get(rendered_cluster_index)->cluster_index);
+			rasterizer_decals_begin(_decal_layer_secondary);
+			for (rendered_cluster_index = 0;
+				rendered_cluster_index < render.rendered_cluster_count;
+				rendered_cluster_index++)
+			{
+				rasterizer_decals_draw(rendered_cluster_get(rendered_cluster_index)->cluster_index);
+			}
+			rasterizer_decals_end();
 		}
-		rasterizer_decals_end();
 		/* port: and every decal's (port/linux/game/render_enumerate.c) */
 		render_enumerate_decals();
 
@@ -694,20 +713,28 @@ static void render_window(
 		render_particles();
 		particle_systems_render();
 		render_contrails_normal();
+		/* port: Royale's glassing beam (port/linux/game/royale_beam.c) */
+		royale_beam_render();
+		royale_fx_render();
 		/* port: and every effect's (port/linux/game/render_enumerate.c) */
 		render_enumerate_effects();
 		rasterizer_transparent_geometry_draw(TRUE);
 
-		rasterizer_decals_begin(_decal_layer_water);
-		for (rendered_cluster_index = 0;
-			rendered_cluster_index < render.rendered_cluster_count;
-			rendered_cluster_index++)
+		/* port: a Spartan link feed draws no decals, nor the grass and the
+		other detail objects, too fine to see in it (spartan_link.c) */
+		if (!render_link_pass)
 		{
-			rasterizer_decals_draw(rendered_cluster_get(rendered_cluster_index)->cluster_index);
-		}
-		rasterizer_decals_end();
+			rasterizer_decals_begin(_decal_layer_water);
+			for (rendered_cluster_index = 0;
+				rendered_cluster_index < render.rendered_cluster_count;
+				rendered_cluster_index++)
+			{
+				rasterizer_decals_draw(rendered_cluster_get(rendered_cluster_index)->cluster_index);
+			}
+			rasterizer_decals_end();
 
-		structure_render_detail_objects();
+			structure_render_detail_objects();
+		}
 		rasterizer_transparent_geometry_draw(FALSE);
 		rasterizer_transparent_geometry_stop();
 		/* port: the plasma bolts' lights' glows (display.dynamic_lights,
@@ -1193,6 +1220,9 @@ void render_frame(
 	/* port: display.temporal_aa: the frame's number, the jitter's phase
 	(port/linux/game/motion_vectors.c) */
 	motion_vectors_frame_begin();
+	/* port: a local player's own shot drawn leaving its weapon in its view
+	(port/linux/game/projectile_muzzle.c) */
+	projectile_muzzle_views(TRUE);
 
 	for (window_index = 0; window_index < window_count; window_index++)
 	{
@@ -1259,6 +1289,7 @@ void render_frame(
 	halo_screen_ui_offset(FALSE);
 	rasterizer_windows_end();
 	rasterizer_frame_end();
+	projectile_muzzle_views(FALSE);
 
 	return;
 }

@@ -53,6 +53,7 @@ static int config_boolean(char const *name)
 	CHECK(!strcmp(name, "debug.network_forms_before"), "the setting read: %s", name);
 	return always;
 }
+static inline int halo_network_forms_before(void) { return config_boolean("debug.network_forms_before"); }
 static long network_substeps_forwarded_key(short player_index) { return keys[player_index]; }
 static short distributed_client_machines(long *indices, short maximum)
 {
@@ -62,6 +63,8 @@ static short distributed_client_machines(long *indices, short maximum)
 	return 2;
 }
 static struct player_datum *distributed_player(short player_index) { return &players[player_index]; }
+/* (Royale's bots, left out in its games alone: none here) */
+static boolean distributed_player_is_bot(short player_index) { (void)player_index; return FALSE; }
 static void distributed_state_from_player(short player_index, long time, struct distributed_unit_state *state)
 {
 	(void)time; state->player_index = (byte)player_index;

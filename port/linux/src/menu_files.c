@@ -12,15 +12,18 @@ each may have, and numbers; the game checks what the names mean, against
 the loaded map. Any problem is logged with its file and line, and then no
 file is used: the game keeps its own menus.
 
-Also the menus' art: the PNGs of their bitmaps' frames, each drawn for the
-D3D texture the game made for it (menu_art_texture, xbox_textures.c), as the
-high-res HUD's are (hud_hires.c).
+Also the menus' art: the PNGs of their bitmaps' frames, and the SVGs drawn
+at the size they are shown (menu_vector.c), each drawn for the D3D texture
+the game made for it (menu_art_texture, xbox_textures.c), as the high-res
+HUD's are (hud_hires.c).
 */
 
 #include "xgpu_backend.h"
 #include "halo_menus.h"
 #include "hud_hires.h"
 #include "menu_files.h"
+#include "menu_vector.h"
+#include "zlib_prefixed.h"
 #include "embedded_assets.h"
 #include "platform.h"
 #include "port_config.h"
@@ -604,20 +607,62 @@ static void read_frame(struct reader *reader, const XML_Char **attributes, long 
 {
 	struct halo_menus *menus = &reader->menus;
 	struct halo_menu_frame frame;
+	const char *slice = NULL;
+	int layers = 1;
 	struct attribute table[] =
 	{
-		{ "png", &frame.png }, { "map", &frame.map }, { "index", NULL, &frame.index },
-		{ "width", NULL, &frame.width }, { "height", NULL, &frame.height },
+		{ "png", &frame.png }, { "svg", &frame.svg }, { "slice", &slice }, { "map", &frame.map },
+		{ "index", NULL, &frame.index }, { "width", NULL, &frame.width }, { "height", NULL, &frame.height },
 		{ "x", NULL, &frame.x }, { "y", NULL, &frame.y },
 	};
 
 	memset(&frame, 0, sizeof(frame));
 	frame.index = -1;
 	read_attributes(reader, "frame", attributes, table, sizeof(table) / sizeof(*table));
-	if (!reader->failed && (frame.png != NULL) == (frame.map != NULL))
-		reader_error(reader, "a <frame> has a png or a map bitmap, not both");
-	else if (!reader->failed && frame.png && (frame.width <= 0 || frame.height <= 0))
-		reader_error(reader, "a <frame> with a png needs width and height");
+	/* (svg="a.svg b.svg": its layers, at most MENU_VECTOR_LAYERS) */
+	if (!reader->failed && frame.svg)
+	{
+		const char *name = frame.svg;
+
+		layers = 0;
+		while (*name)
+		{
+			name += strspn(name, " ");
+			if (*name)
+				layers++;
+			name += strcspn(name, " ");
+		}
+		if (layers > MENU_VECTOR_LAYERS || !layers)
+			reader_error(reader, "a <frame>'s svg is one to %d SVGs: %s", MENU_VECTOR_LAYERS, frame.svg);
+	}
+	/* (slice="left top right bottom", each layer's edges in its own units) */
+	if (!reader->failed && slice)
+	{
+		char *end = (char *)slice;
+		int edge;
+
+		for (edge = 0; edge < layers * 4; edge++)
+		{
+			char *next;
+
+			frame.slice[edge] = strtof(end, &next);
+			if (next == end || !(frame.slice[edge] >= 0.0f))
+				break;
+			end = next;
+		}
+		end += strspn(end, " \t\r\n");
+		if (edge < layers * 4 || *end)
+			reader_error(reader, "a <frame>'s slice is four lengths for each svg, its left, top, right and bottom: %s",
+				slice);
+		frame.sliced = 1;
+	}
+	free((void *)slice);
+	if (!reader->failed && (frame.png != NULL) + (frame.svg != NULL) + (frame.map != NULL) != 1)
+		reader_error(reader, "a <frame> has a png, an svg or a map bitmap, one of them");
+	else if (!reader->failed && (frame.png || frame.svg) && (frame.width <= 0 || frame.height <= 0))
+		reader_error(reader, "a <frame> with a png or an svg needs width and height");
+	else if (!reader->failed && frame.sliced && !frame.svg)
+		reader_error(reader, "only a <frame> with an svg is sliced");
 	else if (!reader->failed && frame.map && frame.index < 0)
 		reader_error(reader, "a <frame> of a map bitmap needs its index");
 	else if (!reader->failed && frame.map && (frame.width < 0 || frame.height < 0 || !frame.width != !frame.height))
@@ -1258,6 +1303,45 @@ void halo_menus_log(char const *file, long line, char const *message, char const
 	platform_log("menus: %s:%ld: %s%s%s", file ? file : "?", line, message, detail ? " " : "", detail ? detail : "");
 }
 
+/* the PNG a heavy SVG was drawn into when the game was built (embedded as
+the SVG's name, its CRC-32 and .png, tools/embed_assets.py), its name in
+png: the one of the menus folder's SVG, if it has one (an SVG of its own,
+of another CRC, has none: the art draws it), else the embedded one */
+static int art_prerendered(const char *svg, char *png, size_t size)
+{
+	char full[1200];
+	unsigned long length = 0;
+	unsigned char *data;
+	size_t svg_length = strlen(svg);
+	long index;
+
+	snprintf(full, sizeof(full), "%s/%s", folder, svg);
+	data = path_inside_folder(svg) ? file_read(full, &length) : NULL;
+	if (data)
+	{
+		unsigned long crc = crc32(0L, (const Bytef *)data, (uInt)length);
+
+		free(data);
+		if ((size_t)snprintf(png, size, "%s.%08lx.png", svg, crc) >= size)
+			return 0;
+		index = file_find(png);
+		return index >= 0 && !files[index].loaded;
+	}
+	for (index = 0; index < file_count; index++)
+	{
+		const char *name = files[index].path;
+		size_t name_length = strlen(name);
+
+		if (!files[index].loaded && name_length == svg_length + 13 && !strncmp(name, svg, svg_length) &&
+			name[svg_length] == '.' && !strcmp(name + name_length - 4, ".png") && name_length < size)
+		{
+			memcpy(png, name, name_length + 1);
+			return 1;
+		}
+	}
+	return 0;
+}
+
 /* ---------- art
 
 Each bitmap's PNG is decoded on a thread of its own ahead of its first
@@ -1265,7 +1349,16 @@ draw (halo_menus_art_ahead: those of a screen shown and of the screens it
 opens, menu_tags.c's pc_menu_screen_shown), so that a screen opens without
 decoding its art: the game's thread then only makes the image of the
 pixels. A PNG drawn before its decoding is done waits for it; one never
-asked for is decoded as it is drawn. */
+asked for is decoded as it is drawn.
+
+A frame's SVGs (port/assets/menus/vector) are drawn the same way, by
+menu_vector.c, at the size they are shown: its width and height in the
+menus' units times the display's pixels for each of them
+(halo_screen_pixel_scale, d3d8_device.c), kept until the menus are let go,
+and drawn again when that scale changes (menu_art_begin_frame). Each one
+drawn is logged with its size and how long it took. A heavy SVG drawn when
+the game was built (art_prerendered) is decoded from that PNG instead,
+unless the menus folder has its own. */
 
 enum
 {
@@ -1277,22 +1370,36 @@ enum
 
 /* threads decoding at once */
 #define ART_DECODE_THREADS 2
+/* how much of it the display's scale changes by before the vector art is
+drawn again */
+#define ART_RESCALE_CHANGE 0.02f
+
+float halo_screen_pixel_scale(void);
 
 static struct
 {
 	unsigned long data;
+	/* its PNG, or its SVGs (vector: layers of them, separated by spaces) */
 	char *png;
 	unsigned int texture;
 	unsigned long levels;
 	int failed;
-	/* its decoding ahead (art_lock's): the PNG, its pixels once decoded */
+	/* an SVG frame's: its layers, its size in the menus' units, its edges
+	kept (sliced), and the scale its texture was drawn at */
+	int vector, layers, sliced;
+	long frame_width, frame_height;
+	float slice[4 * MENU_VECTOR_LAYERS];
+	float scale;
+	/* its decoding ahead (art_lock's): the PNG or each SVG, the scale the
+	SVGs are drawn at, its pixels once decoded */
 	int decode_state;
-	const unsigned char *decode_png;
-	unsigned long decode_png_size;
+	const unsigned char *decode_png[MENU_VECTOR_LAYERS];
+	unsigned long decode_png_size[MENU_VECTOR_LAYERS];
+	float decode_scale;
 	unsigned char *pixels;
 	unsigned long width, height;
 } art[MAXIMUM_ART];
-static long art_count;
+static long art_count, art_vector_count;
 static unsigned short art_lookup[MAXIMUM_ART * 2];
 /* each slot's texture data, beside it: a draw's texture stages, which are
 seldom menu art, probe these alone, not the entries */
@@ -1316,6 +1423,81 @@ static unsigned long art_slot(unsigned long data)
 	return slot;
 }
 
+/* the display's pixels for each of the menus' units, which the vector art
+is drawn at */
+static float art_scale(void)
+{
+	float scale = halo_screen_pixel_scale();
+
+	return scale > 0.25f ? scale : 1.0f;
+}
+
+static int art_scale_changed(float drawn, float scale)
+{
+	float change = scale - drawn;
+
+	return (change < 0.0f ? -change : change) > drawn * ART_RESCALE_CHANGE;
+}
+
+/* an entry's texels: its PNG decoded, or its SVGs drawn at scale (logged) */
+static unsigned char *art_pixels(char const *name, int vector, int layers, const unsigned char *const *data,
+	const unsigned long *size, long frame_width, long frame_height, const float *slice, float scale,
+	unsigned long *width, unsigned long *height)
+{
+	unsigned char *pixels;
+	Uint64 start;
+
+	start = SDL_GetTicksNS();
+	if (!vector)
+	{
+		pixels = hud_hires_png_pixels(data[0], size[0], width, height);
+		/* (a heavy SVG's, drawn when the game was built: art_prerendered) */
+		if (pixels && strstr(name, ".svg."))
+			platform_log("menus: %s (drawn when the game was built) decoded at %lux%lu in %.2f ms", name, *width,
+				*height, (double)(SDL_GetTicksNS() - start) / 1e6);
+		return pixels;
+	}
+	pixels = menu_vector_pixels(layers, (const void *const *)data, size, frame_width, frame_height, scale, slice,
+		width, height);
+	if (pixels)
+		platform_log("menus: %s drawn at %lux%lu in %.2f ms", name, *width, *height,
+			(double)(SDL_GetTicksNS() - start) / 1e6);
+	return pixels;
+}
+
+/* (the game's thread) an entry's files' data, each layer's: 0 if one is missing */
+static int art_files(long index, const unsigned char **data, unsigned long *size)
+{
+	char name[1024];
+	const char *at = art[index].png;
+	int layer = 0;
+
+	if (!art[index].vector)
+	{
+		data[0] = file_data(art[index].png, &size[0]);
+		return data[0] != NULL;
+	}
+	while (*at && layer < MENU_VECTOR_LAYERS)
+	{
+		size_t length;
+
+		at += strspn(at, " ");
+		length = strcspn(at, " ");
+		if (!length)
+			break;
+		if (length >= sizeof(name))
+			return 0;
+		memcpy(name, at, length);
+		name[length] = 0;
+		data[layer] = file_data(name, &size[layer]);
+		if (!data[layer])
+			return 0;
+		layer++;
+		at += length;
+	}
+	return layer == art[index].layers;
+}
+
 /* (art_lock held) an entry's decoding ahead let go: waited for if running */
 static void art_decode_forget(long index)
 {
@@ -1326,23 +1508,52 @@ static void art_decode_forget(long index)
 	art[index].decode_state = _art_decode_none;
 }
 
-void halo_menus_art_register(void const *texture, char const *png)
+void halo_menus_art_register_frame(void const *texture, char const *file, long width, long height,
+	float const *slice)
 {
 	unsigned long data = ((const unsigned long *)texture)[1];
 	unsigned long slot = art_slot(data);
 	long index = art_lookup[slot] ? art_lookup[slot] - 1 : art_count;
+	char prerendered[1100];
+	char const *at = file;
+	int layers = 0, vector = width > 0 && height > 0;
+
+	/* (SVGs: each name ends in .svg, in any case) */
+	while (vector && *at)
+	{
+		size_t length;
+
+		at += strspn(at, " ");
+		length = strcspn(at, " ");
+		if (!length)
+			break;
+		vector = length > 4 && at[length - 4] == '.' && (at[length - 3] | 0x20) == 's' &&
+			(at[length - 2] | 0x20) == 'v' && (at[length - 1] | 0x20) == 'g';
+		layers++;
+		at += length;
+	}
+	vector = vector && layers >= 1 && layers <= MENU_VECTOR_LAYERS;
+	/* (a heavy one drawn when the game was built: its PNG) */
+	if (vector && layers == 1 && art_prerendered(file, prerendered, sizeof(prerendered)))
+	{
+		file = prerendered;
+		vector = 0;
+	}
 	if (index == art_count)
 	{
 		if (art_count == MAXIMUM_ART)
 		{
-			platform_log("menus: more than %d bitmaps; %s is not drawn", MAXIMUM_ART, png);
+			platform_log("menus: more than %d bitmaps; %s is not drawn", MAXIMUM_ART, file);
 			return;
 		}
 		art_lookup[slot] = (unsigned short)(index + 1);
 		art_lookup_data[slot] = data;
 		art_count++;
 	}
-	else if (art[index].png && !strcmp(art[index].png, png))
+	else if (art[index].png && !strcmp(art[index].png, file) && art[index].vector == vector &&
+		(!vector || (art[index].frame_width == width && art[index].frame_height == height &&
+		art[index].sliced == (slice != NULL) &&
+		(!slice || !memcmp(art[index].slice, slice, sizeof(float) * 4 * layers)))))
 	{
 		return;
 	}
@@ -1359,8 +1570,26 @@ void halo_menus_art_register(void const *texture, char const *png)
 	}
 	memset(&art[index], 0, sizeof(art[index]));
 	art[index].data = data;
-	art[index].png = strdup(png);
+	art[index].png = strdup(file);
+	if (vector)
+	{
+		art[index].vector = 1;
+		art[index].layers = layers;
+		art[index].frame_width = width;
+		art[index].frame_height = height;
+		if (slice)
+		{
+			art[index].sliced = 1;
+			memcpy(art[index].slice, slice, sizeof(float) * 4 * layers);
+		}
+		art_vector_count++;
+	}
 	xgpu_texture_replacements_changed();
+}
+
+void halo_menus_art_register(void const *texture, char const *png)
+{
+	halo_menus_art_register_frame(texture, png, 0, 0, NULL);
 }
 
 void halo_menus_art_forget(void)
@@ -1380,6 +1609,7 @@ void halo_menus_art_forget(void)
 		}
 	}
 	art_count = 0;
+	art_vector_count = 0;
 	memset(art_lookup, 0, sizeof(art_lookup));
 	memset(art_lookup_data, 0, sizeof(art_lookup_data));
 	xgpu_texture_replacements_changed();
@@ -1393,19 +1623,33 @@ static void *art_decode_thread(void *unused)
 	for (;;)
 	{
 		long index;
-		const unsigned char *png;
-		unsigned long size, width = 0, height = 0;
+		const unsigned char *png[MENU_VECTOR_LAYERS];
+		unsigned long size[MENU_VECTOR_LAYERS], width = 0, height = 0;
 		unsigned char *pixels;
+		char const *name;
+		int vector, layers, sliced;
+		long frame_width, frame_height;
+		float slice[4 * MENU_VECTOR_LAYERS], scale;
 
 		for (index = 0; index < art_count && art[index].decode_state != _art_decode_queued; index++)
 			;
 		if (index == art_count)
 			break;
 		art[index].decode_state = _art_decode_decoding;
-		png = art[index].decode_png;
-		size = art[index].decode_png_size;
+		memcpy(png, art[index].decode_png, sizeof(png));
+		memcpy(size, art[index].decode_png_size, sizeof(size));
+		/* (the entry stays as it is while it decodes: art_decode_forget) */
+		name = art[index].png;
+		vector = art[index].vector;
+		layers = art[index].layers;
+		frame_width = art[index].frame_width;
+		frame_height = art[index].frame_height;
+		sliced = art[index].sliced;
+		memcpy(slice, art[index].slice, sizeof(slice));
+		scale = art[index].decode_scale;
 		pthread_mutex_unlock(&art_lock);
-		pixels = hud_hires_png_pixels(png, size, &width, &height);
+		pixels = art_pixels(name, vector, layers, png, size, frame_width, frame_height, sliced ? slice : NULL, scale,
+			&width, &height);
 		pthread_mutex_lock(&art_lock);
 		art[index].pixels = pixels;
 		art[index].width = width;
@@ -1419,25 +1663,20 @@ static void *art_decode_thread(void *unused)
 	return NULL;
 }
 
-void halo_menus_art_ahead(void const *texture)
+/* an entry's PNG or SVGs queued for the decoding threads (SVGs drawn at
+scale) */
+static void art_queue(long index, float scale)
 {
-	unsigned long slot = art_slot(((const unsigned long *)texture)[1]);
-	long index = art_lookup[slot] ? art_lookup[slot] - 1 : -1;
-	const unsigned char *png;
-	unsigned long size = 0;
+	const unsigned char *png[MENU_VECTOR_LAYERS] = { NULL };
+	unsigned long size[MENU_VECTOR_LAYERS] = { 0 };
 
-	if (index < 0 || art[index].texture || art[index].failed || !art[index].png ||
-		art[index].decode_state != _art_decode_none)
-	{
-		return;
-	}
-	/* (the PNG found here: the files' table is the game thread's) */
-	png = file_data(art[index].png, &size);
-	if (!png)
+	/* (the files found here: the files' table is the game thread's) */
+	if (!art_files(index, png, size))
 		return;
 	pthread_mutex_lock(&art_lock);
-	art[index].decode_png = png;
-	art[index].decode_png_size = size;
+	memcpy(art[index].decode_png, png, sizeof(png));
+	memcpy(art[index].decode_png_size, size, sizeof(size));
+	art[index].decode_scale = scale;
 	art[index].decode_state = _art_decode_queued;
 	if (art_decoders < ART_DECODE_THREADS)
 	{
@@ -1457,6 +1696,47 @@ void halo_menus_art_ahead(void const *texture)
 	pthread_mutex_unlock(&art_lock);
 }
 
+void halo_menus_art_ahead(void const *texture)
+{
+	unsigned long slot = art_slot(((const unsigned long *)texture)[1]);
+	long index = art_lookup[slot] ? art_lookup[slot] - 1 : -1;
+
+	if (index < 0 || art[index].texture || art[index].failed || !art[index].png ||
+		art[index].decode_state != _art_decode_none)
+	{
+		return;
+	}
+	art_queue(index, art[index].vector ? art_scale() : 0.0f);
+}
+
+void menu_art_begin_frame(void)
+{
+	static float drawn_scale;
+	float scale;
+	long index;
+	int changed = 0;
+
+	if (!art_vector_count)
+		return;
+	scale = art_scale();
+	if (drawn_scale > 0.0f && !art_scale_changed(drawn_scale, scale))
+		return;
+	drawn_scale = scale;
+	for (index = 0; index < art_count; index++)
+	{
+		if (!art[index].vector || !art[index].texture || !art_scale_changed(art[index].scale, scale))
+			continue;
+		/* (drawn again ahead, at the new scale; waited for by its next draw) */
+		xgpu_image_delete(art[index].texture);
+		art[index].texture = 0;
+		changed = 1;
+		if (art[index].decode_state == _art_decode_none)
+			art_queue(index, scale);
+	}
+	if (changed)
+		xgpu_texture_replacements_changed();
+}
+
 unsigned int menu_art_texture(unsigned long data, unsigned long *levels)
 {
 	unsigned long slot;
@@ -1474,6 +1754,7 @@ unsigned int menu_art_texture(unsigned long data, unsigned long *levels)
 	{
 		unsigned char *pixels = NULL;
 		unsigned long width = 0, height = 0;
+		float scale = 0.0f;
 		int decoded = 0;
 
 		/* (decoded ahead, or being decoded: waited for; queued, and
@@ -1486,18 +1767,30 @@ unsigned int menu_art_texture(unsigned long data, unsigned long *levels)
 			pixels = art[index].pixels;
 			width = art[index].width;
 			height = art[index].height;
+			scale = art[index].decode_scale;
 			art[index].pixels = NULL;
 			decoded = 1;
 		}
 		art[index].decode_state = _art_decode_none;
 		pthread_mutex_unlock(&art_lock);
+		/* (SVGs drawn ahead for a scale the display has left since: drawn again) */
+		if (decoded && art[index].vector && art_scale_changed(scale, art_scale()))
+		{
+			free(pixels);
+			pixels = NULL;
+			decoded = 0;
+		}
 		if (!decoded)
 		{
-			unsigned long size = 0;
-			const unsigned char *png = file_data(art[index].png, &size);
+			const unsigned char *png[MENU_VECTOR_LAYERS] = { NULL };
+			unsigned long size[MENU_VECTOR_LAYERS] = { 0 };
 
-			pixels = png ? hud_hires_png_pixels(png, size, &width, &height) : NULL;
+			scale = art[index].vector ? art_scale() : 0.0f;
+			pixels = art_files(index, png, size) ? art_pixels(art[index].png, art[index].vector, art[index].layers,
+				png, size, art[index].frame_width, art[index].frame_height,
+				art[index].sliced ? art[index].slice : NULL, scale, &width, &height) : NULL;
 		}
+		art[index].scale = scale;
 		art[index].texture = pixels ? hud_hires_pixels_texture(pixels, width, height, &art[index].levels) : 0;
 		if (!art[index].texture)
 		{

@@ -127,6 +127,7 @@ Called from the main loop every frame (main.c).
 #include "game/game_allegiance.h"
 #include "bots.h"
 #include "vehicle_hijack.h"
+#include "network_coop.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -165,6 +166,7 @@ void network_distributed_remote_kind_statistics(short kind, long *corrections, l
 void network_distributed_substep_request_statistics(long *asked, long *corrected, long *missed, long *taken);
 void network_distributed_batch_bytes(long *to_host, long *to_clients, short *clients);
 void network_distributed_batch_datagrams(long *to_host, long *to_clients);
+void network_distributed_type_bytes(long bytes[256]);
 void network_distributed_divergence(long *samples, long *apart, real *mean, real *largest);
 void network_distributed_player_divergence(short player_index, long *samples, long *apart);
 void network_distributed_item_statistics(long *creates, long *deletes, long *failures, long *removed);
@@ -253,6 +255,10 @@ static struct
 	long elevator_index;
 	long elevator_stood;
 	long elevator_stopped;
+	/* debug.network_test_deck's: the vehicle the first player was stood on
+	(NONE before) */
+	boolean deck;
+	long deck_vehicle;
 	/* debug.network_test_vehicle_seat's "<vehicle>:<seat>" */
 	char vehicle_name[64];
 	char seat_label[64];
@@ -273,6 +279,9 @@ static struct
 	/* debug.network_test_ping's, and the steps done this game */
 	real ping_time;
 	short ping_steps;
+	/* debug.network_test_teammate_ping's, and whether it pinged this game */
+	real teammate_ping_time;
+	boolean teammate_pinged;
 	long score_to_win;
 	/* the most players the host's games take (debug.network_test_most_players;
 	0: the game's own) */
@@ -339,6 +348,17 @@ static boolean network_test_variant(
 	return TRUE;
 }
 
+/* whether a test's settings that change the game's simulation work (the
+HALO_ROYALE_* ones, debug.bot_player's and debug.bots_weapon): in a network
+test's run alone (debug.network_test, as HALO_NETWORK_TEST_QUIT works only
+in one), never in a player's game, where one machine's would part it from
+the others' or give its player what the rules do not */
+boolean network_test_hooks(
+	void)
+{
+	return config_string("debug.network_test")[0] != 0;
+}
+
 static void network_test_read_settings(
 	void)
 {
@@ -394,6 +414,8 @@ static void network_test_read_settings(
 	network_test.kill_interval = (real)config_real("debug.network_test_kill");
 	network_test.shoot_interval = (real)config_real("debug.network_test_shoot");
 	network_test.vehicle_time = (real)config_real("debug.network_test_vehicle");
+	network_test.deck = config_boolean("debug.network_test_deck") != 0;
+	network_test.deck_vehicle = NONE;
 	network_test.hitch_seconds = (real)config_real("debug.network_test_hitch");
 	network_test.pickup_time = (real)config_real("debug.network_test_pickup");
 	network_test.camouflage_time = (real)config_real("debug.network_test_camouflage");
@@ -404,6 +426,7 @@ static void network_test_read_settings(
 	network_test.chat_time = (real)config_real("debug.network_test_chat");
 	network_test.party_time = (real)config_real("debug.network_test_party");
 	network_test.ping_time = (real)config_real("debug.network_test_ping");
+	network_test.teammate_ping_time = (real)config_real("debug.network_test_teammate_ping");
 	snprintf(network_test.pickup_weapon, sizeof(network_test.pickup_weapon), "%s",
 		config_string("debug.network_test_pickup_weapon"));
 	{
@@ -763,6 +786,35 @@ static void network_test_log_players(
 				to_host, to_clients, (int)clients, clients ? to_clients / clients : 0L);
 			network_distributed_batch_datagrams(&to_host, &to_clients);
 			platform_log("network test: datagrams to host %ld to clients %ld a second", to_host, to_clients);
+			/* (the host: the message types of those bytes, the largest five) */
+			if (game_connection() == _game_connection_network_server)
+			{
+				long bytes[256];
+				char text[160];
+				short taken[5];
+				short rank;
+
+				network_distributed_type_bytes(bytes);
+				text[0] = 0;
+				for (rank = 0; rank < 5; rank++)
+				{
+					short type, best = NONE;
+
+					for (type = 0; type < 256; type++)
+					{
+						short other;
+
+						for (other = 0; other < rank && taken[other] != type; other++)
+							;
+						if (other == rank && bytes[type] && (best == NONE || bytes[type] > bytes[best]))
+							best = type;
+					}
+					taken[rank] = best;
+					if (best != NONE)
+						snprintf(text + strlen(text), sizeof(text) - strlen(text), " %d:%ld", (int)best, bytes[best]);
+				}
+				platform_log("network test: bytes to clients by message type%s", text);
+			}
 			/* (the host's actors' states of those, and the entries a press or
 			an aim alone sent) */
 			if (game_connection() == _game_connection_network_server)
@@ -1250,6 +1302,64 @@ static void network_test_vehicle(
 	}
 }
 
+/* debug.network_test_deck: the first player dropped onto the top of the
+vehicle the last player drives (debug.network_test_vehicle), a second after
+they take its wheel, to ride its deck; each frame from then on logs where the
+first player's view and the vehicle are drawn (network_test_deck_frame) */
+static void network_test_deck_stand(
+	void)
+{
+	long first_unit = player_control_get_unit_index(0);
+	long last_unit = NONE;
+	struct data_iterator iterator;
+	struct player_datum *player;
+	struct object_datum *vehicle;
+	real_point3d stand;
+
+	data_iterator_new(&iterator, player_data);
+	while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
+		last_unit = player->unit_index;
+	if (first_unit == NONE || last_unit == NONE || last_unit == first_unit ||
+		object_get(last_unit)->object.parent_object_index == NONE)
+	{
+		platform_log("network test: deck: the last player drives nothing");
+		return;
+	}
+	network_test.deck_vehicle = object_get_ultimate_parent(last_unit);
+	vehicle = object_get(network_test.deck_vehicle);
+	stand = vehicle->object.bounding_sphere_center;
+	stand.z += 0.5f * vehicle->object.bounding_sphere_radius + 1.0f;
+	object_set_position(first_unit, &stand, NULL, NULL);
+	platform_log("network test: deck: the first player dropped onto vehicle %lx at (%.2f %.2f %.2f)",
+		network_test.deck_vehicle, stand.x, stand.y, stand.z);
+}
+
+/* (each frame) where the first player's view was drawn the frame before,
+and the deck's vehicle's root node as drawn now */
+static void network_test_deck_frame(
+	void)
+{
+	real_matrix4x3 const *nodes;
+	real_point3d camera;
+	long unit_index = player_control_get_unit_index(0);
+	struct biped_datum *biped;
+
+	if (network_test.deck_vehicle == NONE || !game_in_progress() || !object_try_and_get(network_test.deck_vehicle) ||
+		unit_index == NONE || config_boolean("debug.null_renderer") ||
+		!render_interpolation_drawn_view_position(0, &camera))
+	{
+		return;
+	}
+	nodes = render_interpolation_object_node_matrices(network_test.deck_vehicle);
+	if (!nodes)
+		nodes = object_get_node_matrix(network_test.deck_vehicle, 0);
+	biped = (struct biped_datum *)object_try_and_get_and_verify_type(unit_index, _object_mask_biped);
+	platform_log("network test: deck frame %llu tick %ld view %.4f %.4f %.4f vehicle %.4f %.4f %.4f%s",
+		network_test_microseconds(), game_time_get(), camera.x, camera.y, camera.z,
+		nodes[0].position.x, nodes[0].position.y, nodes[0].position.z,
+		biped && biped->biped.riding_object_index == network_test.deck_vehicle ? " riding" : "");
+}
+
 /* debug.network_test_profiles: each local player named plays with a profile
 of their own ("Player <n>", made if they have none or a default one) with
 the values given in it, as Settings sets them; "<player>:<setting>=<value>,
@@ -1284,6 +1394,21 @@ static void network_test_profiles(
 
 			name[7] = (wchar_t)(L'1' + local_player_index);
 			profile_index = player_profile_new(local_player_index, name);
+			/* (player 1's, made by an earlier test of the same saves: taken as
+			the menus take it, the one used last, else the first, so a test
+			goes on with its files, a co-op host's saved game's) */
+			if (profile_index == NONE && local_player_index == 0)
+			{
+				profile_index = player_ui_get_player1_last_used_profile_index();
+				if (profile_index == NONE)
+				{
+					word count = 1;
+
+					player_profiles_enumerate_available_to_local_player_index(NONE, &count, &profile_index, FALSE);
+					if ((short)count <= 0)
+						profile_index = NONE;
+				}
+			}
 			if (profile_index == NONE || !player_profile_get(profile_index, &profile) ||
 				!player_settings_profile_folder(profile_index, folder, sizeof(folder)))
 			{
@@ -2477,6 +2602,14 @@ static void network_test_elevator_choose(
 	platform_log("network test: elevators %ld, riding %lx", count, network_test.elevator_index);
 }
 
+/* whether this machine switches the structure bsp to the elevator's and
+sends it: the host, or the campaign on this machine alone */
+static boolean network_test_elevator_driver(
+	void)
+{
+	return network_test.mode == _network_test_host || network_test.mode == _network_test_campaign;
+}
+
 /* the elevator's floor straight down from above the point (from well above
 it, through the structure's floors and ceilings: a ray that starts outside
 the structure finds nothing), if it is there */
@@ -2600,7 +2733,7 @@ static void network_test_elevator_update(
 			platform.z += 0.5f;
 			if (scenario_leaf_index_from_point(&platform) == NONE)
 			{
-				if (network_test.mode == _network_test_host && count > 1 && game_time_get() % (3 * TICKS_PER_SECOND) < TICKS_PER_SECOND)
+				if (network_test_elevator_driver() && count > 1 && game_time_get() % (3 * TICKS_PER_SECOND) < TICKS_PER_SECOND)
 				{
 					platform_log("network test: elevator not in structure bsp %d: switching", global_structure_bsp_index_get());
 					main_switch_structure_bsp((short)((global_structure_bsp_index_get() + 1) % count));
@@ -2618,7 +2751,7 @@ static void network_test_elevator_update(
 	device = device_get(network_test.elevator_index);
 	if (device->device.position_velocity != 0.0f)
 		network_test.elevator_stopped = game_time_get();
-	else if (network_test.mode == _network_test_host && game_time_get() - network_test.elevator_stopped >= 2 * TICKS_PER_SECOND)
+	else if (network_test_elevator_driver() && game_time_get() - network_test.elevator_stopped >= 2 * TICKS_PER_SECOND)
 	{
 		real target = device->device.position < 0.5f ? 1.0f : 0.0f;
 
@@ -2637,10 +2770,11 @@ void network_test_elevator_frame(
 	struct player_datum *player;
 	long node;
 	real_matrix4x3 const *drawn;
-	char line[512];
+	char line[1024];
 	int length;
 	long local_unit;
 
+	network_test_deck_frame();
 	if (network_test.elevator_index == NONE || !game_in_progress() || !object_try_and_get(network_test.elevator_index))
 		return;
 	node = network_test_elevator_node(network_test.elevator_index);
@@ -2679,6 +2813,28 @@ void network_test_elevator_frame(
 			with debug.null_renderer, which draws none) */
 			if (!config_boolean("debug.null_renderer") && render_interpolation_drawn_view_position(0, &camera))
 				length += snprintf(line + length, sizeof(line) - length, " view %.4f", camera.z);
+		}
+	}
+	/* (and each body on it: a dead biped, drawn and as the tick has it) */
+	{
+		struct object_iterator bodies;
+		struct biped_datum *body;
+
+		object_iterator_new(&bodies, _object_mask_biped, 0);
+		while ((body = (struct biped_datum *)object_iterator_next(&bodies)) != NULL && length < (int)sizeof(line) - 64)
+		{
+			real_matrix4x3 const *nodes;
+
+			if (!TEST_FLAG(body->object.damage_flags, _object_dead_bit) ||
+				body->biped.elevator_object_index != network_test.elevator_index)
+			{
+				continue;
+			}
+			nodes = render_interpolation_object_node_matrices(bodies.index);
+			length += snprintf(line + length, sizeof(line) - length, " | b%lx drawn %.4f tick %.4f",
+				(long)DATUM_INDEX_TO_ABSOLUTE_INDEX(bodies.index),
+				nodes ? nodes[0].position.z : object_get_node_matrix(bodies.index, 0)->position.z,
+				body->object.position.z);
 		}
 	}
 	platform_log("%s", line);
@@ -2944,6 +3100,22 @@ void network_test_update(
 			network_test_party();
 		if (network_test.ping_time > 0.0f)
 			network_test_pings();
+		/* debug.network_test_teammate_ping: an ally's ping, once a game */
+		if (network_test.teammate_ping_time > 0.0f)
+		{
+			long start = (long)(network_test.teammate_ping_time * TICKS_PER_SECOND);
+
+			if (game_time_get() < start - TICKS_PER_SECOND)
+			{
+				network_test.teammate_pinged = FALSE;
+			}
+			else if (game_time_get() >= start && !network_test.teammate_pinged)
+			{
+				network_test.teammate_pinged = TRUE;
+				platform_log("network test: a teammate's ping %s",
+					network_markers_ping_teammate() ? "sent" : "not sent");
+			}
+		}
 		/* debug.network_test_chat: each machine's player says a line to
 		everyone that many seconds in, one to the team two seconds on, and
 		one to the vehicle two more on, the host having seated the last two
@@ -3095,6 +3267,12 @@ void network_test_update(
 
 			if (game_time_get() >= enter_time && game_time_get() - enter_time < TICKS_PER_SECOND)
 				network_test_vehicle(TRUE);
+			if (network_test.deck && network_test.deck_vehicle == NONE &&
+				game_time_get() >= enter_time + TICKS_PER_SECOND &&
+				game_time_get() - enter_time - TICKS_PER_SECOND < TICKS_PER_SECOND)
+			{
+				network_test_deck_stand();
+			}
 			if (game_time_get() >= enter_time + 15 * TICKS_PER_SECOND &&
 				game_time_get() - enter_time - 15 * TICKS_PER_SECOND < TICKS_PER_SECOND)
 			{
@@ -3195,6 +3373,16 @@ void network_test_update(
 			{
 				network_test.postgame_seconds = 0.0f;
 				network_game_server_reset_to_pregame(global_network_game_server_get());
+			}
+			/* (HALO_NETWORK_TEST_QUIT=<seconds>: the last game of the list
+			over and its scores shown that long, the test is done, rather
+			than waiting on the scores for debug.exit_after: a long game's
+			run, a Royale match's, ends with it) */
+			else if (getenv("HALO_NETWORK_TEST_QUIT") && atoi(getenv("HALO_NETWORK_TEST_QUIT")) > 0 &&
+				network_test.postgame_seconds >= (real)atoi(getenv("HALO_NETWORK_TEST_QUIT")))
+			{
+				platform_log("network test: the last game is over: quitting (HALO_NETWORK_TEST_QUIT)");
+				exit(0);
 			}
 		}
 	}
@@ -3389,6 +3577,8 @@ void network_test_update(
 
 					if (!ui_widget_port_cooperative_level_choose(path, _game_difficulty_level_normal))
 						platform_log("network test: %s is not a campaign level, for co-op", path);
+					/* (co-op HOST's CONTINUE: coop_menu.inc) */
+					network_coop_continue_request(config_boolean("debug.network_test_coop_continue") != 0);
 					platform_log("network test: game %d, co-op", network_test.variant_index + 1);
 				}
 				else

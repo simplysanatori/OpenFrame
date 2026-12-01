@@ -215,9 +215,22 @@ REPLACE = [None, "controller", "build_number", "pid"]
 XBOX_BITMAPS = {
     "ui\\shell\\bitmaps\\colors_sm", "ui\\shell\\bitmaps\\mp_map_grafix", "ui\\shell\\bitmaps\\sp_levels",
     "ui\\shell\\main_menu\\difficulty_select\\difficulty_options",
-    "ui\\shell\\main_menu\\difficulty_select\\difficulty_options_small", "ui\\shell\\main_menu\\halo_logo",
+    "ui\\shell\\main_menu\\difficulty_select\\difficulty_options_small",
     "ui\\shell\\main_menu\\settings_select\\player_setup\\player_profile_edit\\color_edit\\player_color_marine_large",
 }
+# the PC bitmaps drawn from a contributor's vector element (port/assets/menus/
+# vector: the vector rebuilds' element library, AGPL-3.0), at the size they
+# are shown (port/linux/src/menu_vector.c): each frame's SVG, width and
+# height (in the menus' units), and its slice (the edges kept as it
+# stretches: the element's sizing), or None for one stretched whole
+VECTOR_BITMAPS = {
+    "ui\\shell\\main_menu\\halo_logo": [("vector/elements/halo-logo-3bb24336857b.svg", 640, 256, None)],
+}
+# the port's own bitmaps of vector elements, by name: each frame's SVGs
+# (one, or two separated by a space, the second over the first), width,
+# height and slice (four edges for each SVG, its element's sizing), for the
+# screens whose originals have frames (<item backdrop=...>); none yet
+VECTOR_PORT_BITMAPS = {}
 # the frames with no redraw that are drawn from a frame of the Xbox map's
 # bitmap of the same name, whose other frames differ (<frame map=...>):
 # the same picture, or for the profile settings the Xbox's for the same
@@ -423,6 +436,7 @@ class Art:
         self.added_frames = []  # (our bitmap, Xbox bitmap, its frame): port_settings.BITMAP_FRAMES
         self.svgs = []
         self.pngs = []
+        self.vectors = []  # the SVGs of VECTOR_BITMAPS' frames
 
     def title(self, name: str, text: str) -> str:
         """a <bitmap> of a title this port has that the PC version has not:
@@ -518,8 +532,20 @@ class Art:
     def frame_sources(self, relative: str, index: int, count: int) -> list:
         return [relative, f"{relative}__0"] if count == 1 else [f"{relative}__{index}"]
 
+    def vector_bitmap(self, name: str, frames: list) -> str:
+        """a <bitmap> of vector elements' SVGs, which the game draws"""
+        lines = [f"\t<bitmap{attributes([('name', name)])}>"]
+        for svg, width, height, slice_ in frames:
+            self.vectors += svg.split()
+            lines.append(f"\t\t<frame{attributes([('svg', svg), ('width', width), ('height', height), ('slice', slice_)])}/>")
+        lines.append("\t</bitmap>")
+        return "\n".join(lines)
+
     def bitmap(self, tag: str) -> str:
-        """a <bitmap> for the bitmap tag, its frames drawn"""
+        """a <bitmap> for the bitmap tag, its frames drawn (or a vector
+        element's SVGs, drawn by the game: VECTOR_BITMAPS)"""
+        if tag in VECTOR_BITMAPS:
+            return self.vector_bitmap(our_name(tag), VECTOR_BITMAPS[tag])
         group = self.tags.load(tag, "bitmap")
         data, sequences = group["bitmap data"], group["bitmap group sequence"]
         relative = tag.replace("\\", "/")[3:]
@@ -916,6 +942,8 @@ def main() -> None:
     # (the Campaign screen's SOLO and CO-OP: port/assets/menus/screens/campaign.xml; its hyphen menu_item_frames's)
     lines.append(art.port_picture("main_menu/menu_solo", port_settings.menu_item_frames("SOLO", art.redraws)))
     lines.append(art.port_picture("main_menu/menu_coop", port_settings.menu_item_frames("CO-OP", art.redraws)))
+    # (the new engine's items' frames: vector elements)
+    lines += [art.vector_bitmap(name, frames) for name, frames in sorted(VECTOR_PORT_BITMAPS.items())]
     lines.append(art.port_picture("mods/status", port_settings.mod_status_frames(ROOT / "port/assets/icons/lucide")))
     lines.append(art.port_picture("mods/status_small",
                                   port_settings.mod_status_frames(ROOT / "port/assets/icons/lucide", 16)))
@@ -1033,6 +1061,7 @@ def main() -> None:
     (MENUS / "UNWIRED.md").write_text("\n".join(report))
     files = sorted(path.relative_to(MENUS).as_posix() for path in MENUS.rglob("*.xml"))
     files += sorted(art.pngs)
+    files += sorted(set(art.vectors))
     (MENUS / "menus.json").write_text(json.dumps({
         "comment": "The menus' files the game embeds (tools/ce_menus.py, tools/embed_assets.py).",
         "files": files,

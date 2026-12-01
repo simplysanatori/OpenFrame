@@ -124,6 +124,8 @@ symbols in this file:
 #include "text/text_group.h"
 #include "units/unit_definitions.h"
 #include "units/units.h"
+#include "royale.h" /* port: port/linux/game/royale.c */
+#include "royale_cinema.h" /* port: port/linux/game/royale_cinema.c */
 #ifdef HALO_VR
 #include "../../port/linux/src/vr.h"
 /* port/linux/game/vr_render.c: the marks over the world (the teammates'
@@ -314,6 +316,59 @@ boolean scripted_show_hud_help_text(
 {
 	hud_scripted_globals->show_hud_help_text = show;
 	return hud_scripted_globals->show_hud_help_text;
+}
+
+/* port: the HUD's state that the frames drawing it stepped (the weapon's
+and the unit's flash times, the crosshairs' flashes, the unit HUD's state
+made anew, the warning sounds and the vitality they compare), once a tick
+as it begins: the time and the state the frames after the last tick saw,
+and for the players and in the way hud_draw_screen drew them (the first
+local player alone in one window: a cinematic, a game of one screen; the
+HUD shown, its unit's interfaces in a camera of the player's). The frames
+stepped it as often as they were drawn: between two frames several ticks (a
+cutscene's skip, sixteen times its speed), so the game played at another
+frame rate was another game (OpenH1 #1233). They only draw it now, a tick
+behind at most, as the player effects (player_effect_tick_begin). */
+static boolean hud_shown(
+	void);
+
+void hud_tick_begin(
+	void)
+{
+	short local_player_index;
+	boolean single_window = game_engine_force_single_screen() || cinematic_in_progress();
+
+	for (local_player_index = local_player_get_next(NONE);
+		local_player_index != NONE;
+		local_player_index = local_player_get_next(local_player_index))
+	{
+		long player_index = local_player_get_player_index(local_player_index);
+		struct player_datum *player;
+
+		if (player_index == NONE)
+			continue;
+		if (single_window && local_player_index != local_player_get_next(NONE))
+			break;
+		player = player_get(player_index);
+		if (!hud_shown())
+		{
+			hud_play_unit_sounds(player, FALSE);
+			continue;
+		}
+		/* (hud_draw_screen: a camera of the player's, not the scripts') */
+		if (player->unit_index != NONE && !*director_camera_scripted)
+		{
+			hud_weapon_interface_tick(player);
+			hud_play_unit_sounds(player, hud_scripted_globals->show_hud);
+			hud_unit_interface_tick(player);
+		}
+		else
+		{
+			hud_play_unit_sounds(player, hud_scripted_globals->show_hud);
+		}
+	}
+
+	return;
 }
 
 void hud_update(
@@ -1226,6 +1281,7 @@ static void hud_draw_player_name(
 	struct player_datum const *player = player_get(player_index);
 	long font_index = hud_get_font_index();
 	real_point3d head_position;
+	real_point3d eye_position;
 	real_point3d view_position;
 	real_point2d screen_position;
 	wchar_t name[NUMBEROF(player->name) + 1];
@@ -1242,16 +1298,17 @@ static void hud_draw_player_name(
 	distance = distance3d(&render.camera.position, &head_position);
 	if (!ally && distance >= enemy_range)
 		return;
-	if (!ally &&
-		(unit_get(player->unit_index)->unit.active_camouflage > 0.5f ||
-		!hud_player_name_in_sight(player->unit_index, &head_position)))
-	{
+	if (!ally && unit_get(player->unit_index)->unit.active_camouflage > 0.5f)
 		return;
-	}
+	eye_position = head_position;
 	/* (where the game draws a teammate's triangle) */
 	head_position.z += 0.30000001f;
 	matrix4x3_transform_point(&render.frustum.world_to_view, &head_position, &view_position);
 	if (!render_camera_view_to_screen(&render.camera, &render.frustum, &view_position, &screen_position))
+		return;
+	/* port: the line-of-sight ray only for a name that's on screen (the
+	ray is aimed at the head itself, below the name) */
+	if (!ally && !hud_player_name_in_sight(player->unit_index, &eye_position))
 		return;
 	/* (where the point is, not the nearest whole unit, that the name keeps
 	to the player: hud_draw_mark_begin) */
@@ -1652,7 +1709,8 @@ void hud_draw_screen(
 	void)
 {
 	long player_index = local_player_get_player_index(render.local_player_index);
-	director_perspective perspective = director_get_perspective(render.local_player_index);
+	director_perspective perspective = (director_perspective)royale_cinema_hud_perspective(render.local_player_index,
+		(short)director_get_perspective(render.local_player_index)); /* port: royale_cinema.c */
 
 	rasterizer_hud_begin();
 	if (player_index != NONE)
@@ -1737,7 +1795,7 @@ void hud_draw_screen(
 				halo_vr_hud_group(HALO_VR_HUD_GROUP_CENTRE);
 #endif
 				hud_show_action_response(player_index);
-				hud_play_unit_sounds(player, hud_scripted_globals->show_hud);
+				/* port: (the warning sounds, once a tick: hud_tick_begin) */
 #ifdef HALO_VR
 				halo_vr_hud_group(HALO_VR_HUD_BY_ANCHOR);
 #endif
@@ -1756,13 +1814,10 @@ void hud_draw_screen(
 			else
 			{
 				hud_show_action_response(player_index);
-				hud_play_unit_sounds(player, hud_scripted_globals->show_hud);
 			}
 		}
-		else
-		{
-			hud_play_unit_sounds(player, FALSE);
-		}
+		/* port: (the warning sounds, once a tick, hud_tick_begin: the frames
+		played them, their state game state) */
 
 #ifdef HALO_VR
 		halo_vr_hud_group(HALO_VR_HUD_GROUP_CENTRE);
@@ -1777,6 +1832,8 @@ void hud_draw_screen(
 		network_votekick_draw(render.local_player_index);
 		/* port: Basic Training's step, its progress and its skip buttons */
 		basic_training_draw(render.local_player_index);
+		/* port: Royale's HUD and its lanes' (port/linux/game/royale.c) */
+		royale_draw(render.local_player_index);
 		mcc_hud_view_end(); /* port: no frame choice leaks to another view */
 	}
 
@@ -1796,7 +1853,8 @@ void hud_draw_vr_crosshairs(
 	void)
 {
 	long player_index = local_player_get_player_index(render.local_player_index);
-	director_perspective perspective = director_get_perspective(render.local_player_index);
+	director_perspective perspective = (director_perspective)royale_cinema_hud_perspective(render.local_player_index,
+		(short)director_get_perspective(render.local_player_index)); /* port: royale_cinema.c */
 
 	if (player_index != NONE && hud_shown() &&
 		perspective != _director_perspective_neutral &&
@@ -1822,7 +1880,8 @@ void hud_draw_vr_zoomed(
 	void)
 {
 	long player_index = local_player_get_player_index(render.local_player_index);
-	director_perspective perspective = director_get_perspective(render.local_player_index);
+	director_perspective perspective = (director_perspective)royale_cinema_hud_perspective(render.local_player_index,
+		(short)director_get_perspective(render.local_player_index)); /* port: royale_cinema.c */
 
 	if (player_index != NONE && hud_shown() &&
 		perspective != _director_perspective_neutral &&
@@ -1849,7 +1908,8 @@ void hud_draw_vr_world_marks(
 	void)
 {
 	long player_index = local_player_get_player_index(render.local_player_index);
-	director_perspective perspective = director_get_perspective(render.local_player_index);
+	director_perspective perspective = (director_perspective)royale_cinema_hud_perspective(render.local_player_index,
+		(short)director_get_perspective(render.local_player_index)); /* port: royale_cinema.c */
 
 	if (player_index == NONE || cinematic_in_progress() || hud_hidden_by_player())
 		return;

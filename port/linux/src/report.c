@@ -307,7 +307,7 @@ static void report_frame_log_hold(unsigned long index, long long micros)
 			if (frame_log)
 				atexit(report_frame_log_at_exit);
 			if (frame_log)
-				fprintf(frame_log, "# frame log 2: seconds frame gpu render waited cpu (microseconds; gpu the frame's own)\n");
+				fprintf(frame_log, "# frame log 3: seconds frame gpu render waited cpu paced (microseconds; gpu the frame's own; paced the part of waited the frame cap or vsync asked for)\n");
 			else
 				platform_log("debug.frame_log: cannot write %s", path);
 		}
@@ -328,9 +328,9 @@ static void report_frame_log(unsigned long index, long long micros, const struct
 
 	if (!frame_log || seconds < 0.0)
 		return;
-	fprintf(frame_log, "%.6f %lld %ld %lu %lu %lld\n", seconds, micros,
+	fprintf(frame_log, "%.6f %lld %ld %lu %lu %lld %lu\n", seconds, micros,
 		work->gpu == REPORT_GPU_UNKNOWN ? -1L : (long)work->gpu, (unsigned long)work->render,
-		(unsigned long)work->waited, frame_log_held[index % FRAME_GPU_ROWS].cpu);
+		(unsigned long)work->waited, frame_log_held[index % FRAME_GPU_ROWS].cpu, (unsigned long)work->paced);
 	if (frame_log_seconds > 0.0 && seconds >= frame_log_seconds - 1e-9)
 	{
 		fclose(frame_log);
@@ -367,6 +367,12 @@ Text, a line each:
       pipeline keys defined (the backend builds a pipeline for each)
   s <tick> <frames> <average ms> <1% low fps> <0.1% low fps>
       every DEMO_PERF_SUMMARY_SECONDS, of the frames since the last
+  c <tick> {<ms> <calls> <section>}...
+      with debug.timings on, after each summary: the game thread's busiest
+      CPU sections (at most DEMO_PERF_SECTIONS, the most first), each's
+      milliseconds and calls a frame over the last frames profile.c keeps
+      (profile_port_busiest, the performance overlay's), the section's name
+      with its spaces as underscores
   # end <last tick>
 At 240 frames a second about 0.5 MB a minute, written through the C
 library's buffer (DEMO_PERF_BUFFER), flushed at each summary. The logs of
@@ -378,6 +384,7 @@ tools/demo_info.py --perf joins a demo and its log. */
 #define DEMO_PERF_SUMMARY_SECONDS 10
 #define DEMO_PERF_SUMMARY_FRAMES 16384
 #define DEMO_PERF_BUFFER (64 * 1024)
+#define DEMO_PERF_SECTIONS 8
 
 /* demo.h's (port/linux/game/demo.c): the listener told as a recording
 starts and stops */
@@ -386,6 +393,8 @@ void demo_set_recording_listener(demo_recording_listener listener);
 /* game_time.c's (boolean: the engine's byte) */
 unsigned char game_time_initialized(void);
 long game_time_get(void);
+/* profile.c's (debug.timings; none with it off) */
+short profile_port_busiest(char const **names, float *milliseconds, float *calls, short most);
 
 static struct
 {
@@ -407,6 +416,26 @@ static int demo_perf_compare(const void *first, const void *second)
 	uint32_t a = *(const uint32_t *)first, b = *(const uint32_t *)second;
 
 	return a < b ? 1 : a > b ? -1 : 0;
+}
+
+/* (debug.timings) the game thread's busiest CPU sections, a c line */
+static void demo_perf_sections(long tick)
+{
+	char const *names[DEMO_PERF_SECTIONS];
+	float milliseconds[DEMO_PERF_SECTIONS], calls[DEMO_PERF_SECTIONS];
+	short count = profile_port_busiest(names, milliseconds, calls, DEMO_PERF_SECTIONS), index;
+	char const *letter;
+
+	if (count <= 0)
+		return;
+	fprintf(demo_perf.file, "c %ld", tick);
+	for (index = 0; index < count; index++)
+	{
+		fprintf(demo_perf.file, " %.3f %.1f ", (double)milliseconds[index], (double)calls[index]);
+		for (letter = names[index] && *names[index] ? names[index] : "?"; *letter; letter++)
+			fputc(*letter == ' ' || *letter == '\t' ? '_' : *letter, demo_perf.file);
+	}
+	fputc('\n', demo_perf.file);
 }
 
 /* the frames since the last summary summed: their count, average, and the
@@ -436,6 +465,7 @@ static void demo_perf_summary(long tick)
 	}
 	fprintf(demo_perf.file, "s %ld %lu %.3f %.1f %.1f\n", tick, count, total / (double)count / 1000.0, lows[0],
 		lows[1]);
+	demo_perf_sections(tick);
 	fflush(demo_perf.file);
 	demo_perf.summary_count = 0;
 }
@@ -522,6 +552,8 @@ static void demo_perf_follow(void)
 		demo_set_recording_listener(demo_perf_listener);
 	}
 }
+
+void bsp3d_cells_frame(long long micros, unsigned long waited);
 
 /* a frame presented: its row, and the events and summary it brings */
 static void demo_perf_frame(long long micros, const struct report_frame_work *work, long long now)
@@ -623,6 +655,8 @@ void report_frame_presented(void)
 		report_frame_log_hold(report_frames.count, micros);
 		report_frames.count++;
 		demo_perf_frame(micros, &demo, now);
+		/* (HALO_BSP3D_CELLS's measures: source/physics/bsp3d.c) */
+		bsp3d_cells_frame(micros, work->waited);
 	}
 	else
 		report_frames.start_ns = now;

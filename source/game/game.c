@@ -121,6 +121,7 @@ struct game_options;
 #include "cseries/cseries.h"
 #include "game/game.h"
 #include "game_modes.h" /* port: port/linux/game/game_modes.c */
+#include "royale_map.h" /* port: port/linux/game/royale_map.c */
 #include "ai/ai.h"
 #include "bink/bink_playback.h"
 #include "bungie_net/network/transport.h"
@@ -372,6 +373,14 @@ static void game_tick_macro_step(
 	/* port: the cameras as the tick begins, which its fast phase decides
 	material effects by (material_effects.c) */
 	material_effects_tick_begin();
+	/* port: the screen's fade and flash, the camera's impulse and shake,
+	the scripted shake and the damage indicators counted down once a tick,
+	as the tick begins (player_effects.c: the frames counted them) */
+	player_effect_tick_begin();
+	/* port: the HUD's flash times, its crosshairs' flashes and its warning
+	sounds, a frame's step once a tick, as the tick begins (hud.c: the
+	frames drawing the HUD stepped them) */
+	hud_tick_begin();
 
 	/* port: a client of another's game, the host's rules (its own cheats and
 	game speed, set before it joined too, put back) */
@@ -385,7 +394,11 @@ static void game_tick_macro_step(
 	/* (the host's actors drive the host's units, which a client of the
 	distributed netcode has from the host: its own would fight the host's
 	positions, and could place objects of their own) */
-	if (!network_game_distributed_client())
+	/* port: a campaign level played as a multiplayer map has no AI
+	(royale_map.c) */
+	if (royale_map_mode())
+		;
+	else if (!network_game_distributed_client())
 		profile_scope(game_tick_ai_section, ai_update();)
 	else
 		profile_scope(game_tick_actors_drive_section, network_actors_drive();)
@@ -447,7 +460,10 @@ static void game_tick_macro_step(
 	/* port: in network co-op only the host runs the scripts. A client running
 	them would place the map's actors and objects a second time and make
 	decisions that belong to the host. */
-	if (!(network_game_distributed_client() && network_coop_active()))
+	if (!(network_game_distributed_client() && network_coop_active()) &&
+		/* port: nor a campaign level played as a multiplayer map: its
+		scripts are its campaign (royale_map.c) */
+		!royale_map_mode())
 		profile_scope(game_tick_hs_section, hs_update();)
 	profile_scope(game_tick_recorded_animations_section, recorded_animations_update();)
 	/* port: the vehicle hijacks under way (port/linux/game/vehicle_hijack.c):
@@ -469,9 +485,22 @@ static void game_tick_after_substeps(
 	profile_scope(game_tick_players_after_section, players_update_after_game();)
 	profile_scope(game_tick_hud_section, hud_update();)
 	profile_scope(game_tick_player_effect_section, player_effect_update();)
+	/* port: the sound classes' fades (sound_class_set_gain, from the scripts
+	and the game's end, in ticks), a tick's step once a tick: their gains are
+	game state (sound_classes.c), and the sound manager stepped them by the
+	frames' clock, so the game state differed between frame rates (#1233).
+	Only the sound manager reads the gains, as it mixes; heard, the fade
+	moves in whole ticks as it did there */
+	sound_classes_update(1);
+	/* port: the letterbox's slide and the chapter titles' time
+	(cinematics.c: they moved with the frames) */
+	cinematic_update();
 	/* port: the wind's step, once a tick (scenario.c: it stepped by the
 	frames' time) */
 	scenario_tick_update();
+	/* port: a co-op host's extra enemies placed (network_coop.c): in the
+	tick, which a demo's playback of the host's ticks runs as they ran */
+	network_coop_tick_end();
 	/* port: and at its end, before the frame draws the lights */
 	game_state_check_data_arrays();
 	lights_port_recover();
@@ -486,6 +515,15 @@ first sub-step, what a player feels in their hands moved in smaller steps
 (1 at game.sim_rate 30, 2 at 60, 4 at 120), the objects of the tick having
 moved; the last ends the tick with the rest of its work. At 30 the one
 sub-step is the whole tick, as game_tick was. Whether the tick ended. */
+/* port: (game_macro_steps_run) */
+static unsigned long game_macro_step_count;
+
+unsigned long game_macro_steps_run(
+	void)
+{
+	return game_macro_step_count;
+}
+
 boolean game_tick_substep(
 	short substep_index)
 {
@@ -499,7 +537,10 @@ boolean game_tick_substep(
 	NETWORK_LATENCY_TRACE(network_latency_trace_step_begun());
 
 	if (substep_index == 0)
+	{
+		game_macro_step_count++;
 		game_tick_macro_step();
+	}
 	profile_scope(game_tick_substeps_section, sim_substep_run(substep_index);)
 	tick_ended = sim_substep_next() == 0;
 	if (tick_ended)
@@ -769,6 +810,14 @@ boolean game_load(
 void network_distributed_new_game(void);
 void network_objects_placed(void);
 
+/* port: the game's seed, the same on every machine of a network game and
+from run to run (Royale's lanes: port/linux/game/royale.c) */
+unsigned long game_options_random_seed(
+	void)
+{
+	return game_globals ? game_globals->options.random_seed : 0;
+}
+
 void game_initialize_for_new_map(
 	void)
 {
@@ -847,7 +896,7 @@ void game_initialize_for_new_map(
 	game_globals->active = TRUE;
 	halo_load_trace("objects.begin", NULL); /* port: loading measurement */
 	objects_place();
-	if (!game_in_editor())
+	if (!game_in_editor() && !royale_map_mode())
 		ai_place();
 	/* (the map's objects, placed as on the host: a distributed client's own
 	from now on go elsewhere, port/linux/game/network_objects.c) */
@@ -1167,6 +1216,9 @@ void game_frame(
 
 	collision_log_begin_period(1);
 	particles_update(frame_dt, xbox_frame_dt);
+	/* port: the effects the particles made, the frames' (effects.c's
+	effect_particle_data: OpenH1 #1233) */
+	effects_port_particles_update(frame_dt);
 	contrails_update(frame_dt);
 	particle_systems_update(frame_dt);
 	widgets_update(frame_dt);

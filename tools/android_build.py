@@ -33,8 +33,9 @@ from .guest_toolchain import LLVM_VERSION, guest_toolchain
 from .build_common import (LINUX_PROFILE, MBEDTLS_DIR, MINIUPNPC_DEFINES, MINIUPNPC_DIR, MUSL_MATH_DIR, OWN_CODE_ERRORS,
                            PLATFORM_SEMANTICS_HEADER, QUIET_OWN_CODE_FLAGS, SEMANTICS_HEADER, STB_VORBIS_SOURCE,
                            XDK_INCLUDE, compile_launcher, configuration_defines, download, game_defines_and_includes,
-                           FFMPEG_CALLER, ffmpeg_cflags, game_sources, miniupnpc_sources,
-                           musl_math_sources, opus_cflags, opus_sources,
+                           lto_flags, FFMPEG_CALLER, ffmpeg_cflags, game_sources, miniupnpc_sources,
+                           musl_math_sources, opus_cflags, opus_sources, PLUTOSVG_INCLUDES, plutosvg_cflags,
+                           plutosvg_sources,
                            PROFILE_GENERATE_FLAGS, pgo_generate_defines, pgo_mode, pgo_profile, profile_use_flags, updater_defines,
                            xdk_headers)
 from . import check_host_imports
@@ -593,7 +594,7 @@ def generate_guest_image(n: Writer, sln: Any, config: Dict[str, Any], *, arch: G
             profile_flags, f"-include {prefix_header}", f"-include {platform_semantics_header}",
             f"-I{LINUX_DIR}/src", f"-I{LINUX_DIR}/include", f"-I{PORT_DIR}/guest/runtime",
             f"-I{PORT_DIR}/include", f"-I{TOML_DIR}", f"-I{EXPAT_DIR}", f"-I{KCP_DIR}", f"-I{MONOCYPHER_DIR}",
-            f"-I{ZLIB_DIR}", "-Isource -Isource/cseries",
+            f"-I{ZLIB_DIR}", *PLUTOSVG_INCLUDES, "-Isource -Isource/cseries",
             f"-I{sdl_dir}/include", *libc_includes, f"-idirafter {XDK_INCLUDE}",
         ])
 
@@ -631,6 +632,10 @@ def generate_guest_image(n: Writer, sln: Any, config: Dict[str, Any], *, arch: G
         objects.append(guest_object(EXPAT_DIR / name, third_party_cflags))
     # internet play's reliable streams (port/third_party/kcp; p2p.c)
     objects.append(guest_object(KCP_DIR / "ikcp.c", third_party_cflags))
+    # the menus' vector art (port/third_party/plutovg and plutosvg;
+    # menu_vector.c), with the guest's ABI and C library
+    for name in plutosvg_sources():
+        objects.append(guest_object(name, " ".join([plutosvg_cflags(guest_abi), *libc_includes])))
     # voice chat's codec (port/third_party/opus), with the guest's ABI and C
     # library
     for source in opus_sources():
@@ -843,8 +848,11 @@ def generate_android_build(n: Writer, sln: Any) -> None:
         depfile="$out.d",
         deps="gcc",
     )
+    # (ThinLTO in a release, build_common.lto_flags: the NDK's ld.lld links
+    # the bitcode)
+    host_lto = lto_flags(sln)
     host_cflags = " ".join([
-        "-O2", "-g", "-fPIC", "-Wall", "-Wno-unused-function", *OWN_CODE_ERRORS, "-D_GNU_SOURCE",
+        "-O2", "-g", "-fPIC", "-Wall", "-Wno-unused-function", *OWN_CODE_ERRORS, "-D_GNU_SOURCE", *host_lto,
         f"-I{PORT_DIR}/include", f"-I{PORT_DIR}/host", f"-I{SDL_DIR}/include", f"-I{LINUX_DIR}/src",
         f"-I{TOML_DIR}", "-DHALO_VULKAN=1", *(["-DHALO_GUEST_BASE=1"] if base_register else []), *pgo_generate_defines(sln),
     ])
@@ -900,7 +908,8 @@ def generate_android_build(n: Writer, sln: Any) -> None:
     n.rule(
         name="android_host_link",
         # (C++'s library linked in, astc-encoder's: none to ship beside it)
-        command=(f"$android_host_cxx -static-libstdc++ -shared -o $out $in -L{sdl_build} "
+        command=(f"$android_host_cxx -static-libstdc++ -shared {' '.join(host_lto)}{' ' if host_lto else ''}"
+                 f"-o $out $in -L{sdl_build} "
                  + " ".join(f"-l{lib}" for lib in HOST_LIBRARIES)
                  + " -Wl,-z,max-page-size=16384 -Wl,--no-undefined"),
         description="ANDROID HOST LINK $out",

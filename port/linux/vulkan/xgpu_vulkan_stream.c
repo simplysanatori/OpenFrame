@@ -366,13 +366,15 @@ static struct
 	/* display.ambient_occlusion "world": each pipeline's definition as last
 	bound, and its stand-in (0 none: PIPELINE_STAND_IN), which draws until
 	its own is made (prepared only where its own cannot be); the pipelines whose
-	shaders wait to be made after the load (and in which variant) */
+	shaders wait to be made after the load (and in which variant, and
+	whether the window's motion's: motion.entries') */
 	const struct xgpu_stream_pipeline_define *definitions[XGPU_STREAM_PIPELINES];
 	uint16_t stand_ins[XGPU_STREAM_PIPELINES];
 	struct
 	{
 		uint16_t id;
 		struct variant variant;
+		uint8_t motion;
 	} world_waiting[WORLD_WAITING_MOST];
 	uint32_t world_waiting_count;
 	/* the debugging settings (xgpu_vulkan_stream_debug): the statistics
@@ -411,6 +413,12 @@ static struct
 	VkShaderModule rays_shader;
 	struct xgpu_vulkan_pipeline_description rays;
 	int rays_drawn;
+	/* the window's depth target the pre-pass began from (its depth copied
+	into the pre-pass's at the BEGIN of a walk played twice), whose depth
+	the pre-pass's is copied back into at the END: prepass_prime_begin (0:
+	none, the pre-pass's depth cleared as before) */
+	uint32_t primed_depth;
+	int primed_logged;
 } prepass;
 
 /* display.temporal_aa's motion (xgpu_stream.h's MOTION): on once a record
@@ -916,6 +924,21 @@ static int stream_read_target(void *context, const struct xgpu_stream_read_targe
 	target_resolve(target);
 	return xgpu_vulkan_read_pixels(target->image, record->layer > 0 ? (uint32_t)record->layer : 0,
 		host_pointer(record->pixels), target->width * 4, record->tone_map != 0);
+}
+
+/* the screenshot key's display.hdr back buffer as it is (its half
+floats): tone mapped on the PNG's thread, not this one */
+static int stream_read_target_halves(void *context, uint32_t number, uint32_t width, uint32_t height,
+	uint16_t **halves)
+{
+	struct stream_target *target = target_get(number);
+
+	(void)context;
+	*halves = NULL;
+	if (!target || target->depth || target->width != width || target->height != height)
+		return 0;
+	target_resolve(target);
+	return xgpu_vulkan_read_halves(target->image, 0, halves);
 }
 
 /* ---------- textures */
@@ -2342,6 +2365,19 @@ static int effect_first_person_uniforms(void)
 static int motion_tables(void);
 static int motion_writer(const struct xgpu_stream_pipeline_define *definition);
 
+/* whether a draw now is drawn into the window's motion (display.temporal_aa),
+and, the bound pipeline's, with its variant that writes it (motion.entries') */
+static int draw_motion_drawn(void)
+{
+	return (motion.objects && !prepass.drawing && !stream.preparing && xgpu_vulkan_motion_bound()) ||
+		motion.prepare_variant;
+}
+
+static int draw_writes_motion(void)
+{
+	return draw_motion_drawn() && motion_writer(stream.definition) && motion_tables();
+}
+
 static int draw_pipeline(const struct draw_input *input, int apart)
 {
 	struct xgpu_vulkan_pipeline_description pipeline = stream.pipeline;
@@ -2367,14 +2403,14 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	}
 	/* (display.temporal_aa: a window's objects, into the motion too; those
 	that write it with their variant's shaders, the rest through it) */
-	motion_drawn = (motion.objects && !prepass.drawing && !stream.preparing && xgpu_vulkan_motion_bound()) ||
-		motion.prepare_variant;
+	motion_drawn = draw_motion_drawn();
 	motion_writes = motion_drawn && motion_writer(stream.definition) && motion_tables();
 	entry = prepass.drawing ? prepass.drawing : motion_writes ? &motion.entries[stream.pipeline_id] :
 		&stream.pipelines[stream.pipeline_id];
 	variant_current(&stream.definition->key, &variant);
 	variant.integer_attributes = stream.definition->key.immediate ? 0 : input->integers;
-	if (apart && (entry->state != XGPU_STREAM_PIPELINE_MADE || memcmp(&entry->variant, &variant, sizeof(variant))))
+	if (apart && (entry->state != XGPU_STREAM_PIPELINE_MADE || memcmp(&entry->variant, &variant, sizeof(variant)) ||
+		(motion_writes && memcmp(&motion.definitions[stream.pipeline_id], stream.definition, sizeof(*stream.definition)))))
 		return 0;
 	if (motion_writes && memcmp(&motion.definitions[stream.pipeline_id], stream.definition, sizeof(*stream.definition)))
 	{
@@ -2617,16 +2653,30 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	return 1;
 }
 
-/* display.ambient_occlusion "world": a world pipeline's shaders to be made
-after the load, in this variant (once) */
-static void world_wait(uint32_t id, const struct variant *variant)
+/* a world pipeline's entry: its own, or (motion_variant) its variant that
+writes the window's motion (display.temporal_aa), NULL where there is none */
+static struct stream_pipeline *world_entry(uint32_t id, int motion_variant)
 {
+	if (!motion_variant)
+		return &stream.pipelines[id];
+	return motion_tables() ? &motion.entries[id] : NULL;
+}
+
+/* display.ambient_occlusion "world": a world pipeline's shaders to be made
+after the load, in this variant, its own or the motion's (once: a draw
+waiting finds it waiting, and one whose shaders cannot be made draws its
+stand-in) */
+static void world_wait(uint32_t id, const struct variant *variant, int motion_variant)
+{
+	struct stream_pipeline *entry = world_entry(id, motion_variant);
 	uint32_t index;
 
+	if (!entry || entry->state == XGPU_STREAM_PIPELINE_FAILED)
+		return;
 	for (index = 0; index < stream.world_waiting_count; index++)
 	{
-		if (stream.world_waiting[index].id == id && !memcmp(&stream.world_waiting[index].variant, variant,
-			sizeof(*variant)))
+		if (stream.world_waiting[index].id == id && stream.world_waiting[index].motion == motion_variant &&
+			!memcmp(&stream.world_waiting[index].variant, variant, sizeof(*variant)))
 		{
 			return;
 		}
@@ -2636,9 +2686,10 @@ static void world_wait(uint32_t id, const struct variant *variant)
 	/* (its shaders not made as the map was prepared: a miss, as a
 	pipeline's) */
 	if (stream.prepared && !stream.preparing)
-		shaders_missed("a world pipeline's", stream.definition);
+		shaders_missed(motion_variant ? "a world pipeline's motion" : "a world pipeline's", stream.definition);
 	stream.world_waiting[stream.world_waiting_count].id = (uint16_t)id;
 	stream.world_waiting[stream.world_waiting_count].variant = *variant;
+	stream.world_waiting[stream.world_waiting_count].motion = (uint8_t)(motion_variant != 0);
 	stream.world_waiting_count++;
 }
 
@@ -2653,17 +2704,30 @@ static void world_make_some(void)
 	{
 		uint32_t id = stream.world_waiting[0].id;
 		struct variant variant = stream.world_waiting[0].variant;
-		struct stream_pipeline *entry = &stream.pipelines[id];
+		int motion_variant = stream.world_waiting[0].motion;
+		struct stream_pipeline *entry = world_entry(id, motion_variant);
+		const struct xgpu_stream_pipeline_define *definition = stream.definitions[id];
 
 		memmove(&stream.world_waiting[0], &stream.world_waiting[1],
 			(stream.world_waiting_count - 1) * sizeof(stream.world_waiting[0]));
 		stream.world_waiting_count--;
-		if (!stream.stand_ins[id] || !stream.definitions[id] || entry->state == XGPU_STREAM_PIPELINE_FAILED ||
+		if (!entry || !stream.stand_ins[id] || !definition)
+			continue;
+		/* (the motion's variant: as draw_pipeline makes it, again where its
+		pipeline's definition is another) */
+		if (motion_variant && memcmp(&motion.definitions[id], definition, sizeof(*definition)))
+		{
+			motion.definitions[id] = *definition;
+			memset(entry, 0, sizeof(*entry));
+		}
+		if (entry->state == XGPU_STREAM_PIPELINE_FAILED ||
 			(entry->state == XGPU_STREAM_PIPELINE_MADE && !memcmp(&entry->variant, &variant, sizeof(variant))))
 		{
 			continue;
 		}
-		pipeline_shaders(entry, stream.definitions[id], &variant);
+		motion.making = motion_variant;
+		pipeline_shaders(entry, definition, &variant);
+		motion.making = 0;
 		made++;
 	}
 }
@@ -2720,7 +2784,7 @@ static void draw_input(const struct draw_input *input)
 
 		variant_current(&definition->key, &variant);
 		variant.integer_attributes = definition->key.immediate ? 0 : input->integers;
-		world_wait(id, &variant);
+		world_wait(id, &variant, draw_writes_motion());
 	}
 	pipeline = stream.pipeline;
 	if (stream_pipeline(NULL, stand_in, stream.definitions[stand_in]))
@@ -2882,6 +2946,13 @@ the world is walked for (made each frame) */
 static struct xgpu_dynamic_lights_world lights_world;
 static unsigned char *lights_cells;
 
+/* HALO_LIGHTS_WORLD_VERIFY: each frame's walk mask found again by testing
+each cluster's boxes in turn (without their groups), and a difference
+logged; the updates compared and the differences, logged now and then (-1
+until read) */
+static int lights_verify = -1;
+static unsigned long long lights_verified, lights_verify_differences;
+
 typedef uint64_t __attribute__((may_alias)) lights_word;
 
 /* whether bytes bytes (a multiple of 16) at a and b are the same: their
@@ -2961,6 +3032,21 @@ static void dynamic_lights_cells(const struct xgpu_stream_dynamic_lights_block *
 		}
 	}
 	xgpu_dynamic_lights_world_walked(&lights_world, (const float (*)[4])block, count, lights_cells, walk);
+	if (host_load_trace_switch("HALO_LIGHTS_WORLD_VERIFY", &lights_verify))
+	{
+		uint32_t scanned[8];
+
+		xgpu_dynamic_lights_world_walked_scan(&lights_world, (const float (*)[4])block, count, lights_cells, scanned);
+		lights_verified++;
+		if (memcmp(scanned, walk, sizeof(walk)) && lights_verify_differences++ < 32)
+			host_logf(HOST_LOG_WARN, "vulkan: lights world verify: update %llu differs: groups %08x %08x %08x %08x "
+				"%08x %08x %08x %08x, each box %08x %08x %08x %08x %08x %08x %08x %08x", lights_verified, walk[0],
+				walk[1], walk[2], walk[3], walk[4], walk[5], walk[6], walk[7], scanned[0], scanned[1], scanned[2],
+				scanned[3], scanned[4], scanned[5], scanned[6], scanned[7]);
+		if (!(lights_verified & 4095))
+			host_logf(HOST_LOG_INFO, "vulkan: lights world verify: %llu updates compared, %llu differ",
+				lights_verified, lights_verify_differences);
+	}
 	if (memcmp(lights_cells + WALK, walk, sizeof(walk)))
 	{
 		memcpy(lights_cells + WALK, walk, sizeof(walk));
@@ -2995,16 +3081,29 @@ static void stream_dynamic_lights_change(void *context, const struct xgpu_stream
 static void stream_dynamic_lights_world(void *context, const struct xgpu_stream_dynamic_lights_world *record)
 {
 	const void *texels = host_pointer(record->texels);
+	double started, grouped;
 
 	(void)context;
 	if (!texels || !record->count || record->count > XGPU_STREAM_DYNAMIC_LIGHTS_WORLD_TEXELS)
 		return;
+	if (host_load_trace_switch("HALO_LIGHTS_WORLD_VERIFY", &lights_verify))
+		host_logf(HOST_LOG_INFO, "vulkan: lights world verify: %llu updates compared, %llu differ (a new world)",
+			lights_verified, lights_verify_differences);
 	if (!xgpu_dynamic_lights_world_convert(&lights_world, (const uint32_t (*)[4])texels, record->count))
 		host_logf(HOST_LOG_WARN, "vulkan: the dynamic lights' world (%u texels) could not be made: its lights reach "
 			"every cluster", record->count);
 	else if (lights_world.game_nodes)
 		host_logf(HOST_LOG_INFO, "vulkan: the dynamic lights' world: %u nodes, %u deep (the game's %u, %u deep)",
 			lights_world.nodes, lights_world.depth, lights_world.game_nodes, lights_world.game_depth);
+	/* (its clusters' boxes in groups, which a light's test of them walks) */
+	started = host_load_trace_clock(CLOCK_MONOTONIC);
+	if (xgpu_dynamic_lights_world_group(&lights_world))
+	{
+		grouped = host_load_trace_clock(CLOCK_MONOTONIC);
+		host_logf(HOST_LOG_INFO, "vulkan: the dynamic lights' world: %u boxes in %u groups (%u bytes), in %.3f ms",
+			lights_world.first[XGPU_DYNAMIC_LIGHTS_CLUSTERS], lights_world.group_count, lights_world.group_bytes,
+			(grouped - started) * 1000.0);
+	}
 	if (lights_world.count)
 		xgpu_vulkan_dynamic_lights_world(lights_world.texels, lights_world.count);
 }
@@ -3621,6 +3720,22 @@ static void stream_rt_shadows(void *context, const struct xgpu_stream_rt_shadows
 
 /* ---------- anti-aliasing (display.anti_aliasing; xgpu_vulkan_post.c) */
 
+/* where a post pass may put the image it drew a target's view into in the
+target's place (xgpu_vulkan_post_anti_alias's moved): a target's own image,
+not one borrowed */
+static struct xgpu_vulkan_image **target_movable(struct stream_target *target)
+{
+	return target->borrowed ? NULL : &target->image;
+}
+
+/* after a post pass: where the target's image is another than it was, the
+textures looked up again */
+static void target_moved(const struct stream_target *target, const struct xgpu_vulkan_image *was)
+{
+	if (target->image != was)
+		stream.textures_dirty = TEXTURES_ALL;
+}
+
 static void stream_anti_aliasing_prepare(void *context, uint32_t smaa)
 {
 	(void)context;
@@ -3641,6 +3756,7 @@ multisampled would have its pixels resolved over the passes') */
 static void stream_anti_alias(void *context, const struct xgpu_stream_anti_alias *record)
 {
 	struct stream_target *target = target_get(record->target);
+	struct xgpu_vulkan_image *was;
 
 	(void)context;
 	if (!target || target->depth)
@@ -3655,8 +3771,10 @@ static void stream_anti_alias(void *context, const struct xgpu_stream_anti_alias
 		return;
 	target->written++;
 	xgpu_vulkan_pass_owner(record->smaa ? PASS_OWNER_SMAA : PASS_OWNER_FXAA);
-	xgpu_vulkan_post_anti_alias(record->smaa != 0, target->image, 0, record->corners);
+	was = target->image;
+	xgpu_vulkan_post_anti_alias(record->smaa != 0, target->image, 0, record->corners, target_movable(target));
 	xgpu_vulkan_pass_owner(NULL);
+	target_moved(target, was);
 	/* (the stream's targets again, for what follows) */
 	targets_bind();
 }
@@ -3671,7 +3789,7 @@ view) */
 static void stream_panini(void *context, const struct xgpu_stream_panini *record)
 {
 	struct stream_target *target = target_get(record->target);
-	struct xgpu_vulkan_image *into;
+	struct xgpu_vulkan_image *into, *was;
 
 	(void)context;
 	if (!target || target->depth || target->layers > 1)
@@ -3686,10 +3804,12 @@ static void stream_panini(void *context, const struct xgpu_stream_panini *record
 	xgpu_vulkan_pass_owner(PASS_OWNER_PANINI);
 	target_resolve(target);
 	target->written++;
-	if (xgpu_vulkan_post_panini(target->image, into, 0, record->corners, record->projection) &&
+	was = target->image;
+	if (xgpu_vulkan_post_panini(target->image, into, 0, record->corners, record->projection, target_movable(target)) &&
 		into == target->multisampled)
 		target->unresolved = 1;
 	xgpu_vulkan_pass_owner(NULL);
+	target_moved(target, was);
 	/* (the stream's targets again, for what follows) */
 	targets_bind();
 }
@@ -4323,6 +4443,55 @@ static void prepass_pass_draw(struct xgpu_vulkan_image *into, const int32_t rect
 	xgpu_vulkan_draw(&draw);
 }
 
+/* The surfaces' walk from the pre-pass's depth. Where the walk is played
+twice (the BEGIN's and END's replay), its second playing draws the very
+records the pre-pass drew: the same pipelines' vertex programs (their
+positions invariant: xgpu_spirv.c), constants, viewports, depth ranges and
+biases, alpha tests and discards (xgpu_stream_world_ao_twin keeps them).
+So the pre-pass, begun from the window's depth as it was before the walk,
+ends with the depth the walk writes, and the window's depth target is
+given it before the walk is played again: each opaque draw's own depth is
+then there before it draws, its test (the game's are less or equal, or
+equal) passes where it is the nearest and fails where a nearer surface
+hides it, and the GPU's early depth test leaves the hidden pixels
+unshaded. The draws' states are as they were: their writes write what is
+there, and a draw the pre-pass did not draw (blended, or its twin not made
+yet) writes its own. The stencil is never copied: the window's is its own,
+the walk writes its marks again as it did. Where the window's depth is
+multisampled, transient, layered, of another format or size, or the walk
+is not played twice (the game walks the surfaces again, which need not be
+the same draws), the pre-pass's depth is cleared as before and nothing is
+handed on. HALO_WORLD_AO_DEPTH_UNSHARED=1 (for comparing) never hands it
+on. */
+static uint32_t prepass_prime_begin(void)
+{
+	static int unshared = -1;
+	struct stream_target *depth = target_get(stream.depth);
+
+	if (debug_switch("HALO_WORLD_AO_DEPTH_UNSHARED", &unshared) || !depth || !depth->depth || depth->multisampled || depth->layers > 1 || !depth->image ||
+		!prepass.depth || !xgpu_vulkan_image_copy_depth(depth->image, prepass.depth))
+		return 0;
+	return stream.depth;
+}
+
+static void prepass_prime_end(uint32_t replay)
+{
+	struct stream_target *depth = target_get(prepass.primed_depth);
+
+	if (replay && depth && depth->image && depth == target_get(stream.depth) &&
+		xgpu_vulkan_image_copy_depth(prepass.depth, depth->image))
+	{
+		depth->written++;
+		if (!prepass.primed_logged)
+		{
+			prepass.primed_logged = 1;
+			host_logf(HOST_LOG_INFO, "vulkan: display.ambient_occlusion \"world\": the surfaces drawn from the "
+				"pre-pass's depth");
+		}
+	}
+	prepass.primed_depth = 0;
+}
+
 static void stream_world_ao_prepass(void *context, const struct xgpu_stream_world_ao_prepass *record)
 {
 	struct stream_target *target = target_get(record->target);
@@ -4355,12 +4524,15 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 		prepass.width = target->width;
 		prepass.height = target->height;
 		prepass.active = 1;
+		/* (a walk played twice: the pre-pass begun from the window's depth,
+		its own handed to the surfaces' walk at the END) */
+		prepass.primed_depth = record->replay ? prepass_prime_begin() : 0;
 		xgpu_vulkan_set_target_views(prepass.inputs, prepass.depth, 0, 1);
 		whole[0][0] = whole[0][1] = 0;
 		whole[0][2] = (int32_t)target->width;
 		whole[0][3] = (int32_t)target->height;
 		xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS |
-			XGPU_VULKAN_CLEAR_DEPTH | XGPU_VULKAN_CLEAR_STENCIL, zero, 1.0f, 0);
+			(prepass.primed_depth ? 0 : XGPU_VULKAN_CLEAR_DEPTH) | XGPU_VULKAN_CLEAR_STENCIL, zero, 1.0f, 0);
 		return;
 	}
 	if (record->phase == XGPU_WORLD_AO_PREPASS_END && prepass.active)
@@ -4424,11 +4596,15 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 				xgpu_vulkan_world_ao_set_pixels(prepass.pixels);
 			}
 		}
+		/* (the surfaces' walk, played next, from the pre-pass's depth) */
+		if (prepass.primed_depth)
+			prepass_prime_end(record->replay);
 		xgpu_vulkan_pass_owner(NULL);
 		targets_bind();
 		return;
 	}
 	/* (_NONE: the surfaces read 1) */
+	prepass.primed_depth = 0;
 	if (prepass.active)
 	{
 		prepass.active = 0;
@@ -4849,7 +5025,7 @@ const struct host_render_backend *xgpu_vulkan_stream_backend(void)
 		backend.wait = stream_wait;
 		/* (else the render thread waits for each frame's fence:
 		HALO_VULKAN_FENCE_WAIT) */
-		if (stream.capabilities.completion_told && xgpu_vulkan_completion_notify(host_render_stream_gpu_completed))
+		if (stream.capabilities.completion_told && xgpu_vulkan_completion_notify(host_render_stream_gpu_passed))
 			backend.fence_ready = stream_fence_ready;
 		backend.initialize = stream_initialize;
 		backend.target_create = stream_target_create;
@@ -4860,6 +5036,7 @@ const struct host_render_backend *xgpu_vulkan_stream_backend(void)
 		backend.clear = stream_clear;
 		backend.clear_target = stream_clear_target;
 		backend.read_target = stream_read_target;
+		backend.read_target_halves = stream_read_target_halves;
 		backend.set_textures = stream_set_textures;
 		backend.set_constants = stream_set_constants;
 		backend.vertex_program = stream_vertex_program;

@@ -717,6 +717,9 @@ draw in place of a widget's text: whole and scrolled while its row has the
 focus, cut short with "..." while not (widget_instance_port_text_line_draw) */
 wchar_t const *pc_menu_text_line(struct widget_instance *widget, long font, wchar_t const *text, short width,
 	boolean row, boolean focused, unsigned long now, real *scroll, short *room, short *overflow);
+/* port: port/linux/game/menu_functions.c: a spinner's last items not offered
+(a hidden setting's choice), past which it stops */
+short pc_menu_spinner_hidden_items(struct widget_instance *spinner);
 
 /* ---------- constants */
 
@@ -3066,6 +3069,8 @@ static boolean ui_widget_port_spinner_stops(
 
 	if (widget->type != _ui_widget_type_spinner_list || !pc_menu_tag(widget->definition_tag_index) || count <= 2)
 		return FALSE;
+	/* (and one with items not offered stops before them) */
+	count -= pc_menu_spinner_hidden_items(widget);
 	return forward ? widget->parameters.list.selected_index >= count - 1 : widget->parameters.list.selected_index <= 0;
 }
 
@@ -5350,6 +5355,37 @@ static struct widget_instance *ui_widget_port_error_header_find(
 	return NULL;
 }
 
+/* port: the port's own text for the network errors whose stock text (the
+Xbox's ui.map) names the Xbox and its System Link: "The System Link game has
+closed down.", "Network connection lost. Xbox System Link Cable may be
+disconnected or the network is down." and the like, wrong for a computer's
+local network and for internet play alike. NULL for the others, whose stock
+text is kept. (The client that loses its host is told so by main.c's own
+text.) */
+static wchar_t const *ui_widget_port_stock_error_text(
+	short error_code)
+{
+	switch (error_code)
+	{
+	case _error_network_join_game_closed:
+		return L"Unable to join the game because it is closed.";
+	case _error_network_join_game_generic:
+		return L"Unable to join the game.";
+	case _error_network_server_shut_down:
+		return L"The host closed the game.";
+	case _error_network_connected_play_no_network:
+		return L"You can't play network games without first connecting to a network.";
+	case _error_network_connection_lost:
+		return L"The network connection was lost.";
+	case _error_network_failed_to_join_game:
+		return L"Failed to join the game.";
+	case _error_network_trouble_is_brewing:
+		return L"Your connection to the host is experiencing difficulties...";
+	default:
+		return NULL;
+	}
+}
+
 void display_error(
 	short error_code,
 	short local_player_index,
@@ -5396,6 +5432,10 @@ void display_error(
 			ui_widget_port_error_pending_text = NULL;
 			port_title = ui_widget_port_error_pending_title;
 			ui_widget_port_error_pending_title = NULL;
+		}
+		else
+		{
+			port_text = ui_widget_port_stock_error_text(error_code);
 		}
 		if (local_player_index != NONE)
 		{

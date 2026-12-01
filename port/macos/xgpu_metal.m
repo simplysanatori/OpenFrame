@@ -67,6 +67,9 @@ offsets of chunk n starting at n << RING_CHUNK_SHIFT */
 #define RING_ALIGNMENT 256
 /* the guest's buffers: at most this many, each inside a granule */
 #define GUEST_REGION_MAXIMUM 512
+/* the regions an early uploads' blit encoder writes before another is begun
+(early_blit) */
+#define EARLY_REGIONS 256
 /* the render thread's last buffers found, looked at before the regions */
 #define GUEST_RECENT 4
 #define GUEST_GRANULE (4u << 20)
@@ -111,6 +114,8 @@ struct texture_entry
 	/* the last command buffer whose own passes or blits wrote it, and whose
 	own draws read it (not those it put aside: the aside passes) */
 	uint64_t main_written, main_sampled;
+	/* the last command buffer whose early uploads (early_blit) wrote it */
+	uint64_t early;
 	/* a back buffer given to the presentation (xgpu_metal_frame_end): its
 	pictures, which texture (another) has yet to be given, unless a clear of
 	the whole of it comes first */
@@ -136,6 +141,9 @@ struct shader_entry
 {
 	id<MTLFunction> function;
 	dispatch_group_t making;
+	/* a vertex function's run of the constants (end 0: all 192),
+	xgpu_metal_shader_constants */
+	uint8_t constants_first, constants_end;
 };
 
 struct depth_stencil_key
@@ -143,6 +151,28 @@ struct depth_stencil_key
 	uint8_t depth_test, depth_function, depth_write;
 	uint8_t stencil_test, stencil_function, stencil_fail, stencil_depth_fail, stencil_pass;
 	uint8_t stencil_read_mask, stencil_write_mask;
+};
+
+/* the render thread's lookups of the states made, without the lock and
+without an allocation (open addressed, by a hash of the key): each state
+unretained, as the dictionaries that made it keep it for good (nothing is
+removed from them); a key not found here goes the dictionaries' way, and is
+added once found there */
+struct pipeline_lookup_entry
+{
+	struct xgpu_metal_pipeline_state_key key;
+	uint32_t hash;
+	void *state;
+};
+
+/* (a fixed table: a few dozen depth-stencil states are made; once it is
+three quarters full the rest go the dictionary's way) */
+#define DEPTH_STENCIL_LOOKUP 256
+struct depth_stencil_lookup_entry
+{
+	struct depth_stencil_key key;
+	uint8_t used;
+	void *state;
 };
 
 struct ring_chunk
@@ -197,7 +227,10 @@ enum
 	_dirty_constant_attributes = 1 << 11,
 	_dirty_dynamic_lights = 1 << 12,
 	_dirty_world_ao = 1 << 13,
-	_dirty_all = (1 << 14) - 1,
+	/* (the constants' and the uniforms' buffers bound again as they are:
+	the encoder has neither, or another bound its own) */
+	_dirty_buffers_bound = 1 << 14,
+	_dirty_all = (1 << 15) - 1,
 };
 
 static struct
@@ -264,6 +297,18 @@ static struct
 	/* the aside passes' command buffer, enqueued before the one being
 	recorded */
 	id<MTLCommandBuffer> aside_buffer;
+	/* the early uploads' command buffer, enqueued before the one being
+	recorded, its blit encoder (nil: none open), the encoder's timed pass,
+	and the regions it has written (early_blit) */
+	id<MTLCommandBuffer> early_buffer;
+	id<MTLBlitCommandEncoder> early_blit;
+	int32_t early_profile;
+	struct early_region
+	{
+		uint32_t texture, level, layer;
+		uint32_t first[3], end[3];
+	} early_regions[EARLY_REGIONS];
+	uint32_t early_region_count;
 	/* textures that renamed targets had, kept until the GPU is done with
 	them, to be renamed into again */
 	NSMutableArray<id<MTLTexture>> *aside_spares;
@@ -320,6 +365,10 @@ static struct
 	BOOL have_pipeline;
 	id<MTLRenderPipelineState> pipeline_state;
 	struct xgpu_metal_pipeline_state_key pipeline_state_key;
+	/* the pipelines made, as the render thread looks them up (grown at
+half full: capacity a power of two, 0 none yet) */
+	struct pipeline_lookup_entry *pipeline_lookup;
+	uint32_t pipeline_lookup_capacity, pipeline_lookup_count;
 	struct xgpu_metal_dynamic_state dynamic;
 	uint32_t stage_textures[XGPU_METAL_TEXTURE_STAGE_COUNT];
 	struct xgpu_metal_sampler stage_samplers[XGPU_METAL_TEXTURE_STAGE_COUNT];
@@ -329,6 +378,17 @@ static struct
 	float vertex_constants[2 * XGPU_METAL_VERTEX_CONSTANT_COUNT][4];
 	unsigned char draw_uniforms[4096];
 	uint32_t draw_uniforms_size;
+	/* the registers set since they went to the ring (bit n c[n], or the
+previous frame's c[n]), those the ring's copy has, of the frame, and
+whether it has the previous frame's too: draw_constants_bind */
+	uint64_t constants_changed[3], constants_valid[3];
+	uint64_t constants_frame;
+	BOOL constants_motion;
+	__unsafe_unretained id<MTLBuffer> constants_buffer;
+	NSUInteger constants_offset;
+	/* what the encoder has at the constants' and the uniforms' indices
+	(the ring's buffers, which the frame's slot keeps) */
+	__unsafe_unretained id<MTLBuffer> constants_bound, uniforms_bound;
 	struct xgpu_metal_source streams[XGPU_METAL_STREAM_COUNT];
 	float constant_attributes[16][4];
 	/* the enhanced dynamic lights' block, cells and world */
@@ -376,6 +436,8 @@ static struct
 	again (each return to a parked pass) sets it without a lookup */
 	struct depth_stencil_key depth_stencil_key;
 	id<MTLDepthStencilState> depth_stencil_state;
+	struct depth_stencil_lookup_entry depth_stencil_lookup[DEPTH_STENCIL_LOOKUP];
+	uint32_t depth_stencil_lookup_count;
 	/* (the render thread's, without the lock) the last regions found, each
 	good while no remapping has been counted since */
 	struct
@@ -1315,13 +1377,11 @@ static id<MTLCommandBuffer> aside_buffer(void)
 	return metal.aside_buffer;
 }
 
-/* commits the aside passes (before the command buffer they were put aside
-from) */
-static void aside_buffer_commit(void)
+/* commits a command buffer enqueued before the one being recorded (the
+aside passes', the early uploads'), its GPU time counted */
+static void side_buffer_commit(id<MTLCommandBuffer> buffer)
 {
-	if (!metal.aside_buffer)
-		return;
-	[metal.aside_buffer addCompletedHandler:^(id<MTLCommandBuffer> done) {
+	[buffer addCompletedHandler:^(id<MTLCommandBuffer> done) {
 		if (done.status == MTLCommandBufferStatusError)
 			host_logf(HOST_LOG_ERROR, "metal: a command buffer failed: %s",
 				done.error.localizedDescription.UTF8String);
@@ -1334,8 +1394,122 @@ static void aside_buffer_commit(void)
 			pthread_mutex_unlock(&metal.statistics_lock);
 		}
 	}];
-	[metal.aside_buffer commit];
+	[buffer commit];
+}
+
+/* commits the aside passes (before the command buffer they were put aside
+from) */
+static void aside_buffer_commit(void)
+{
+	if (!metal.aside_buffer)
+		return;
+	side_buffer_commit(metal.aside_buffer);
 	metal.aside_buffer = nil;
+}
+
+/* ---------- early uploads
+
+An upload in the command buffer's order is a blit, which ends the open pass
+(its targets stored, and loaded again by the pass after it: on a tile-based
+GPU, tens of megabytes at the screen's size), and each in an encoder of its
+own costs the GPU an encoder's start and end: the distance-field scene's
+boxes (WORLD_AO_CASCADES records, xgpu_metal_world_ao.c), dozens a frame in
+a fight, each did. Where nothing the command
+buffer being recorded has encoded so far (its passes and blits, and the
+passes put aside from it) reads or writes the texture, the upload goes
+instead into a blit encoder of a command buffer of its own, enqueued before
+that one (early_buffer), and the uploads share that encoder: what the
+command buffer draws later reads what they wrote, as in its order. An
+upload whose region overlaps one the open encoder has written (the same
+texture, level and layer) begins another encoder after it, so that the
+later texels win. HALO_METAL_EARLY_UPLOADS=0: none. */
+
+static int early_enabled = -1;
+
+static id<MTLCommandBuffer> early_buffer(void)
+{
+	if (!metal.early_buffer)
+	{
+		metal.early_buffer = [metal.queue commandBuffer];
+		[metal.early_buffer enqueue];
+	}
+	return metal.early_buffer;
+}
+
+static void early_blit_end(void)
+{
+	if (!metal.early_blit)
+		return;
+	[metal.early_blit endEncoding];
+	metal.early_blit = nil;
+	metal.early_region_count = 0;
+}
+
+/* commits the early uploads (before the command buffer they came before) */
+static void early_buffer_commit(void)
+{
+	if (!metal.early_buffer)
+		return;
+	early_blit_end();
+	side_buffer_commit(metal.early_buffer);
+	metal.early_buffer = nil;
+}
+
+/* whether an upload into the texture can be an early one */
+static BOOL early_possible(struct texture_entry *entry)
+{
+	if (early_enabled < 0)
+		early_enabled = !getenv("HALO_METAL_EARLY_UPLOADS") || atoi(getenv("HALO_METAL_EARLY_UPLOADS")) != 0;
+	return early_enabled && (!metal.command_buffer || entry->used != metal.command_serial);
+}
+
+/* the early uploads' encoder for a region of a texture's level and layer */
+static id<MTLBlitCommandEncoder> early_blit(uint32_t texture, uint32_t level, uint32_t layer, MTLRegion region)
+{
+	struct early_region *written;
+	uint32_t first[3] = { (uint32_t)region.origin.x, (uint32_t)region.origin.y, (uint32_t)region.origin.z };
+	uint32_t end[3] = { first[0] + (uint32_t)region.size.width, first[1] + (uint32_t)region.size.height,
+		first[2] + (uint32_t)region.size.depth };
+
+	if (metal.early_blit)
+	{
+		BOOL overlaps = metal.early_region_count >= EARLY_REGIONS;
+		uint32_t index;
+
+		for (index = 0; !overlaps && index < metal.early_region_count; index++)
+		{
+			written = &metal.early_regions[index];
+			overlaps = written->texture == texture && written->level == level && written->layer == layer &&
+				first[0] < written->end[0] && written->first[0] < end[0] && first[1] < written->end[1] &&
+				written->first[1] < end[1] && first[2] < written->end[2] && written->first[2] < end[2];
+		}
+		if (overlaps)
+			early_blit_end();
+	}
+	if (!metal.early_blit)
+	{
+		int32_t index = profile_pass_add("upload");
+
+		if (index < 0)
+			metal.early_blit = [early_buffer() blitCommandEncoder];
+		else
+		{
+			MTLBlitPassDescriptor *descriptor = [MTLBlitPassDescriptor blitPassDescriptor];
+
+			profile.passes[index].kind = PROFILE_KIND_COPY;
+			descriptor.sampleBufferAttachments[0].sampleBuffer = profile.samples;
+			descriptor.sampleBufferAttachments[0].startOfEncoderSampleIndex = (NSUInteger)index * 4;
+			descriptor.sampleBufferAttachments[0].endOfEncoderSampleIndex = (NSUInteger)index * 4 + 1;
+			metal.early_blit = [early_buffer() blitCommandEncoderWithDescriptor:descriptor];
+		}
+	}
+	written = &metal.early_regions[metal.early_region_count++];
+	written->texture = texture;
+	written->level = level;
+	written->layer = layer;
+	memcpy(written->first, first, sizeof(first));
+	memcpy(written->end, end, sizeof(end));
+	return metal.early_blit;
 }
 
 /* the parked pass made the open one again (its encoder goes on) */
@@ -1398,7 +1572,8 @@ static BOOL aside_possible(struct texture_entry *color, uint32_t color_level, BO
 	if (aside_enabled < 0)
 		aside_enabled = !getenv("HALO_METAL_ASIDE") || atoi(getenv("HALO_METAL_ASIDE")) != 0;
 	if (!aside_enabled || (!metal.encoder && !metal.aside) || !color || depth || multisampled || color->multisampled ||
-		color->previous || metal.visibility_active || color->main_written == metal.command_serial)
+		color->previous || metal.visibility_active || color->main_written == metal.command_serial ||
+		color->early == metal.command_serial)
 		return NO;
 	open = metal.aside ? (uint64_t)metal.parked.target_width * metal.parked.target_height :
 		(uint64_t)metal.target_width * metal.target_height;
@@ -1422,7 +1597,9 @@ static BOOL aside_reads_written(struct xgpu_metal_source indices)
 	{
 		struct texture_entry *entry = texture_get(metal.stage_textures[index]);
 
-		if (entry && entry->main_written == metal.command_serial)
+		/* (or its early uploads have: their command buffer may be enqueued
+		after the aside passes') */
+		if (entry && (entry->main_written == metal.command_serial || entry->early == metal.command_serial))
 			return YES;
 	}
 	for (index = 0; index < XGPU_METAL_STREAM_COUNT; index++)
@@ -1511,6 +1688,7 @@ static uint64_t command_buffer_commit(void (^completed)(void))
 
 	pass_end();
 	aside_buffer_commit();
+	early_buffer_commit();
 	[buffer addCompletedHandler:^(id<MTLCommandBuffer> done) {
 		if (done.status == MTLCommandBufferStatusError)
 			host_logf(HOST_LOG_ERROR, "metal: a command buffer failed: %s",
@@ -1755,7 +1933,7 @@ void xgpu_metal_shutdown(void)
 {
 	if (!metal.ready)
 		return;
-	if (metal.command_buffer)
+	if (metal.command_buffer || metal.early_buffer)
 		xgpu_metal_frame_wait(command_buffer_commit(nil));
 	xgpu_metal_frame_wait(metal.command_serial);
 	archive_save(-1.0);
@@ -2328,7 +2506,7 @@ uint32_t xgpu_metal_texture_create(const struct xgpu_metal_texture_description *
 		return 0;
 	}
 	entry->description = *description;
-	entry->used = 0;
+	entry->used = entry->early = 0;
 	entry->previous = nil;
 	entry->present = 1;
 	if (description->usage & XGPU_METAL_USAGE_TARGET)
@@ -2499,7 +2677,8 @@ void xgpu_metal_texture_upload(uint32_t texture, uint32_t level, uint32_t layer,
 	size = bytes_per_image * (depth - 1) + bytes_per_row * (rows - 1) +
 		(format->compressed ? (width + 3) / 4 * format->bytes : width * format->bytes);
 	region = MTLRegionMake3D(x, y, z, width, height, depth);
-	if (entry->texture.storageMode == MTLStorageModeShared && entry->used <= xgpu_metal_frame_completed())
+	if (entry->texture.storageMode == MTLStorageModeShared && entry->used <= xgpu_metal_frame_completed() &&
+		entry->early <= xgpu_metal_frame_completed())
 	{
 		/* nothing the GPU has to do reads it: written now */
 		[entry->texture replaceRegion:region mipmapLevel:level slice:layer withBytes:data bytesPerRow:bytes_per_row
@@ -2516,6 +2695,19 @@ void xgpu_metal_texture_upload(uint32_t texture, uint32_t level, uint32_t layer,
 
 		if (!buffer)
 			return;
+		if (early_possible(entry))
+		{
+			/* (before the command buffer being recorded, nothing of which
+			uses it yet: early_blit) */
+			blit = early_blit(texture, level, layer, region);
+			[blit copyFromBuffer:buffer sourceOffset:offset sourceBytesPerRow:bytes_per_row
+				sourceBytesPerImage:entry->description.type == XGPU_METAL_TEXTURE_3D ? bytes_per_image : 0
+				sourceSize:MTLSizeMake(width, height, depth) toTexture:entry->texture destinationSlice:layer
+				destinationLevel:level destinationOrigin:MTLOriginMake(x, y, z)];
+			entry->early = metal.command_buffer ? metal.command_serial : metal.command_serial + 1;
+			statistics_add(&metal.statistics.uploads_early, 1);
+			return;
+		}
 		pass_end();
 		blit = blit_encoder("upload");
 		[blit copyFromBuffer:buffer sourceOffset:offset sourceBytesPerRow:bytes_per_row
@@ -2567,7 +2759,8 @@ struct xgpu_metal_source xgpu_metal_stream(const void *data, uint32_t size)
 		slot->chunk = next;
 		position = 0;
 	}
-	memcpy((unsigned char *)slot->chunks[slot->chunk].buffer.contents + position, data, size);
+	if (data)
+		memcpy((unsigned char *)slot->chunks[slot->chunk].buffer.contents + position, data, size);
 	slot->position = position + size;
 	source.kind = XGPU_METAL_SOURCE_RING;
 	source.offset = (slot->chunk << RING_CHUNK_SHIFT) + position;
@@ -2576,6 +2769,16 @@ struct xgpu_metal_source xgpu_metal_stream(const void *data, uint32_t size)
 	metal.statistics.ring_bytes += size;
 	pthread_mutex_unlock(&metal.statistics_lock);
 	return source;
+}
+
+/* size bytes of the frame's ring, written by the caller (NULL where there
+is no room): its buffer and offset */
+static unsigned char *ring_reserve(uint32_t size, id<MTLBuffer> *buffer, NSUInteger *offset)
+{
+	struct xgpu_metal_source source = xgpu_metal_stream(NULL, size);
+
+	*buffer = ring_buffer(source, offset);
+	return *buffer ? (unsigned char *)(*buffer).contents + *offset : NULL;
 }
 
 static id<MTLBuffer> ring_buffer(struct xgpu_metal_source source, NSUInteger *offset)
@@ -2891,7 +3094,7 @@ loaded again for a few kilobytes) */
 
 uint64_t xgpu_metal_fence(void)
 {
-	if (metal.command_buffer || metal.encoder || metal.color_load == MTLLoadActionClear ||
+	if (metal.command_buffer || metal.early_buffer || metal.encoder || metal.color_load == MTLLoadActionClear ||
 		metal.depth_load == MTLLoadActionClear || metal.stencil_load == MTLLoadActionClear)
 	{
 		if (!metal.in_frame)
@@ -3610,6 +3813,100 @@ void xgpu_metal_clear(const int32_t (*rectangles)[4], uint32_t count, uint32_t p
 
 /* ---------- pipelines */
 
+/* the streams a pipeline's attributes read (bit n, stream n) */
+static uint32_t pipeline_streams_read(const struct xgpu_metal_pipeline *pipeline)
+{
+	uint32_t used = 0;
+	int index;
+
+	for (index = 0; index < 16; index++)
+	{
+		if (pipeline->attributes[index].format != XGPU_METAL_ATTRIBUTE_NONE &&
+			pipeline->attributes[index].stream < XGPU_METAL_STREAM_COUNT)
+			used |= 1u << pipeline->attributes[index].stream;
+	}
+	return used;
+}
+
+/* a key's hash for the lookups (FNV-1a over 32-bit words, then mixed) */
+static uint32_t lookup_hash(const void *key, size_t size)
+{
+	const unsigned char *bytes = key;
+	uint32_t hash = 2166136261u, word;
+	size_t at = 0;
+
+	for (; at + 4 <= size; at += 4)
+	{
+		memcpy(&word, bytes + at, 4);
+		hash = (hash ^ word) * 16777619u;
+	}
+	for (; at < size; at++)
+		hash = (hash ^ bytes[at]) * 16777619u;
+	hash ^= hash >> 15;
+	hash *= 0x2c1b3c6du;
+	hash ^= hash >> 12;
+	return hash;
+}
+
+/* a pipeline made, from the render thread's lookup (nil: not in it) */
+static id<MTLRenderPipelineState> pipeline_lookup_find(const struct xgpu_metal_pipeline_state_key *key, uint32_t hash)
+{
+	uint32_t mask = metal.pipeline_lookup_capacity - 1, at;
+	struct pipeline_lookup_entry *entry;
+
+	if (!metal.pipeline_lookup_capacity)
+		return nil;
+	for (at = hash & mask;; at = (at + 1) & mask)
+	{
+		entry = &metal.pipeline_lookup[at];
+		if (!entry->state)
+			return nil;
+		if (entry->hash == hash && !memcmp(&entry->key, key, sizeof(*key)))
+			return (__bridge id<MTLRenderPipelineState>)entry->state;
+	}
+}
+
+static void pipeline_lookup_place(struct pipeline_lookup_entry *entries, uint32_t capacity,
+	const struct pipeline_lookup_entry *entry)
+{
+	uint32_t at;
+
+	for (at = entry->hash & (capacity - 1); entries[at].state; at = (at + 1) & (capacity - 1))
+		;
+	entries[at] = *entry;
+}
+
+/* adds a pipeline found in metal.pipelines (which keeps it) to the lookup;
+grown at half full (if it cannot be, the dictionary keeps being asked) */
+static void pipeline_lookup_add(const struct xgpu_metal_pipeline_state_key *key, uint32_t hash,
+	id<MTLRenderPipelineState> state)
+{
+	struct pipeline_lookup_entry entry;
+
+	if ((metal.pipeline_lookup_count + 1) * 2 > metal.pipeline_lookup_capacity)
+	{
+		uint32_t capacity = metal.pipeline_lookup_capacity ? metal.pipeline_lookup_capacity * 2 : 1024, index;
+		struct pipeline_lookup_entry *entries = calloc(capacity, sizeof(*entries));
+
+		if (!entries)
+			return;
+		for (index = 0; index < metal.pipeline_lookup_capacity; index++)
+		{
+			if (metal.pipeline_lookup[index].state)
+				pipeline_lookup_place(entries, capacity, &metal.pipeline_lookup[index]);
+		}
+		free(metal.pipeline_lookup);
+		metal.pipeline_lookup = entries;
+		metal.pipeline_lookup_capacity = capacity;
+	}
+	memset(&entry, 0, sizeof(entry));
+	entry.key = *key;
+	entry.hash = hash;
+	entry.state = (__bridge void *)state;
+	pipeline_lookup_place(metal.pipeline_lookup, metal.pipeline_lookup_capacity, &entry);
+	metal.pipeline_lookup_count++;
+}
+
 void xgpu_metal_set_pipeline(const struct xgpu_metal_pipeline *pipeline)
 {
 	if (metal.have_pipeline && !memcmp(&metal.pipeline, pipeline, sizeof(*pipeline)))
@@ -3618,9 +3915,30 @@ void xgpu_metal_set_pipeline(const struct xgpu_metal_pipeline *pipeline)
 	previous frame's registers too, in a buffer of its own) */
 	if (!metal.have_pipeline || !metal.pipeline.motion_mask != !pipeline->motion_mask)
 		metal.dirty |= _dirty_vertex_constants;
+	if (!metal.have_pipeline)
+		metal.dirty |= _dirty_depth_stencil | _dirty_raster | _dirty_streams;
+	else
+	{
+		const struct xgpu_metal_pipeline *old = &metal.pipeline;
+
+		/* (only what differs is set again: the encoder keeps the rest) */
+		if (old->depth_format != pipeline->depth_format || old->depth_test != pipeline->depth_test ||
+			old->depth_function != pipeline->depth_function || old->depth_write != pipeline->depth_write ||
+			old->stencil_test != pipeline->stencil_test || old->stencil_function != pipeline->stencil_function ||
+			old->stencil_fail != pipeline->stencil_fail || old->stencil_depth_fail != pipeline->stencil_depth_fail ||
+			old->stencil_pass != pipeline->stencil_pass || old->stencil_read_mask != pipeline->stencil_read_mask ||
+			old->stencil_write_mask != pipeline->stencil_write_mask)
+			metal.dirty |= _dirty_depth_stencil;
+		if (old->cull != pipeline->cull || old->front_counter_clockwise != pipeline->front_counter_clockwise ||
+			old->cull_front != pipeline->cull_front || old->fill != pipeline->fill ||
+			old->depth_bias != pipeline->depth_bias || old->depth_clamp != pipeline->depth_clamp)
+			metal.dirty |= _dirty_raster;
+		if (pipeline_streams_read(old) != pipeline_streams_read(pipeline))
+			metal.dirty |= _dirty_streams;
+	}
 	metal.pipeline = *pipeline;
 	metal.have_pipeline = YES;
-	metal.dirty |= _dirty_pipeline | _dirty_depth_stencil | _dirty_raster | _dirty_streams;
+	metal.dirty |= _dirty_pipeline;
 }
 
 /* work on the making queue once both groups (either NULL) are done */
@@ -3737,6 +4055,7 @@ thread. */
 static id<MTLRenderPipelineState> pipeline_state_get(const struct xgpu_metal_pipeline *pipeline)
 {
 	struct xgpu_metal_pipeline_state_key key;
+	uint32_t hash;
 	NSData *data;
 	id<MTLRenderPipelineState> state;
 	dispatch_group_t made;
@@ -3744,6 +4063,12 @@ static id<MTLRenderPipelineState> pipeline_state_get(const struct xgpu_metal_pip
 	xgpu_metal_pipeline_state_key_make(pipeline, &key);
 	if (state = metal.pipeline_state, state && !memcmp(&key, &metal.pipeline_state_key, sizeof(key)))
 		return state;
+	hash = lookup_hash(&key, sizeof(key));
+	if ((state = pipeline_lookup_find(&key, hash)) != nil)
+	{
+		metal.pipeline_state_key = key;
+		return state;
+	}
 	data = [NSData dataWithBytes:&key length:sizeof(key)];
 	os_unfair_lock_lock(&metal.lock);
 	state = metal.pipelines[data];
@@ -3780,7 +4105,10 @@ static id<MTLRenderPipelineState> pipeline_state_get(const struct xgpu_metal_pip
 		os_unfair_lock_unlock(&metal.lock);
 	}
 	if (state)
+	{
 		metal.pipeline_state_key = key;
+		pipeline_lookup_add(&key, hash, state);
+	}
 	return state;
 }
 
@@ -3801,6 +4129,8 @@ int xgpu_metal_pipeline_known(const struct xgpu_metal_pipeline *pipeline)
 	xgpu_metal_pipeline_state_key_make(pipeline, &key);
 	if (metal.pipeline_state && !memcmp(&key, &metal.pipeline_state_key, sizeof(key)))
 		return 1;
+	if (pipeline_lookup_find(&key, lookup_hash(&key, sizeof(key))))
+		return 1;
 	data = [NSData dataWithBytes:&key length:sizeof(key)];
 	os_unfair_lock_lock(&metal.lock);
 	made = metal.pipelines[data] != nil || metal.pipelines_making[data] != nil;
@@ -3816,6 +4146,8 @@ int xgpu_metal_pipeline_made(const struct xgpu_metal_pipeline *pipeline)
 
 	xgpu_metal_pipeline_state_key_make(pipeline, &key);
 	if (metal.pipeline_state && !memcmp(&key, &metal.pipeline_state_key, sizeof(key)))
+		return 1;
+	if (pipeline_lookup_find(&key, lookup_hash(&key, sizeof(key))))
 		return 1;
 	data = [NSData dataWithBytes:&key length:sizeof(key)];
 	os_unfair_lock_lock(&metal.lock);
@@ -3843,9 +4175,22 @@ double xgpu_metal_prepared(void)
 	return seconds_now() - start;
 }
 
+/* adds a depth-stencil state metal.depth_stencil_states keeps to the
+lookup, at its free slot (while it is under three quarters full) */
+static void depth_stencil_lookup_add(uint32_t at, const struct depth_stencil_key *key, id<MTLDepthStencilState> state)
+{
+	if (!state || metal.depth_stencil_lookup_count >= DEPTH_STENCIL_LOOKUP * 3 / 4)
+		return;
+	metal.depth_stencil_lookup[at].key = *key;
+	metal.depth_stencil_lookup[at].state = (__bridge void *)state;
+	metal.depth_stencil_lookup[at].used = 1;
+	metal.depth_stencil_lookup_count++;
+}
+
 static id<MTLDepthStencilState> depth_stencil_state_get(const struct xgpu_metal_pipeline *pipeline)
 {
 	struct depth_stencil_key key;
+	uint32_t mask, at;
 	NSData *data;
 	id<MTLDepthStencilState> state;
 	MTLDepthStencilDescriptor *descriptor;
@@ -3869,10 +4214,23 @@ static id<MTLDepthStencilState> depth_stencil_state_get(const struct xgpu_metal_
 	}
 	if (metal.depth_stencil_state && !memcmp(&key, &metal.depth_stencil_key, sizeof(key)))
 		return metal.depth_stencil_state;
+	mask = DEPTH_STENCIL_LOOKUP - 1;
+	for (at = lookup_hash(&key, sizeof(key)) & mask; metal.depth_stencil_lookup[at].used; at = (at + 1) & mask)
+	{
+		if (!memcmp(&metal.depth_stencil_lookup[at].key, &key, sizeof(key)))
+		{
+			state = (__bridge id<MTLDepthStencilState>)metal.depth_stencil_lookup[at].state;
+			metal.depth_stencil_key = key;
+			metal.depth_stencil_state = state;
+			return state;
+		}
+	}
+	/* (the free slot the key would take: at) */
 	data = [NSData dataWithBytes:&key length:sizeof(key)];
 	state = metal.depth_stencil_states[data];
 	if (state)
 	{
+		depth_stencil_lookup_add(at, &key, state);
 		metal.depth_stencil_key = key;
 		metal.depth_stencil_state = state;
 		return state;
@@ -3897,6 +4255,7 @@ static id<MTLDepthStencilState> depth_stencil_state_get(const struct xgpu_metal_
 	}
 	state = [metal.device newDepthStencilStateWithDescriptor:descriptor];
 	metal.depth_stencil_states[data] = state;
+	depth_stencil_lookup_add(at, &key, state);
 	statistics_add(&metal.statistics.depth_stencil_states_made, 1);
 	metal.depth_stencil_key = key;
 	metal.depth_stencil_state = state;
@@ -3982,7 +4341,22 @@ void xgpu_metal_set_vertex_constants(uint32_t first, uint32_t count, const float
 	if (count > 2 * XGPU_METAL_VERTEX_CONSTANT_COUNT - first)
 		count = 2 * XGPU_METAL_VERTEX_CONSTANT_COUNT - first;
 	memcpy(metal.vertex_constants[first], values, count * 4 * sizeof(float));
+	/* (a run of the 192 or of the previous frame's: the same bits) */
+	for (; count; count--, first++)
+	{
+		uint32_t number = first % XGPU_METAL_VERTEX_CONSTANT_COUNT;
+
+		metal.constants_changed[number >> 6] |= 1ull << (number & 63);
+	}
 	metal.dirty |= _dirty_vertex_constants;
+}
+
+void xgpu_metal_shader_constants(uint32_t shader, uint32_t first, uint32_t end)
+{
+	if (!shader || shader > metal.shader_count || first >= end || end > XGPU_METAL_VERTEX_CONSTANT_COUNT)
+		return;
+	metal.shaders[shader].constants_first = (uint8_t)first;
+	metal.shaders[shader].constants_end = (uint8_t)end;
 }
 
 void xgpu_metal_set_draw_uniforms(const void *data, uint32_t size)
@@ -4056,6 +4430,67 @@ static const MTLPrimitiveType primitive_types[5] = {
 	MTLPrimitiveTypePoint, MTLPrimitiveTypeLine, MTLPrimitiveTypeLineStrip, MTLPrimitiveTypeTriangle,
 	MTLPrimitiveTypeTriangleStrip,
 };
+
+/* the vertex constants the pipeline's vertex function reads, in the frame's
+ring and bound (rebind: the encoder has another buffer there, or none):
+uploaded again only where one of them was set since, or the ring's copy
+lacks one, and then only their run (where it writes the motion, the same
+run of the previous frame's past the 192), as the Vulkan backend's
+constants_update. The space before the run is left as it was: the
+function reads none of it. */
+static BOOL draw_constants_bind(id<MTLRenderCommandEncoder> render, BOOL rebind)
+{
+	const struct shader_entry *shader = metal.pipeline.vertex_shader <= metal.shader_count ?
+		&metal.shaders[metal.pipeline.vertex_shader] : NULL;
+	uint32_t first = shader && shader->constants_end ? shader->constants_first : 0;
+	uint32_t end = shader && shader->constants_end ? shader->constants_end : XGPU_METAL_VERTEX_CONSTANT_COUNT;
+	BOOL motion = metal.pipeline.motion_mask && metal.encoder_motion;
+	uint64_t read[3] = { 0, 0, 0 };
+	uint32_t number;
+	int word;
+	BOOL upload = metal.constants_frame != metal.frame_number || !metal.constants_buffer ||
+		(motion && !metal.constants_motion);
+
+	for (number = first; number < end; number++)
+		read[number >> 6] |= 1ull << (number & 63);
+	for (word = 0; word < 3 && !upload; word++)
+		upload = (read[word] & (metal.constants_changed[word] | ~metal.constants_valid[word])) != 0;
+	if (upload)
+	{
+		/* (where it writes the motion: the 192 and the previous frame's run) */
+		uint32_t registers = motion ? XGPU_METAL_VERTEX_CONSTANT_COUNT + end : end;
+		id<MTLBuffer> buffer = nil;
+		NSUInteger offset = 0;
+		unsigned char *to = ring_reserve(registers * sizeof(metal.vertex_constants[0]), &buffer, &offset);
+
+		if (!to)
+			return NO;
+		memcpy(to + first * sizeof(metal.vertex_constants[0]), metal.vertex_constants[first],
+			(end - first) * sizeof(metal.vertex_constants[0]));
+		if (motion)
+			memcpy(to + (XGPU_METAL_VERTEX_CONSTANT_COUNT + first) * sizeof(metal.vertex_constants[0]),
+				metal.vertex_constants[XGPU_METAL_VERTEX_CONSTANT_COUNT + first],
+				(end - first) * sizeof(metal.vertex_constants[0]));
+		for (word = 0; word < 3; word++)
+		{
+			metal.constants_valid[word] = read[word];
+			metal.constants_changed[word] = 0;
+		}
+		metal.constants_frame = metal.frame_number;
+		metal.constants_motion = motion;
+		metal.constants_buffer = buffer;
+		metal.constants_offset = offset;
+	}
+	else if (!rebind && metal.constants_bound == metal.constants_buffer)
+		return YES;
+	if (!rebind && metal.constants_bound == metal.constants_buffer)
+		[render setVertexBufferOffset:metal.constants_offset atIndex:XGPU_METAL_BUFFER_VERTEX_CONSTANTS];
+	else
+		[render setVertexBuffer:metal.constants_buffer offset:metal.constants_offset
+			atIndex:XGPU_METAL_BUFFER_VERTEX_CONSTANTS];
+	metal.constants_bound = metal.constants_buffer;
+	return YES;
+}
 
 /* sets on the encoder what the draw needs of the state; NO if it cannot
 be drawn */
@@ -4138,28 +4573,34 @@ static BOOL draw_state_apply(id<MTLRenderCommandEncoder> render)
 	if (dirty & _dirty_blend_color)
 		[render setBlendColorRed:metal.dynamic.blend_color[0] green:metal.dynamic.blend_color[1]
 			blue:metal.dynamic.blend_color[2] alpha:metal.dynamic.blend_color[3]];
-	if ((dirty & _dirty_vertex_constants) && metal.pipeline.motion_mask && metal.encoder_motion)
-	{
-		/* (display.temporal_aa: the 192 and the previous frame's, 6 KB,
-		more than setVertexBytes takes: the frame's upload ring) */
-		struct xgpu_metal_source source = xgpu_metal_stream(metal.vertex_constants, sizeof(metal.vertex_constants));
-		NSUInteger offset = 0;
-		id<MTLBuffer> buffer = source_buffer(source, &offset);
-
-		if (!buffer)
-			return NO;
-		[render setVertexBuffer:buffer offset:offset atIndex:XGPU_METAL_BUFFER_VERTEX_CONSTANTS];
-	}
-	else if (dirty & _dirty_vertex_constants)
-		[render setVertexBytes:metal.vertex_constants length:XGPU_METAL_VERTEX_CONSTANT_COUNT * sizeof(metal.vertex_constants[0])
-			atIndex:XGPU_METAL_BUFFER_VERTEX_CONSTANTS];
+	if ((dirty & (_dirty_vertex_constants | _dirty_pipeline | _dirty_buffers_bound)) &&
+		!draw_constants_bind(render, (dirty & _dirty_buffers_bound) != 0))
+		return NO;
 	if (dirty & _dirty_constant_attributes)
 		[render setVertexBytes:metal.constant_attributes length:sizeof(metal.constant_attributes)
 			atIndex:XGPU_METAL_BUFFER_CONSTANT_ATTRIBUTES];
 	if ((dirty & _dirty_draw_uniforms) && metal.draw_uniforms_size)
 	{
-		[render setVertexBytes:metal.draw_uniforms length:metal.draw_uniforms_size atIndex:XGPU_METAL_BUFFER_DRAW_UNIFORMS];
-		[render setFragmentBytes:metal.draw_uniforms length:metal.draw_uniforms_size atIndex:XGPU_METAL_BUFFER_DRAW_UNIFORMS];
+		/* (once, in the ring, the same for both stages; the encoder's
+		buffer moved on where it has the ring's already) */
+		id<MTLBuffer> buffer = nil;
+		NSUInteger offset = 0;
+		unsigned char *to = ring_reserve(metal.draw_uniforms_size, &buffer, &offset);
+
+		if (!to)
+			return NO;
+		memcpy(to, metal.draw_uniforms, metal.draw_uniforms_size);
+		if (!(dirty & _dirty_buffers_bound) && metal.uniforms_bound == buffer)
+		{
+			[render setVertexBufferOffset:offset atIndex:XGPU_METAL_BUFFER_DRAW_UNIFORMS];
+			[render setFragmentBufferOffset:offset atIndex:XGPU_METAL_BUFFER_DRAW_UNIFORMS];
+		}
+		else
+		{
+			[render setVertexBuffer:buffer offset:offset atIndex:XGPU_METAL_BUFFER_DRAW_UNIFORMS];
+			[render setFragmentBuffer:buffer offset:offset atIndex:XGPU_METAL_BUFFER_DRAW_UNIFORMS];
+		}
+		metal.uniforms_bound = buffer;
 	}
 	if (dirty & _dirty_textures)
 	{

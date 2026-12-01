@@ -138,6 +138,7 @@ the frame takes its view.
 #include "demo.h"
 #include "network_standard.h"
 #include "vehicle_riding.h" /* port: port/linux/game/vehicle_riding.c */
+#include "projectile_muzzle.h" /* port/linux/game/projectile_muzzle.c */
 
 /* port/linux/src/port_config.c */
 int config_boolean(const char *name);
@@ -581,6 +582,11 @@ static struct
 static long interpolation_tick;
 static long interpolation_frame;
 static boolean interpolation_rendering;
+/* a frame is drawn (render_interpolation_frame_begin and _end), and whether
+between the ticks (interpolation_rendering then, but for a moment where the
+tick's own pose is read: render_interpolation_object_origin) */
+static boolean interpolation_drawing;
+static boolean interpolation_drawing_between;
 static real interpolation_fraction = 1.0f;
 /* how long ago the clock's newest step fell due, in ticks
 (game_time_get_step_age): what is drawn from the newest step is carried on
@@ -1320,9 +1326,9 @@ static void render_interpolation_substep(short substep_index, short substep_coun
 	}
 	interpolation_substep_kept = tick * substep_count + substep_index;
 	/* (the micro lane's types: objects.c's object_lane_micro_candidate) */
-	object_iterator_new(&iterator,
+	object_mover_iterator_new(&iterator,
 		_object_mask_biped | _object_mask_vehicle | _object_mask_projectile | _object_mask_item, 0);
-	while ((object = (struct object_datum *)object_iterator_next(&iterator)) != NULL)
+	while ((object = (struct object_datum *)object_mover_iterator_next(&iterator)) != NULL)
 	{
 		long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.index);
 		struct interpolated_substeps *substeps;
@@ -2250,10 +2256,13 @@ void render_interpolation_frame_begin(void)
 	}
 	render_interpolation_newest_vehicles(rendering);
 	interpolation_rendering = rendering;
+	interpolation_drawing = TRUE;
+	interpolation_drawing_between = rendering;
 }
 
 void render_interpolation_frame_end(void)
 {
+	interpolation_drawing = FALSE;
 	interpolation_rendering = FALSE;
 }
 
@@ -2343,7 +2352,7 @@ static void render_interpolation_blend_in_frame(
 	}
 }
 
-real_matrix4x3 *render_interpolation_object_node_matrices(long object_index)
+static real_matrix4x3 *render_interpolation_object_between(long object_index)
 {
 	struct interpolated_object *record;
 	long absolute_index;
@@ -2482,6 +2491,18 @@ real_matrix4x3 *render_interpolation_object_node_matrices(long object_index)
 		record->blended_frame = interpolation_frame;
 	}
 	return record->nodes + 2 * record->node_capacity;
+}
+
+/* (the frames) what an object is drawn with: between the ticks (above), or
+its own, and a local player's own shot moved toward where its weapon is seen
+(projectile_muzzle.c), at 30 too or with display.interpolation off */
+real_matrix4x3 *render_interpolation_object_node_matrices(long object_index)
+{
+	real_matrix4x3 *nodes = render_interpolation_object_between(object_index);
+
+	if (interpolation_drawing && (interpolation_rendering || !interpolation_drawing_between))
+		nodes = projectile_muzzle_nodes(object_index, nodes);
+	return nodes;
 }
 
 /* ---------- what objects are drawn with */
@@ -3215,10 +3236,12 @@ standing (a start is drawn at once; a strafe's turn passes through it) nor
 one larger than the steps' acceleration could misjudge (a teleport, a respawn, a correction, which glides
 as before); across only, so that a jump, a landing and a fall show at once. */
 static real newest_blend_left(real age);
+static long render_interpolation_newest_step(long vehicle_index);
 
 static void newest_camera_blend(
 	short local_player_index,
 	long unit_index,
+	long step,
 	real_point3d const *position,
 	real_vector3d const *velocity,
 	real since,
@@ -3226,7 +3249,6 @@ static void newest_camera_blend(
 {
 	struct newest_camera_blend *blend = &newest_camera_blends[local_player_index];
 	double frame_time = (double)interpolation_tick + (double)interpolation_fraction;
-	long step = interpolation_tick * interpolation_substep_count + sim_substep_next();
 	real remaining;
 
 	if (!blend->valid || blend->unit_index != unit_index || !(frame_time >= blend->frame_time) ||
@@ -3293,10 +3315,19 @@ static void render_interpolation_newest_camera(
 	long unit_index = player_control_get_unit_index(local_player_index);
 	real_vector3d velocity = object_get(unit_index)->object.translational_velocity;
 	real_vector3d carry;
-	/* (the time since the newest step, in ticks: the clock's, not the
-	fraction's part past its last whole sub-step, which is a sub-step short
-	while a step's time has come and it has not run: OpenH1 #706) */
-	real since = interpolation_step_age;
+	/* (the newest step that moved the unit, and the time since it, in ticks:
+	the clock's, not the fraction's part past its last whole sub-step, which
+	is a sub-step short while a step's time has come and it has not run:
+	OpenH1 #706. A unit of the macro lane at 60 and 120, a rider on a
+	vehicle's deck (vehicle_riding_bipeds.c's biped_riding_holds_lane), moves
+	once a tick, a whole tick's motion in its first sub-step: carried on from
+	the clock's newest sub-step instead, the view went on a sub-step's motion
+	and back to where the unit stood at each sub-step it did not move in, a
+	hitch 30 times a second, as the vehicle's seat counts it:
+	render_interpolation_seat_camera) */
+	long step = render_interpolation_newest_step(unit_index);
+	real since = interpolation_step_age - (real)(step - (interpolation_tick * interpolation_substep_count +
+		sim_substep_next())) / (real)interpolation_substep_count;
 
 	/* (and by the lift it rides: carried by its velocity alone, the view
 	held still between the steps on a moving lift, a step at a time) */
@@ -3316,7 +3347,7 @@ static void render_interpolation_newest_camera(
 		drawn->position.y += velocity.j * since;
 		drawn->position.z += velocity.k * since;
 		/* (from where the view was drawn as the step came) */
-		newest_camera_blend(local_player_index, unit_index, &observer->position, &velocity, since, &left);
+		newest_camera_blend(local_player_index, unit_index, step, &observer->position, &velocity, since, &left);
 		drawn->position.x += left.i;
 		drawn->position.y += left.j;
 		drawn->position.z += left.k;
@@ -5350,15 +5381,17 @@ real render_interpolation_ticks_behind(void)
 	return interpolation_rendering ? 1.0f - interpolation_fraction : 0.0f;
 }
 
-/* a timer that the frames count down by the ticks each ran (by
-game_time_get_elapsed(), after reading it: the screen's flash, the camera's
-impulse and shake), read before this frame's count as it stands at the time
-of the frame drawn: what is left after this frame's ticks, and the part of a
-tick the frame is behind them. When frames are not drawn between ticks, as
-it is (before this frame's ticks), as the game read it. */
+/* a timer that the ticks count down as each begins (the screen's flash,
+the camera's impulse and shake: player_effect_tick_begin), as it stands at
+the time of the frame drawn: the next tick's step is the frame's way to it
+(the frame a tick behind, as the objects), and a tick open (sub-steps at
+game.sim_rate 60 and 120) has taken its step already. When frames are not
+drawn between ticks, as it is, as the game read it. */
 real render_interpolation_ticks_left(long ticks_left)
 {
 	if (!interpolation_rendering)
 		return (real)ticks_left;
-	return (real)(ticks_left - game_time_get_elapsed()) + 1.0f - interpolation_fraction;
+	if (sim_substep_next())
+		ticks_left++;
+	return (real)ticks_left - interpolation_fraction;
 }

@@ -151,13 +151,16 @@ static HANDLE game_state_open_persistent_storage(
 
 static struct xbox_game_state_globals_prefix xbox_game_state_globals = { 0 };
 
-/* port: the checkpoint's image, the part of the game state in use
+/* port: the checkpoints' images, the part of the game state in use
 (game_state_image_take), which the writer's thread writes to the file
-(saved_game_writer.c); kept for the next, and the revert's read */
+(saved_game_writer.c): two, taken in turn (last, the one taken last), so
+that a checkpoint is taken while the one before it is still written; kept
+for the next, and the revert's read (the first) */
 static struct
 {
-	void *image;
-	long size;
+	void *images[2];
+	long sizes[2];
+	long last;
 } game_state_file_image = { 0 };
 
 /* ---------- public code */
@@ -301,25 +304,28 @@ boolean game_state_write_wait(
 	return !error;
 }
 
-/* port: room for an image of the size (the checkpoint's, kept), or NULL */
+/* port: room for an image of the size in the buffer (the checkpoint's,
+kept), or NULL; the writer holds it no longer (saved_game_writer_release) */
 static void *game_state_file_image_reserve(
+	long index,
 	long size)
 {
-	if (game_state_file_image.size != size)
+	if (game_state_file_image.sizes[index] != size)
 	{
-		if (game_state_file_image.image)
-			free(game_state_file_image.image);
-		game_state_file_image.image = malloc(size);
-		game_state_file_image.size = game_state_file_image.image ? size : 0;
+		if (game_state_file_image.images[index])
+			free(game_state_file_image.images[index]);
+		game_state_file_image.images[index] = malloc(size);
+		game_state_file_image.sizes[index] = game_state_file_image.images[index] ? size : 0;
 	}
 
-	return game_state_file_image.image;
+	return game_state_file_image.images[index];
 }
 
 boolean game_state_write_to_file(
 	void)
 {
 	boolean result = FALSE;
+	long index;
 	long size;
 	void *image;
 
@@ -334,12 +340,17 @@ boolean game_state_write_to_file(
 
 	/* port: the part of the game state in use copied, and written to the
 	file on the writer's thread (saved_game_writer.c), not here in the
-	middle of a frame; the copy is free once the last write is done */
-	game_state_write_wait();
+	middle of a frame. The copy is taken into the buffer not taken last:
+	the write before this one's may go on from the other. This buffer's
+	own write (two checkpoints before) is waited for, if it is not done:
+	the writes are made in turn, each image whole */
+	index = game_state_file_image.last ^ 1;
+	saved_game_writer_release(game_state_file_image.images[index]);
 	size = game_state_image_size();
-	image = game_state_file_image_reserve(size);
+	image = game_state_file_image_reserve(index, size);
 	if (image)
 	{
+		game_state_file_image.last = index;
 		game_state_image_take(image);
 		saved_game_writer_begin("z:\\savegame.bin", image, size);
 		xbox_game_state_globals.file_valid_for_read = TRUE;
@@ -390,7 +401,7 @@ boolean game_state_read_from_file(
 	{
 		size = GetFileSize(file, NULL);
 		if (size == (unsigned long)game_state_image_size())
-			image = game_state_file_image_reserve(size);
+			image = game_state_file_image_reserve(0, size);
 		else if (size == GAME_STATE_FILE_SIZE)
 			image = malloc(size);
 	}
@@ -409,7 +420,7 @@ boolean game_state_read_from_file(
 			FALSE,
 			csprintf(temporary, "couldn't read saved game file (#%d)", GetLastError()));
 	}
-	if (image && image != game_state_file_image.image)
+	if (image && image != game_state_file_image.images[0])
 		free(image);
 	if (file != INVALID_HANDLE_VALUE)
 		CloseHandle(file);
@@ -542,6 +553,83 @@ boolean game_state_persistent_storage_file_expected(
 		return FALSE;
 	strcat(path, game_state_get_persistent_storage_filename());
 	return TRUE;
+}
+
+/* port: a network co-op host's own saved game's files (game_state.c), in
+player 1's profile beside its solo savegame.bin, which co-op never touches */
+boolean game_state_port_coop_storage_file(
+	char *path,
+	char const *name)
+{
+	if (!game_state_get_persistent_storage_path(path))
+		return FALSE;
+	strcat(path, name);
+	return TRUE;
+}
+
+/* port: a file read whole (NULL: none, or unread), its size given; the
+caller frees it */
+void *game_state_port_file_read(
+	char const *path,
+	long *size)
+{
+	HANDLE file = CreateFileA(path, GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+	unsigned long file_size, bytes_read;
+	void *data = NULL;
+
+	*size = 0;
+	if (file == INVALID_HANDLE_VALUE)
+		return NULL;
+	file_size = GetFileSize(file, NULL);
+	if (file_size != INVALID_FILE_SIZE && file_size > 0 && file_size <= GAME_STATE_FILE_SIZE)
+		data = malloc(file_size);
+	if (data && (!ReadFile(file, data, file_size, &bytes_read, NULL) || bytes_read != file_size))
+	{
+		free(data);
+		data = NULL;
+	}
+	CloseHandle(file);
+	if (data)
+		*size = (long)file_size;
+	return data;
+}
+
+/* port: a file's first size bytes read (FALSE: none, or shorter), and its
+whole size */
+boolean game_state_port_file_read_head(
+	char const *path,
+	void *buffer,
+	long size,
+	long *file_size)
+{
+	HANDLE file = CreateFileA(path, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+	unsigned long bytes_read;
+	boolean read;
+
+	*file_size = 0;
+	if (file == INVALID_HANDLE_VALUE)
+		return FALSE;
+	*file_size = (long)GetFileSize(file, NULL);
+	read = ReadFile(file, buffer, (unsigned long)size, &bytes_read, NULL) && bytes_read == (unsigned long)size;
+	CloseHandle(file);
+	return read;
+}
+
+/* port: a small file written whole, at once */
+boolean game_state_port_file_write(
+	char const *path,
+	void const *data,
+	long size)
+{
+	HANDLE file = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+	unsigned long bytes_written;
+	boolean written;
+
+	if (file == INVALID_HANDLE_VALUE)
+		return FALSE;
+	written = WriteFile(file, data, (unsigned long)size, &bytes_written, NULL) && bytes_written == (unsigned long)size;
+	CloseHandle(file);
+	return written;
 }
 
 static void delete_persistent_storage(

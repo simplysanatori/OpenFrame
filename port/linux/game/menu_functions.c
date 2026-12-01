@@ -105,6 +105,7 @@ their handlers open opens.
 #include "text/unicode.h"
 
 #include "halo_menus.h"
+#include "network_coop.h"
 #include "controller_buttons.h"
 #include "controller_remap.h"
 #include "controller_layouts.h"
@@ -119,6 +120,7 @@ their handlers open opens.
 #include "mcc_cache.h"
 #include "custom_edition_maps.h"
 #include "game_modes.h"
+#include "royale.h"
 #include "network_voice.h"
 #include "network_chat.h"
 #include "network_party.h"
@@ -468,7 +470,10 @@ spinner, a setting named "display.render_resolution" (tools/port_settings.py):
 "original", display.resolution_scaling's Xbox 640x480, or the factor that
 "native" draws at: below 1 display.render_scale's (0.25 to 1), else
 display.supersampling's (1, the screen's pixels, to 2); written as all three
-(render_resolution_write), the other factor 1 */
+(render_resolution_write), the other factor 1. Where Metal has MetalFX
+(its own row, AUTO first: tools/port_settings.py's render_resolution_metalfx)
+"0" too, display.render_scale's 0, the Mac's default: 2/3 while MetalFX
+upscales, else the screen's pixels (d3d8_device.c's render_scale_configured) */
 
 #define RENDER_RESOLUTION_SETTING "display.render_resolution"
 
@@ -486,14 +491,20 @@ static boolean render_resolution_text(char *text, unsigned int size, boolean def
 		snprintf(text, size, "%s", "original");
 		return TRUE;
 	}
-	if (!default_value)
 	{
 		double below;
 
-		if (config_text("display.render_scale", text, size) && text_is_number(text, &below) && below > 0.0 &&
-			below < 1.0)
+		if ((default_value ? config_default("display.render_scale", text, size) :
+			config_text("display.render_scale", text, size)) && text_is_number(text, &below))
 		{
-			return TRUE;
+			if (below > 0.0 && below < 1.0)
+				return TRUE;
+			/* (AUTO, where its row is) */
+			if (below == 0.0 && halo_temporal_metalfx_drawn())
+			{
+				snprintf(text, size, "%s", "0");
+				return TRUE;
+			}
 		}
 	}
 	return default_value ? config_default("display.supersampling", text, size) != 0 :
@@ -1276,8 +1287,10 @@ static boolean campaign_profile(short controller, struct player_profile *profile
 it has played, the one after the last it finished, the first) and finished,
 and its saved game's; in co-op, those either player's has reached and
 finished, and no saved game (a game of one player's does not go on with
-two: game_state.c's game_state_header_valid) */
+two: game_state.c's game_state_header_valid), but for a network co-op
+HOST's own co-op saved game */
 static boolean coop_host_choosing(void);
+static boolean coop_host_saved_game(short *level, short *difficulty);
 
 static void campaign_levels_read(struct player_profile const *profile)
 {
@@ -1306,10 +1319,14 @@ static void campaign_levels_read(struct player_profile const *profile)
 				campaign.levels[level].finished[marker] |= (flags >> (marker + 1)) & 1;
 		}
 	}
-	/* (none either while co-op's HOST chooses its mission: a saved game is
-	the player's own, coop_menu.inc) */
-	if (player_spawn_count >= 2 || coop_host_choosing() ||
-		!ui_widget_port_saved_game(&map_name, &campaign.saved_level, &difficulty))
+	/* (while co-op's HOST chooses its mission, the host's own co-op saved
+	game, never the solo one: coop_menu.inc) */
+	if (coop_host_choosing())
+	{
+		if (player_spawn_count >= 2 || !coop_host_saved_game(&campaign.saved_level, &difficulty))
+			campaign.saved_level = NONE;
+	}
+	else if (player_spawn_count >= 2 || !ui_widget_port_saved_game(&map_name, &campaign.saved_level, &difficulty))
 	{
 		campaign.saved_level = NONE;
 	}
@@ -2999,10 +3016,19 @@ static boolean settings_function(char const *name, struct widget_instance *widge
 	}
 	else if (!strcmp(name, "benchmark"))
 	{
-		/* (RUN BENCHMARK: begun from the main menu, at its pacing as this
-		page shows it, port/linux/game/benchmark.c; Settings closed by the
-		match it starts) */
-		benchmark_request(settings_pending_value("display.benchmark_pacing"));
+		/* (RUN BENCHMARK: begun from the main menu, at its pacing, map,
+		bots and player as this page shows them, port/linux/game/benchmark.c;
+		Settings closed by the match it starts) */
+		benchmark_request(settings_pending_value("display.benchmark_pacing"),
+			settings_pending_value("display.benchmark_map"), settings_pending_value("display.benchmark_bots"),
+			settings_pending_value("display.benchmark_player"));
+		ui_play_audio_feedback_sound(SOUND_FORWARD);
+	}
+	else if (!strcmp(name, "stress test"))
+	{
+		/* (STRESS TEST: a30's second half in co-op, at the pacing this page
+		shows, benchmark.c's benchmark_request_stress) */
+		benchmark_request_stress(settings_pending_value("display.benchmark_pacing"));
 		ui_play_audio_feedback_sound(SOUND_FORWARD);
 	}
 	else if (!strcmp(name, "report"))
@@ -6377,6 +6403,18 @@ int pc_menu_game_playing(void)
 	return game_time_initialized() && game_in_progress() && !main_menu_is_active();
 }
 
+void *global_network_game_client_get(void);
+void *global_network_game_server_get(void);
+
+/* dlss_addon.c's RESTART NOW: the game may be started again now, at the
+menus with no game played (a mission, a multiplayer game, its pause menu)
+and no network game hosted or joined (a lobby, which a restart would end
+for everyone in it) */
+int pc_menu_restart_allowed(void)
+{
+	return !pc_menu_game_playing() && !global_network_game_client_get() && !global_network_game_server_get();
+}
+
 /* "port mods save" (OK): kept, and played at once (port_mods_save keeps
 what it cannot write until the game quits) */
 static boolean mods_save(void)
@@ -8012,6 +8050,9 @@ static void gametype_rules_text(long profile_index, wchar_t *text, short size)
 		break;
 	case _game_mode_gun_game:
 		usnprintf(text, size - 1, L"%s\r\nFree for all\r\nA kill with each weapon", kind);
+		break;
+	case _game_mode_royale:
+		usnprintf(text, size - 1, L"%s\r\nSquads of two\r\nThe last squad alive wins", kind);
 		break;
 	default:
 		usnprintf(text, size - 1, L"%s\r\n%s\r\nScore to win: %ld", kind ? kind : engine_names[engine],
@@ -15398,8 +15439,8 @@ struct gametype_option
 static struct gametype_option const gametype_options[] =
 {
 	/* OPENCE OPTIONS (OpenCE's gametypes: game_modes.c) */
-	{ "oce_mode_spinner", _option_option_byte, OPTIONS_FIELD(mode), 0, 4,
-		{ _game_mode_none, _game_mode_swat, _game_mode_infection, _game_mode_gun_game } },
+	{ "oce_mode_spinner", _option_option_byte, OPTIONS_FIELD(mode), 0, 5,
+		{ _game_mode_none, _game_mode_swat, _game_mode_infection, _game_mode_gun_game, _game_mode_royale } },
 	{ "oce_hardcore_spinner", _option_option_byte, OPTIONS_FIELD(hardcore), 0, 2, { FALSE, TRUE } },
 	{ "inf_zombies_spinner", _option_option_byte, OPTIONS_FIELD(infection_initial_zombies), 0, 6, { 1, 2, 3, 4, 8, 16 } },
 	{ "inf_speed_spinner", _option_option_byte, OPTIONS_FIELD(infection_zombie_speed), 0, 6,
@@ -15411,6 +15452,10 @@ static struct gametype_option const gametype_options[] =
 	{ "gg_order_spinner", _option_option_byte, OPTIONS_FIELD(gun_game_order), 0, 3,
 		{ _gun_game_order_strongest_first, _gun_game_order_weakest_first, _gun_game_order_random } },
 	{ "gg_melee_spinner", _option_option_byte, OPTIONS_FIELD(gun_game_melee_demotes), 0, 2, { FALSE, TRUE } },
+	/* (Royale: royale.c) */
+	{ "br_bleed_spinner", _option_option_byte, OPTIONS_FIELD(royale_bleed_out), 0, 5, { 10, 20, 30, 45, 60 } },
+	{ "br_revive_spinner", _option_option_byte, OPTIONS_FIELD(royale_revive), 0, 4, { 1, 2, 3, 5 } },
+	{ "br_gulag_spinner", _option_option_byte, OPTIONS_FIELD(royale_gulag), 0, 2, { FALSE, TRUE } },
 	/* player options */
 	{ "number_of_lives_spinner", _option_long, VARIANT_FIELD(universal_variant.lives), 0, 4, { 0, 1, 3, 5 } },
 	{ "maximum_health_spinner", _option_health, 0, 0, 6, { 5, 10, 15, 20, 30, 40 } },
@@ -15598,6 +15643,15 @@ static struct gametype_option const *gametype_option_named(char const *spinner)
 	return NULL;
 }
 
+/* a spinner's last items not offered, past which it stops
+(ui_widget_port_spinner_stops): OPENCE OPTIONS' MODE has its last, an
+experimental game type's, only with its hidden setting on (royale.h's
+royale_enabled) */
+short pc_menu_spinner_hidden_items(struct widget_instance *spinner)
+{
+	return spinner && !strncmp(spinner->name, "oce_mode_spinner", WIDGET_NAME_LENGTH) && !royale_enabled() ? 1 : 0;
+}
+
 static long gametype_option_value(struct gametype_option const *option, struct game_variant *variant,
 	struct game_variant_options *options)
 {
@@ -15719,8 +15773,14 @@ static void gametype_options_each(struct widget_instance *list, boolean save)
 				gametype_option_value_set(option, option->values[index], variant, options);
 			}
 			else
-				spinner->parameters.list.selected_index =
-					gametype_option_index(option, gametype_option_value(option, variant, options));
+			{
+				short index = gametype_option_index(option, gametype_option_value(option, variant, options));
+
+				/* (an item not offered shows as the first: MODE's NONE) */
+				if (index >= option->count - pc_menu_spinner_hidden_items(spinner))
+					index = 0;
+				spinner->parameters.list.selected_index = index;
+			}
 		}
 	}
 }
@@ -15906,7 +15966,7 @@ static boolean gametype_options_save(struct widget_instance *widget)
 	{
 		if (edit_options()->mode == _game_mode_infection)
 			edit_variant()->universal_variant.teams = TRUE;
-		else if (edit_options()->mode == _game_mode_gun_game)
+		else if (edit_options()->mode == _game_mode_gun_game || edit_options()->mode == _game_mode_royale)
 			edit_variant()->universal_variant.teams = FALSE;
 	}
 	return TRUE;
@@ -16127,7 +16187,7 @@ static void gametype_option_help(struct widget_instance *list)
 
 		for (row = list->child; row; row = row->next)
 		{
-			if (strncmp(row->name, "op_inf_", 7) && strncmp(row->name, "op_gg_", 6))
+			if (strncmp(row->name, "op_inf_", 7) && strncmp(row->name, "op_gg_", 6) && strncmp(row->name, "op_br_", 6))
 				continue;
 			if (row->visible)
 			{
@@ -16433,6 +16493,12 @@ boolean pc_menu_event_function_invoke(
 		the co-op list's screen made and let go of: coop_menu.inc) */
 		if (!strcmp(name, "port campaign play") && coop_host_choosing())
 			return coop_host_difficulty(widget, widget_deleted);
+		/* (and its CONTINUE and RESTART, of its own co-op saved game) */
+		if ((!strcmp(name, "port campaign continue") || !strcmp(name, "port campaign restart")) &&
+			coop_host_choosing())
+		{
+			return coop_host_saved(widget, !strcmp(name, "port campaign continue"), widget_deleted);
+		}
 		if (!strcmp(name, "port coop host begin") || !strcmp(name, "port coop host end"))
 			return coop_host_begin(!strcmp(name, "port coop host begin"));
 		if (!strcmp(name, "port coop join init"))

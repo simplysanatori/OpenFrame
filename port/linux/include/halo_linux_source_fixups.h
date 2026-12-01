@@ -41,6 +41,11 @@ struct halo_gpu_journal_bitmaps
 	/* a bitmap's tag index as the record keeps it (identify's and the
 	cache's loads'), which load takes back; NULL: as it is */
 	unsigned long (*keep)(unsigned long tag_index);
+	/* the bitmap's texture's read begun, not waited for (a record played
+	back reads its bitmaps ahead of the draws that wait for them): the
+	bytes a read was begun for, 0 if it holds it already (kept for the
+	draws now) or none was begun; NULL: none read ahead */
+	unsigned long (*prefetch)(unsigned long tag_index, unsigned long bitmap_index);
 };
 /* recorded from now on (the preparation begun) */
 void halo_gpu_journal_record(struct halo_gpu_journal_bitmaps const *bitmaps);
@@ -164,6 +169,9 @@ void assert_report_counts(unsigned long *failed, unsigned long *warned);
 /* debug.fixed_step: a game of this machine alone runs a tick a frame
 (port/linux/src/port_config.c; game_time.c, main.c) */
 int halo_fixed_step(void);
+/* debug.network_forms_before, read once (port/linux/src/port_config.c;
+network_distributed.c, network_objects.c, network_substeps.c) */
+int halo_network_forms_before(void);
 /* debug.fresh_memory_fill: the byte (0x00, 0xAA) the allocators fill what
 they give out uncleared with, or -1 for the game's own fill
 (port/linux/src/port_config.c; debug_memory.c, xbox_memory.c, xbox_kernel.c) */
@@ -313,6 +321,11 @@ vertices and indices: the caller sets nothing else between them, and each
 is drawn with the last's pipeline, textures and constants as they were
 prepared (port/linux/src/d3d8_device.c: the shadows' receivers) */
 void d3d8_draw_state_kept(int kept);
+/* an immediate-mode draw (Begin, the vertices, End) of vertices kept packed:
+the registers of written alone, in register order, four floats each
+(port/linux/src/d3d8_device.c: the decals) */
+void d3d8_draw_immediate_packed(int primitive, unsigned long written, const float *vertices,
+	unsigned long count);
 /* the renderer's number for a render target's surface, another whenever its
 pixels are made anew (0: none): what a caller keeps in it from frame to
 frame is gone once it changes (port/linux/src/d3d8_device.c) */

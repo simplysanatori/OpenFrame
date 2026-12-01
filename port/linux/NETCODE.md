@@ -136,6 +136,17 @@ with ideas from VALORANT's netcode articles, keeping the 30 Hz tick:
   threads' wake times along with it. The object, device and name syncs
   bring the clients up to date.
 
+  The host keeps its own co-op saved game: each of its checkpoints is also
+  written to `coopsave.bin` in player 1's profile (the solo `savegame.bin`
+  is never read or written by co-op), with the extra vehicles' homes beside
+  it (`coophomes.bin`). Co-op HOST's Choose Mission offers it as CONTINUE
+  (its mission and difficulty); the game so hosted loads it as the map
+  starts, before the first tick (`network_coop_game_started`), which to a
+  client is a revert: the session roster stays the current one (the partner
+  in the saved game's slot takes their player back, a saved partner who is
+  absent leaves, anyone else spawns beside a teammate as a late joiner),
+  and the loaded state becomes the checkpoint. No network message changes.
+
   The host's EXTRA ENEMIES (`coop_enemies.c`, `network.coop_enemies_mode`)
   give each squad of enemies a level places more of itself: PER PLAYER, a
   percentage of itself for each player past the first, to 8 times its size
@@ -412,6 +423,16 @@ points each machine finds on its map); a game of one hill sends the state
 alone, as before. A build without them plays a game of one hill and plain
 Capture the Flag with these; a Multi-Hill game's state, longer than it
 takes, it does not take.
+
+Royale (`port/linux/game/royale.c`, hidden behind `game.royale`) takes
+three more reserved bytes of `struct game_variant_options` the same way,
+so the version was not raised either: a downed player's bleed-out and a
+revive's time (seconds), and whether the dead go to the Reclaimer
+(`royale_bleed_out`, `royale_revive`, `royale_gulag`; the struct is still
+0x2C bytes, every earlier field where it was). Earlier builds send them
+empty and ignore them; only a Royale game (its game mode, which they do
+not know) reads them. A build without Royale that joins a Royale host
+plays a broken game, which the hidden setting keeps from players for now.
 
 OpenH1's own games ("OpenH1 60 Tick" and the like, below; Standard games in
 the code) have a protocol version of their own,
@@ -1445,7 +1466,8 @@ in an OpenH1 game of several sub-steps a tick (`network_distributed.c`,
   (near it, or aimed at: the players whose forwarded input and live
   controls it is sent), alive and on foot, of an OpenH1 client (whose
   sub-steps the host runs as they come) or the host's own players and bots
-  (`distributed_substep_state_due`): `_distributed_message_substep_states`
+  (in a Royale game not its bots, whose controls hold through the tick:
+  `distributed_player_is_bot`; `distributed_substep_state_due`): `_distributed_message_substep_states`
   (136, unreliable), the sub-step and the count, then each state as the
   tick's are written (35 bytes on foot, 37 with the client's tick), in the
   datagram of the sub-step's live controls where one goes then, else in
@@ -2131,7 +2153,11 @@ new goes between the machines:
   from that input and the host's corrections, as any remote player. A bot
   holds its tick's controls through the tick's sub-steps (an OpenH1 game at
   60 or 120), as a player whose sub-steps changed nothing: the host sends no
-  sub-steps of it, and every OpenH1 machine steps it alike. The host deals a
+  sub-steps of it (in a Royale game nor its states of them: "States at the
+  sub-steps"), and every OpenH1 machine steps it alike. (62 bots and a client on Blood Gulch
+  at 120: the client's 106 to 125 KB/s were 70 to 75 KB/s without the bots'
+  sub-step states, and 271 datagrams a second 101; the bots where the host
+  had them within 0.033 world units on average, 0.058 p95, as before.) The host deals a
   bot's damage itself, as a player of no client.
 - The advertisement's and the listing's players are the people (the game's
   maximum players theirs: with `bots.make_room` off the record's most
@@ -2230,6 +2256,14 @@ A party's leader joins a game first and its members follow it in
   bitmaps or models, or are unlisted or unsaid, after a notice to it. The
   host trusts what a client says: a client that leaves a mod out is not
   caught.
+- From protocol version 36 the host of a team game can turn its players'
+  Spartan link off (`game.spartan_link` false: the lobby's and Host
+  Controls' SPARTAN LINK): bit 6 of `standard_flags`
+  (`_network_game_no_spartan_link_bit`), set only as the record is stamped
+  in the lobby, so a change during a game is the next game's, on the host
+  as on its clients (`network_standard_spartan_link_allowed`). Co-op
+  ignores it. A machine of protocol 35 would show its feeds anyway, so the
+  version is raised.
 - The listing's stamp says the host holds room (its fifth byte, 1). A
   Legacy host, and an older OpenH1 one (which drops 128 as a kind it does not
   know), hold nothing: the browser says there is no room guarantee and the

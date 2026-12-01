@@ -72,8 +72,9 @@ struct host_render_backend
 	uint64_t (*fence)(void *context);
 	void (*wait)(void *context, uint64_t fence);
 	/* Optional, nonblocking completion query. A backend providing it must
-	wake the render thread with host_render_stream_gpu_completed after
-	publishing completion, without holding locks this query acquires. */
+	wake the render thread with host_render_stream_gpu_completed (or
+	host_render_stream_gpu_passed, with the fence) after publishing
+	completion, without holding locks this query acquires. */
 	int (*fence_ready)(void *context, uint64_t fence);
 
 	void (*initialize)(void *context, struct xgpu_stream_capabilities *capabilities);
@@ -142,6 +143,13 @@ struct host_render_backend
 	/* pixels: host_pointer(record->pixels), record->size bytes; returns
 	nonzero if written */
 	int (*read_target)(void *context, const struct xgpu_stream_read_target *record);
+	/* the screenshot key's target (width by height) read now as it is, when
+	it is display.hdr's RGBA16F back buffer: its half floats, RGBA rows from
+	the top, into *halves (malloc'd, the caller's to free), for the
+	screenshot's writer to tone map off the render thread. 1 read, 0 it
+	cannot be read, -1 not RGBA16F (read with read_target). NULL: every
+	screenshot is read with read_target */
+	int (*read_target_halves)(void *context, uint32_t target, uint32_t width, uint32_t height, uint16_t **halves);
 
 	void (*set_textures)(void *context, const struct host_render_texture_stage stages[4]);
 
@@ -256,6 +264,14 @@ reason in name. Set by the platform's host with its backend
 typedef int (*host_render_screenshot_writer)(unsigned char *bgra, uint32_t width, uint32_t height, const char *directory,
 	char *name, uint32_t name_size);
 void host_render_stream_set_screenshot_writer(host_render_screenshot_writer writer);
+/* the same of a display.hdr back buffer's half floats (read_target_halves'),
+which it takes (free'd, written or not), tone mapped as read_target's
+tone_map is (xgpu_hdr_sdr_pixel) where the file is written: on the PNG's
+thread. Set by the host with the writer; without one, HDR screenshots are
+read tone mapped on the render thread as before */
+typedef int (*host_render_screenshot_halves_writer)(uint16_t *halves, uint32_t width, uint32_t height,
+	const char *directory, char *name, uint32_t name_size);
+void host_render_stream_set_screenshot_halves_writer(host_render_screenshot_halves_writer writer);
 /* host_screenshot.c's, with SDL: YYYY-MM-DD_HH.MM.SS.png in local time
 (host_screenshot_name: the how manyth of its second, collision, from 0,
 adds _2, _3 and on). The name is answered at once and the file written on
@@ -264,6 +280,8 @@ moment later; host_screenshot_finish waits for every one being written
 (at exit too) */
 int host_screenshot_write(unsigned char *bgra, uint32_t width, uint32_t height, const char *directory, char *name,
 	uint32_t name_size);
+int host_screenshot_write_halves(uint16_t *halves, uint32_t width, uint32_t height, const char *directory, char *name,
+	uint32_t name_size);
 void host_screenshot_finish(void);
 void host_screenshot_name(char *name, uint32_t name_size, int year, int month, int day, int hour, int minute,
 	int second, unsigned collision);
@@ -271,6 +289,12 @@ void host_screenshot_name(char *name, uint32_t name_size, int year, int month, i
 /* GPU completion may release ring space even when no more records arrive.
 Called from any thread, after publishing the backend's completed fence. */
 void host_render_stream_gpu_completed(void);
+/* The same, from a backend that says which fence the GPU has passed: the
+frames and bytes of the fences up to it are retired at once, even while the
+render thread is busy (playing a frame, or held by the display), which then
+calls the backend's wait for them only to free what the backend keeps. Any
+thread; fences grow, so an older one than the last said is no news. */
+void host_render_stream_gpu_passed(uint64_t fence);
 
 /* ---------- the guest's imports (guest_host.h) */
 
@@ -380,6 +404,15 @@ it paces the game (host_render_stream_display_paced(1)) it counts the
 frames played so far as taken (host_render_stream_frames_taken_reset), and
 the next frame it ends is its to say. */
 void host_render_stream_frames_taken_reset(void);
+/* (before host_render_stream_frame_displayed) the frame it says of is this
+one (host_render_stream_frame_playing's number as the backend ended it):
+the frames before it are all the display has taken, whatever was counted
+before. A count that only went up drifted for good: display_wait counts
+the frames a stalled display has not taken as taken, so that the game goes
+on, and the ones still in a FIFO swapchain's queue then were each a
+refresh more from the input to the screen for the rest of the game (on a
+Steam Deck, 49 ms in place of 10 ms in one launch in two) */
+void host_render_stream_frame_taking(uint32_t frame);
 void host_render_stream_frame_displayed(uint64_t input, uint64_t finished, uint64_t latched, uint64_t shown,
 	uint64_t period);
 /* (any thread) a frame's work done, its GPU's included, at finished: its

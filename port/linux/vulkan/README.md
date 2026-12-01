@@ -181,13 +181,14 @@ four multiview views and fragment storage-buffer atomics.
 | `HALO_VULKAN_CUTOUT_PREPASS=1` | An alpha-tested model's depth drawn first, its colour then only where it shows (`d3d8_device.c`, "a cut-out's depth first"). Off unless asked for: a pixel the test cuts away at exactly the depth of the one seen there is drawn too (a fight among pines on a Raspberry Pi 5: up to five pixels in half of its frames) |
 | `HALO_VULKAN_SOFT_PASSES=0`, `=1` | With `HALO_VULKAN_DISCARDS`: a pass's draws kept as a list and recorded into the main command buffer, not into a secondary one (on by default on Broadcom's V3D, whose driver tests no draw of a secondary command buffer early) |
 | `HALO_VULKAN_VISIBILITY=queries`, `=shader` | The lens flares' visibility counted by occlusion queries, or by the pixel shader into a buffer (the default on Broadcom's V3D, whose driver ends each query with a compute job and a cache clean) |
-| `HALO_VULKAN_FENCE_WAIT=1`, `=0` | `1`, the render thread waits for each frame's fence, as before; `0` (the default on Broadcom's V3D), a thread of the backend's tells it of the frame's completion, and it plays the next frame's commands meanwhile |
-| `HALO_VULKAN_FRAMES_AHEAD=1` | Under FIFO, a frame started while the one before is still on the GPU (and no more than that one) |
+| `HALO_VULKAN_FENCE_WAIT=1` | The render thread waits for the oldest frame's fence once it has played what is committed, as before (the frames committed meanwhile wait with it); unset (the default), a thread of the backend's tells it of each frame's completion, and it plays the next frames' commands meanwhile; that thread retires the frame done at once (the ring's room, and the game's next frame unless a FIFO swapchain bounds the frames ahead, no longer wait for the render thread to come back for it) |
+| `HALO_VULKAN_FRAMES_AHEAD=1` or `0` | Under FIFO, a frame started while the one before is still on the GPU (and no more than that one), or only once it is done. Unset: the first while the display paces or bounds the frames (its present wait answers), else the second |
 | `HALO_NO_VSYNC=1` | `display.vsync = false`: presented without waiting for the display (mailbox where the surface has it, else immediate) instead of FIFO |
 | `HALO_VULKAN_FRAME_LOG=<file>` | A line for each frame, paced or not (`xgpu_vulkan_pacing.c`): `frame <input> <queued> <finished> <shown> <refreshes> <paced> <earliest> <present_margin> <returned>`, nanoseconds of `CLOCK_MONOTONIC`: the frame's input read, its present's return, its work done on the GPU, its time on screen (display timing's, else present wait's return), the refreshes since the frame before reached the screen (more than one: a refresh showed a frame again), whether the game was paced, display timing's earliest time and margin, and present wait's return (0: not known). `tools/latency_summary.py --frames` joins it to `debug.latency_log` |
 | `HALO_VULKAN_NO_PRESENT_WAIT=1`, `HALO_VULKAN_NO_DISPLAY_TIMING=1`, `HALO_VULKAN_DISPLAY_TIMING=1` | `display.low_latency` without `VK_KHR_present_wait` (as on Android: display timing asked each millisecond), or without `VK_GOOGLE_display_timing` (the frames' times present wait's returns). Where the device has present wait, display timing is not used unless `HALO_VULKAN_DISPLAY_TIMING=1` asks for both: gamescope's layer on the Steam Deck answered its past times `VK_INCOMPLETE` without end (the game showed no frame) and crashed as a swapchain was made from one whose times had been asked for |
 | `HALO_VULKAN_NO_CUSTOM_BORDER_COLORS=1` | As a device without `VK_EXT_custom_border_color` (Android's, some): the shaders draw the stages' border colours, as Metal's do, a part of the pipeline whatever the colour (`xgpu_vulkan_stream.c`'s `border_axes`) |
 | `HALO_VULKAN_UNHEEDED_PRESENTS=1` | The presents waited for and logged (`HALO_VULKAN_FRAME_LOG`), but the game never paced or bounded by them, as by a display that says nothing: the GPU's bound alone, measured by the display's times |
+| `HALO_LIGHTS_WORLD_VERIFY=1` | Each frame's enhanced dynamic lights' walk mask (`xgpu_dynamic_lights_world_walked`) found again with each cluster's leaf boxes tested in turn, not through their groups; a difference in its eight words is logged (`lights world verify`), and every 4,096 updates and at each new world the updates compared and those that differed |
 | `HALO_FRAME_PACING_MARGIN_MS=<ms>` | `display.low_latency`'s margin fixed (not learned), to find a display's lead: the frames miss their refresh when it is too small |
 
 The game's settings for finding problems in the graphics (`port/linux/README.md`)
@@ -424,7 +425,8 @@ is on everywhere, with a switch above to turn it off:
 
 What answers the V3D drivers, or a tile-based GPU's costs, is on by default
 on that GPU alone (vendor 0x14e4), and the switches above turn each on or
-off on any GPU:
+off on any GPU (the render thread told when the GPU has done a frame,
+`HALO_VULKAN_FENCE_WAIT`, first made for it, is on by default on every GPU):
 
 - The lens flares' visibility is counted by the pixel shader
   (`HALO_VULKAN_VISIBILITY`): v3dv ends each occlusion query with a compute
@@ -440,8 +442,6 @@ off on any GPU:
   (`HALO_VULKAN_CLEAR_ALONE`): the GPU clears, draws and stores a pass tile
   by tile over its whole area. Elsewhere it would put rectangles' clears in
   place of the pass's one.
-- The render thread is told when the GPU has done a frame
-  (`HALO_VULKAN_FENCE_WAIT`) and plays the next frame's commands meanwhile.
 
 ## The enhanced dynamic lights
 
@@ -561,12 +561,16 @@ samplers' texture units their bindings (set 1). After changing the GLSL,
 run the tool again (`--check` says whether the file matches), and
 `tools/metal_post_shaders.py`, which makes Metal's from the same GLSL.
 
-The target's rectangle is copied first, so that no pass reads
-what it writes; each pass draws one triangle over the rectangle, in a pass
-of its own (the barrier at its end is what the next samples after); SMAA's
-edges and weights are cleared whole as their passes begin; only colour is
-written back into the target (the game keeps values of its own in its
-alpha). The intermediate images are the target's size; SMAA's lookup
+No pass reads what it writes. Over all of a target (one window), the last
+pass draws the view into a spare image of the target's description, which
+then takes the target's place (the target's image becoming the spare), so
+nothing is copied; over a split screen's window, the rectangle is copied
+first and drawn back into the target. Each pass draws one triangle over the
+rectangle, in a pass of its own (the barrier at its end is what the next
+samples after); SMAA's edges and weights, and the spare, are cleared whole
+as their passes begin; FXAA and SMAA's blend write each pixel's own alpha
+(the game keeps values of its own in it). Panini does the same, and Metal
+does both the same way. The intermediate images are the target's size; SMAA's lookup
 textures are RGBA8 images of its RG8 and R8 (the rest zero). The pipelines
 are made when the setting is chosen, and requested with the map's
 preparation. Android draws SMAA too. The VR mode's eyes have neither pass: the game

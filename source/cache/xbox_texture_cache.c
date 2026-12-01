@@ -659,6 +659,60 @@ void *texture_cache_port_load(
 		TRUE);
 }
 
+/* port: a prepared record played back names its bitmaps before the draws
+that wait for them: their reads are begun here, not waited for, so that the
+cache files' thread reads them one after another while the draws before
+them are made, and each draw's wait (_texture_cache_bitmap_get_hardware_format)
+finds its read done or under way. The same blocks and bytes as a load that
+waits: only when the read begins differs. */
+unsigned long texture_cache_port_prefetch(
+	unsigned long tag_index,
+	unsigned long bitmap_index)
+{
+	struct bitmap_group *bitmap_group;
+	struct bitmap_data *bitmap;
+
+	/* (an MCC map's textures are served by its own cache, at once) */
+	if (mcc_cache_tags_loaded() || !tag_index_is_group((long)tag_index, BITMAP_GROUP_TAG))
+	{
+		return 0;
+	}
+	bitmap_group = bitmap_group_get((long)tag_index);
+	if ((long)bitmap_index >= bitmap_group->bitmaps.count)
+	{
+		return 0;
+	}
+	bitmap = TAG_BLOCK_GET_ELEMENT(&bitmap_group->bitmaps, (long)bitmap_index, struct bitmap_data);
+	if (!TEST_FLAG(bitmap->flags, _bitmap_cached_bit))
+	{
+		return 0;
+	}
+	/* (a stale index is none, as the wait finds it) */
+	if (bitmap->cache_block_index != NONE)
+	{
+		struct xbox_texture_cache_texture *cached_texture = datum_try_and_get(
+			xbox_texture_cache_globals.textures,
+			bitmap->cache_block_index);
+
+		if (!cached_texture || cached_texture->bitmap != bitmap)
+		{
+			bitmap->cache_block_index = NONE;
+		}
+	}
+	if (bitmap->cache_block_index != NONE)
+	{
+		/* (held: kept for the draws to come) */
+		lruv_block_touch(xbox_texture_cache_globals.cache, bitmap->cache_block_index);
+		return 0;
+	}
+	if (!texture_cache_start_loading_bitmap(bitmap, FALSE))
+	{
+		return 0;
+	}
+
+	return (unsigned long)MAX(rasterizer_xbox_bitmap_get_pixel_data_size(bitmap), bitmap->pixels_size);
+}
+
 void texture_cache_bitmap_delete(
 	struct bitmap_data *bitmap)
 {
@@ -899,6 +953,27 @@ static void texture_cache_initialize_hardware_format(
 		texture->Size =
 			(((bitmap_mipmap_get_row_pitch(bitmap, 0) + D3DTEXTURE_PITCH_ALIGNMENT - 1) / D3DTEXTURE_PITCH_ALIGNMENT - 1)
 				<< D3DSIZE_PITCH_SHIFT) |
+			((bitmap->height - 1) << D3DSIZE_HEIGHT_SHIFT) |
+			(bitmap->width - 1);
+	}
+	else if (rasterizer_xbox_bitmap_unswizzled_compressed(bitmap))
+	{
+		/* port: a compressed bitmap of sides only Halo PC draws (a 200 by 112
+		HUD icon) cannot be described by the power-of-two sides of the
+		Format word. An Xbox has no linear DXT format, so a Size word on a
+		compressed texture is free to give its true sides, and the sides it
+		makes no use of (USIZE to PSIZE) a volume's depth less one; its
+		levels are the tag's, unswizzled blocks one after another
+		(xgpu_texture_describe) */
+		texture->Format =
+			(bitmap->type == _bitmap_type_3d ? ((DWORD)bitmap->depth - 1) << D3DFORMAT_USIZE_SHIFT : 0) |
+			(bitmap_format_to_d3d_format(bitmap->format, bitmap->flags) << D3DFORMAT_FORMAT_SHIFT) |
+			((bitmap->type == _bitmap_type_3d ? 3 : 2) << D3DFORMAT_DIMENSION_SHIFT) |
+			((rasterizer_xbox_bitmap_get_max_mipmap_count(bitmap) + 1) << D3DFORMAT_MIPMAP_SHIFT) |
+			(bitmap->type == _bitmap_type_cube_map ? D3DFORMAT_CUBEMAP : 0) |
+			D3DFORMAT_BORDERSOURCE_COLOR |
+			D3DFORMAT_DMACHANNEL_A;
+		texture->Size =
 			((bitmap->height - 1) << D3DSIZE_HEIGHT_SHIFT) |
 			(bitmap->width - 1);
 	}
@@ -1389,7 +1464,7 @@ void *_texture_cache_bitmap_get_hardware_format(
 					{
 						sound_idle();
 					}
-					SwitchToThread();
+					cache_file_read_wait();
 				}
 			}
 			while (!hardware_format && block);

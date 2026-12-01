@@ -6,6 +6,7 @@ RASTERIZER_SWIZZLE.C
 
 #include "cseries/cseries.h"
 #include "cseries/errors.h"
+#include "cseries/cseries_windows.h" /* port: system_malloc */
 #include "math/real_math.h"
 #include "math/integer_math.h"
 #include "bitmaps/bitmaps.h"
@@ -66,11 +67,31 @@ static const short face_mapping_inverse_table[NUMBER_OF_FACES_PER_CUBE]=
 	0, 2, 1, 3, 4, 5
 };
 
-static unsigned long rasterizer_swizzle_z_mask;
-static unsigned long rasterizer_swizzle_y_mask;
-static unsigned long rasterizer_swizzle_x_mask;
+/* port: each thread's own: a Custom Edition map's textures are swizzled
+on the cache files' I/O thread as they arrive (cache_files_windows.c), a
+mod's on the game's (port/linux/game/mod_bitmaps.c) */
+static __thread unsigned long rasterizer_swizzle_z_mask;
+static __thread unsigned long rasterizer_swizzle_y_mask;
+static __thread unsigned long rasterizer_swizzle_x_mask;
 
 /* ---------- public code */
+
+/* port: whether `bitmap` is a compressed one whose sides are not all powers
+of two (Halo PC draws any: a Custom Edition map's 200 by 112 HUD icon). An
+Xbox has no such texture. DXT blocks are not swizzled, so its pixels stay as
+the tag lays them out, every level the tag has (a cube map's face by face,
+as any's), and its hardware format gives its true sides in the Size word
+(xbox_texture_cache.c, texture_cache_initialize_hardware_format; read by
+port/linux/src/xbox_texture_decode.c, xgpu_texture_describe). */
+boolean rasterizer_xbox_bitmap_unswizzled_compressed(
+	struct bitmap_data const *bitmap)
+{
+	short depth = (short)bitmap->depth;
+
+	return TEST_FLAG(bitmap->flags, _bitmap_compressed_bit) &&
+		!TEST_FLAG(bitmap->flags, _bitmap_linear_bit) &&
+		(((bitmap->width - 1) & bitmap->width) || ((bitmap->height - 1) & bitmap->height) || ((depth - 1) & depth));
+}
 
 short rasterizer_xbox_bitmap_get_max_mipmap_count(
 	struct bitmap_data *bitmap)
@@ -79,6 +100,12 @@ short rasterizer_xbox_bitmap_get_max_mipmap_count(
 
 	match_assert("c:\\halo\\SOURCE\\rasterizer\\rasterizer_swizzle.c", 459, bitmap_verify(bitmap, FALSE));
 
+	/* port: every level the tag has, down to 1 by 1, as Halo PC draws them */
+	if (rasterizer_xbox_bitmap_unswizzled_compressed(bitmap))
+	{
+		return MIN((short)bitmap->mipmap_count,
+			floor_log2(MAX(bitmap->width, MAX(bitmap->height, (short)bitmap->depth))));
+	}
 	if (TEST_FLAG(bitmap->flags, _bitmap_has_power_of_two_dimensions_bit) &&
 		!TEST_FLAG(bitmap->flags, _bitmap_linear_bit))
 	{
@@ -413,7 +440,8 @@ void rasterizer_xbox_bitmap_swizzle(
 	{
 		long pixel_data_size = bitmap_mipmap_get_pixel_data_size(bitmap, mipmap_index);
 		byte *pixels = bitmap_mipmap_address(bitmap, mipmap_index);
-		byte *buffer = match_malloc("c:\\halo\\SOURCE\\rasterizer\\rasterizer_swizzle.c", 351, pixel_data_size);
+		/* port: the C library's, not the game allocator's (cseries.h's, which is not the threads'): written over whole */
+		byte *buffer = system_malloc(pixel_data_size);
 		short width = bitmap_mipmap_get_width(bitmap, mipmap_index);
 		short height = bitmap_mipmap_get_height(bitmap, mipmap_index);
 		short depth = bitmap_mipmap_get_depth(bitmap, mipmap_index);
@@ -498,7 +526,7 @@ void rasterizer_xbox_bitmap_swizzle(
 			}
 
 			memcpy(pixels, buffer, pixel_data_size);
-			match_free("c:\\halo\\SOURCE\\rasterizer\\rasterizer_swizzle.c", 440, buffer);
+			system_free(buffer); /* port: (above) */
 			SET_FLAG(bitmap->flags, _bitmap_swizzled_bit, TRUE);
 		}
 		else
@@ -522,7 +550,8 @@ boolean rasterizer_xbox_bitmap_rebuild_hardware_format(
 
 	match_assert("c:\\halo\\SOURCE\\rasterizer\\rasterizer_swizzle.c", 549, bitmap->base_address);
 
-	buffer = match_malloc("c:\\halo\\SOURCE\\rasterizer\\rasterizer_swizzle.c", 552, size);
+	/* port: the C library's (rasterizer_xbox_bitmap_swizzle): written over whole */
+	buffer = system_malloc(size);
 
 	if (buffer)
 	{
@@ -580,7 +609,7 @@ boolean rasterizer_xbox_bitmap_rebuild_hardware_format(
 		match_assert("c:\\halo\\SOURCE\\rasterizer\\rasterizer_swizzle.c", 625, offset==size);
 
 		memcpy(bitmap->base_address, buffer, size);
-		match_free("c:\\halo\\SOURCE\\rasterizer\\rasterizer_swizzle.c", 629, buffer);
+		system_free(buffer); /* port: (above) */
 	}
 	else
 	{

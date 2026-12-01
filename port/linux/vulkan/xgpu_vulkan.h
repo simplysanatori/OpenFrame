@@ -367,6 +367,10 @@ void xgpu_vulkan_image_make_levels(struct xgpu_vulkan_image *image, uint32_t fro
 of the same format (as much as both have), in the stream's order */
 void xgpu_vulkan_image_copy(struct xgpu_vulkan_image *source, uint32_t source_level, uint32_t source_layer,
 	struct xgpu_vulkan_image *destination, uint32_t destination_level, uint32_t destination_layer);
+/* copies the depth of one single-sampled depth image into another of the
+same format and size, the destination's stencil kept, in the stream's
+order; 0 where it cannot (nothing copied) */
+int xgpu_vulkan_image_copy_depth(struct xgpu_vulkan_image *source, struct xgpu_vulkan_image *destination);
 /* copies a rectangle (x0, y0, x1, y1) of a colour image's layer into the
 same place of another's first layer, of the same format, in the stream's
 order */
@@ -389,6 +393,13 @@ xgpu_hdr_sdr_pixel) from the first, after the work recorded so far: waits
 for the GPU (screenshots, tests); 1 on success */
 int xgpu_vulkan_read_pixels(struct xgpu_vulkan_image *image, uint32_t layer, void *pixels, uint32_t bytes_per_row,
 	int tone_map);
+/* an RGBA16F image's layer (display.hdr's back buffer) as it is: its half
+floats, RGBA rows from the first, into *halves (malloc'd, the caller's to
+free), after the work recorded so far: waits for the GPU, but leaves the
+tone mapping to the caller (the screenshot key's, on the PNG's thread:
+host_screenshot.c). 1 on success, 0 if it cannot be read, -1 if the image
+is not RGBA16F */
+int xgpu_vulkan_read_halves(struct xgpu_vulkan_image *image, uint32_t layer, uint16_t **halves);
 
 /* ---------- samplers */
 
@@ -860,11 +871,12 @@ before (the visibility tests' counts of the frames they end are written) */
 void xgpu_vulkan_wait(uint64_t fence);
 /* whether the GPU has done that submission, without waiting; and a
 function called (from a thread of the backend's) after each submission of
-xgpu_vulkan_fence's the GPU has done, from then on: nonzero if it will be
+xgpu_vulkan_fence's the GPU has done, from then on, with the newest it has
+done (0 for a lost device, only a wake): nonzero if it will be
 (the render thread plays the next frame while the GPU draws this one:
 host_render_stream.h's fence_ready) */
 int xgpu_vulkan_fence_ready(uint64_t fence);
-int xgpu_vulkan_completion_notify(void (*completed)(void));
+int xgpu_vulkan_completion_notify(void (*completed)(uint64_t serial));
 
 /* the window's size in pixels changed (any thread): the swapchain is made
 again */

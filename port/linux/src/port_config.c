@@ -180,10 +180,11 @@ structure_culling_set_camera_radius) */
 #define STRUCTURE_CULLING_DEFAULT "31"
 /* display.vsync: off on the Linux builds, Windows and macOS, whose players
 want the most frames and the least latency (display.max_fps still limits
-them, at twice the display's rate; the Mac shows the newest at each refresh,
+them, at twice the display's rate; the Mac presents each as it comes,
 host_metal_vsync); on the phones, for their batteries. Under gamescope (the
-Steam Deck's Game Mode) on, with display.low_latency's pacing
-(config_default_of) */
+Steam Deck's Game Mode) on, with display.low_latency's pacing; and on a
+Mac whose display's refresh is variable (ProMotion, an adaptive sync
+display), whose rate then follows the frames (config_default_of) */
 #if defined(HALO_WINDOWS) || (defined(HALO_VULKAN) && !defined(HALO_ANDROID)) || \
 	(defined(HALO_MACOS) && !defined(HALO_IOS))
 #define VSYNC_DEFAULT "false"
@@ -191,13 +192,17 @@ Steam Deck's Game Mode) on, with display.low_latency's pacing
 #define VSYNC_DEFAULT "true"
 #endif
 /* display.render_scale's: the device's on the phones and tablets
-(port/android/host/host_main.c, port/ios/host_app.m), all the display's
-pixels on a computer */
-#if defined(HALO_ANDROID) || defined(HALO_IOS)
+(port/android/host/host_main.c, port/ios/host_app.m) and the Mac's (lower
+while MetalFX upscales: d3d8_device.c's render_scale_configured), all the
+display's pixels on another computer */
+#if defined(HALO_ANDROID) || defined(HALO_MACOS)
 #define RENDER_SCALE_DEFAULT "0.0"
 #else
 #define RENDER_SCALE_DEFAULT "1.0"
 #endif
+/* display.temporal_aa's: off; "metalfx" on a Mac or an iPhone or iPad
+whose GPU has MetalFX's temporal scaler (config_default_of) */
+#define TEMPORAL_AA_DEFAULT "\"off\""
 /* (in the comment of each setting it chooses) */
 #define GRAPHICS_CHOOSES "\nCommented out, display.graphics chooses it."
 /* in input.mouse_sensitivity's comment: a file with it has the mouse's
@@ -232,14 +237,17 @@ static const struct config_setting config_settings[] =
 		"up." },
 	{ "display.render_scale", _config_real, RENDER_SCALE_DEFAULT, "HALO_RENDER_SCALE", _environment_value,
 		_platform_all,
-		"The fraction of the screen's pixels the game draws, each way (0.25 to\n"
-		"1.0), which the display scales up: 0.67 draws less than half the\n"
-		"pixels, for a cooler phone and a steadier frame rate. 0: the device's:\n"
-		"0.67 on an iPhone of 3x pixels, 0.8 on another iPhone, 1.0 on an iPad;\n"
-		"on Android 0.8, or about 1080 rows where 0.8 would draw more. Read at\n"
-		"start on a phone or tablet. On a computer 1.0 (or 0) draws all the\n"
-		"display's pixels, and the HUD is drawn at the scale too; Vulkan scales\n"
-		"up sharply (whole multiples of the pixels, then smoothed), and it\n"
+		"The fraction of the screen's pixels the game's 3D view draws, each way\n"
+		"(0.25 to 1.0), which is scaled up to the display: 0.67 draws less than\n"
+		"half the pixels, for a steadier frame rate and a cooler phone. 0: the\n"
+		"device's. While Apple MetalFX upscales (display.temporal_aa \"metalfx\"):\n"
+		"0.67 on a Mac, 0.5 on an iPhone of 3x pixels, 0.67 on another iPhone or\n"
+		"an iPad. Without it: 1.0 on a Mac, 0.67 on an iPhone of 3x pixels, 0.8\n"
+		"on another iPhone, 1.0 on an iPad; on Android 0.8, or about 1080 rows\n"
+		"where 0.8 would draw more. Read at start on a phone or tablet. On a\n"
+		"computer 1.0 (or 0, but a Mac's) draws all the display's pixels; the\n"
+		"HUD and menus are drawn at the display's always. Vulkan scales up\n"
+		"sharply (whole multiples of the pixels, then smoothed), and it\n"
 		"multiplies display.supersampling." },
 	{ "display.dynamic_resolution", _config_boolean, "false", "HALO_DYNAMIC_RESOLUTION", _environment_value,
 		_platform_desktop,
@@ -258,7 +266,9 @@ static const struct config_setting config_settings[] =
 		"Wait for the display between frames; false draws as fast as possible\n"
 		"(up to display.max_fps). Commented out under gamescope (the Steam Deck's\n"
 		"Game Mode), true: each frame shown at a refresh, started just in time\n"
-		"for it (display.low_latency), the smoothest and least latency there." },
+		"for it (display.low_latency), the smoothest and least latency there.\n"
+		"On a Mac with a ProMotion or adaptive sync display, true: the display's\n"
+		"rate follows the frames." },
 	{ "display.low_latency", _config_string, "\"auto\"", "HALO_LOW_LATENCY", _environment_value, _platform_all,
 		"With vsync on (Vulkan: Linux, the Steam Deck, Windows, Android), start\n"
 		"each frame just in time for the refresh it is shown at, its input read\n"
@@ -287,6 +297,13 @@ static const struct config_setting config_settings[] =
 		"refresh rate, -1 for no limit (which can hang some Intel graphics). On\n"
 		"Linux, the display's refresh rate or a whole fraction of it (60 at\n"
 		"60 Hz, 30) shows the frames in step with the display, as vsync does." },
+	{ "display.menu_max_fps", _config_integer, "0", "HALO_MENU_MAX_FPS", _environment_value, _platform_desktop,
+		"While the main menu's map is up (the main menu, its menus and the\n"
+		"lobby, over no game), the most frames a second, with vsync on or off:\n"
+		"0 for the display's refresh rate (60 where it is unknown), -1 for\n"
+		"display.max_fps's alone. A cap below the game's keeps the menus from\n"
+		"drawing hundreds of frames a second (a GPU's coil whine, the power).\n"
+		"Not in a game, nor its pause menu, nor the loading screens." },
 	{ "display.stats_log", _config_boolean, "false", "HALO_STATS_LOG", _environment_value, _platform_all,
 		"A line a second in the log with the frame rate, the mode, the map, the\n"
 		"renderer and the size of the 3D view, so a graphics bug's report or two\n"
@@ -315,7 +332,7 @@ static const struct config_setting config_settings[] =
 		"or \"smaa\" smooth the 3D view once it is drawn (the HUD and menus stay\n"
 		"sharp); \"msaa2x\", \"msaa4x\" or \"msaa8x\" draw with that many samples\n"
 		"a pixel. Each combines with display.supersampling." GRAPHICS_CHOOSES },
-	{ "display.temporal_aa", _config_string, "\"off\"", "HALO_TEMPORAL_AA", _environment_value, _platform_all,
+	{ "display.temporal_aa", _config_string, TEMPORAL_AA_DEFAULT, "HALO_TEMPORAL_AA", _environment_value, _platform_all,
 		"A temporal technique over the 3D view, at any render scale (the native\n"
 		"one too): \"off\"; \"fsr\", AMD FSR 3.1's upscaler (Vulkan: Linux,\n"
 		"Windows, Android), which takes display.anti_aliasing's place and draws\n"
@@ -323,7 +340,8 @@ static const struct config_setting config_settings[] =
 		"render scale 1), the same way, on Vulkan with an NVIDIA GPU where the\n"
 		"game has its DLSS module (else off); \"metalfx\", Apple MetalFX's\n"
 		"temporal scaler, the same way, on Metal (macOS, iOS; else off). Not in\n"
-		"VR (docs/temporal-aa.md)." },
+		"VR (docs/temporal-aa.md). Commented out: \"metalfx\" where the GPU has\n"
+		"MetalFX's temporal scaler (Apple silicon, an A14 or later), else \"off\"." },
 	{ "display.temporal_aa_sharpness", _config_real, "0.8", "HALO_TEMPORAL_AA_SHARPNESS", _environment_value,
 		_platform_all,
 		"How much display.temporal_aa \"fsr\" or \"metalfx\" sharpens its\n"
@@ -437,11 +455,19 @@ static const struct config_setting config_settings[] =
 		"and Jessie's art from Halo PC Restored, 4x the maps' bitmaps;\n"
 		"false draws the maps' own bitmaps." },
 	{ "display.spartan_link", _config_string, "\"medium\"", "HALO_SPARTAN_LINK", _environment_value, _platform_all,
-		"The Spartan link: live feeds of your living teammates' views in the\n"
-		"HUD's top line, each with their name, shield and distance, shown and\n"
-		"hidden with controls.spartan_link (a controller's D-pad Down), off as\n"
-		"each game starts. Co-op and team games only (not Pro 2v2). \"small\",\n"
-		"\"medium\" or \"large\" feeds; \"off\": the key does nothing." },
+		"The Spartan link: live feeds of your living teammates' views beside\n"
+		"the motion tracker, each with their name, shield and distance, shown\n"
+		"and hidden with controls.spartan_link (a controller's D-pad Down).\n"
+		"Co-op and team games only (not Pro 2v2, nor a team game whose host\n"
+		"turned it off: game.spartan_link). \"small\", \"medium\" or \"large\"\n"
+		"feeds; \"off\": the key does nothing." },
+	{ "display.spartan_link_shown", _config_boolean, "false", "HALO_SPARTAN_LINK_SHOWN", _environment_value, _platform_all,
+		"Whether the Spartan link is shown (display.spartan_link): the key\n"
+		"turns it on and off and it stays so from game to game, each player\n"
+		"profile's own.", _scope_player },
+	{ "display.spartan_link_hint", _config_boolean, "false", "HALO_SPARTAN_LINK_HINT", _environment_value, _platform_all,
+		"Whether the Spartan link's key has been shown to this player (once,\n"
+		"in their first co-op or team game that has the link).", _scope_player },
 	{ "display.hud_button_style", _config_string, "\"classic\"", "HALO_HUD_BUTTON_STYLE", _environment_value, _platform_all,
 		"High-res gameplay controller buttons: classic uses the Xbox's stencils;\n"
 		"gems uses shaded Xbox faces; menu_gems uses the menu's button art.\n"
@@ -551,11 +577,28 @@ static const struct config_setting config_settings[] =
 	{ "display.benchmark_pacing", _config_string, "\"uncapped\"", "HALO_BENCHMARK_PACING", _environment_value,
 		_platform_all,
 		"The built-in benchmark's frame pacing (Settings > Video > Frame Rate &\n"
-		"Sync's RUN BENCHMARK, halo --benchmark: port/linux/game/benchmark.c):\n"
+		"Sync > Performance Tools' RUN BENCHMARK, halo --benchmark:\n"
+		"port/linux/game/benchmark.c):\n"
 		"\"uncapped\", vsync, variable refresh and the frame cap off for the run,\n"
 		"what the computer can draw; \"settings\", as they are set, what you see\n"
 		"as you play. The results say which, and how much of the time the\n"
 		"frames waited for the display." },
+	{ "display.benchmark_map", _config_string, "\"bloodgulch\"", "HALO_BENCHMARK_MAP", _environment_value,
+		_platform_all,
+		"The map the built-in benchmark plays: a stock multiplayer map's name\n"
+		"(bloodgulch, hangemhigh, longest...); another plays bloodgulch. The\n"
+		"results' file is named after it." },
+	{ "display.benchmark_bots", _config_integer, "40", "HALO_BENCHMARK_BOTS", _environment_value, _platform_all,
+		"The bots in the built-in benchmark's match, at most as many as its\n"
+		"map takes (40 on the big maps, 16 on Hang 'Em High, 8 on Longest); the\n"
+		"results say how many played." },
+	{ "display.benchmark_player", _config_string, "\"bot\"", "HALO_BENCHMARK_PLAYER", _environment_value,
+		_platform_all,
+		"The player the built-in benchmark measures: \"bot\", a bot of its own\n"
+		"that plays as the others do (debug.bot_player at bots.skill), the\n"
+		"same each run at any frame rate; or \"scripted\", the scripted walker\n"
+		"of earlier results (it turns by each frame's time, so it is not the\n"
+		"same each run), to compare with them." },
 	{ "display.movies", _config_boolean, "false", "HALO_MOVIES", _environment_value, _platform_all,
 		"Play the Xbox's Bink movies from the game data's bink folder: the intro\n"
 		"as the game starts, the attract movies on an idle main menu and the\n"
@@ -1599,6 +1642,10 @@ static const struct config_setting config_settings[] =
 	{ "input.rumble_strength", _config_integer, "100", "HALO_RUMBLE_STRENGTH", _environment_value, _platform_all,
 		"How strongly the controller rumbles, in percent (0 to 100): 100 the\n"
 		"game's own. The profile's VIBRATION still turns it off.", _scope_player },
+	{ "input.trigger_resistance", _config_boolean, "false", "HALO_TRIGGER_RESISTANCE", _environment_value,
+		_platform_all,
+		"A DualSense's trigger that fires (the player's layout's) stiffens while\n"
+		"they play: never in a menu, on pause or dead. Off by default.", _scope_player },
 	{ "input.aim_style", _config_string, "\"classic\"", "HALO_AIM_STYLE", _environment_value, _platform_all,
 		"How a controller's look stick aims: \"classic\", the original's (each\n"
 		"direction curved on its own, so a diagonal turns faster, and pushed far\n"
@@ -1845,6 +1892,12 @@ static const struct config_setting config_settings[] =
 		"of this computer's reads it as its map begins; in a network game the\n"
 		"host's decides, read in the lobby; a Legacy game, and OpenCE's\n"
 		"players, always walk over (OpenCE's way)." },
+	{ "game.spartan_link", _config_boolean, "true", "HALO_GAME_SPARTAN_LINK", _environment_value, _platform_all,
+		"Hosting a team game: whether its players may show their Spartan link\n"
+		"(display.spartan_link); false, nobody's shows in it. Co-op always\n"
+		"has it. A network game's host's decides, read in the lobby (the\n"
+		"lobby's and Host Controls' SPARTAN LINK change it); a Legacy game's\n"
+		"OpenCE players have none." },
 	{ "game.vehicle_hijack", _config_boolean, "false", "HALO_VEHICLE_HIJACK", _environment_value, _platform_all,
 		"Halo 2's boarding: a player beside an enemy's Ghost, Warthog or landed\n"
 		"Banshee holds the action button to leap at the seat, throw the rider\n"
@@ -1853,6 +1906,9 @@ static const struct config_setting config_settings[] =
 		"computer's reads it as its map begins; in a network game the host's\n"
 		"decides, read in the lobby (Host Controls' VEHICLE HIJACKING changes\n"
 		"it during a game); a Legacy game never hijacks (OpenCE's way)." },
+	{ "game.royale", _config_boolean, "false", "HALO_ROYALE", _environment_value, _platform_all,
+		"Experimental and unfinished, for testing: an extra game type in the\n"
+		"menus. Leave it false." },
 	{ "game.spectate_on_death", _config_string, "\"off\"", "HALO_SPECTATE_ON_DEATH", _environment_value,
 		_platform_all,
 		"While you are dead in co-op or a team game, waiting to respawn:\n"
@@ -2793,6 +2849,11 @@ static const struct config_setting config_settings[] =
 	{ "debug.network_test_vehicle", _config_real, "0.0", "HALO_NETWORK_TEST_VEHICLE", _environment_value, _platform_all,
 		"This many seconds into an automated test game the host seats its last\n"
 		"player as a vehicle's driver (and out 15 seconds on); 0 never." },
+	{ "debug.network_test_deck", _config_boolean, "false", "HALO_NETWORK_TEST_DECK", _environment_set_is_true,
+		_platform_all,
+		"With debug.network_test_vehicle: a second after the last player takes the\n"
+		"wheel, the first player is dropped onto the vehicle's top to ride it, and\n"
+		"each frame logs where their view and the vehicle are drawn." },
 	{ "debug.network_test_hijack", _config_string, "\"\"", "HALO_NETWORK_TEST_HIJACK", _environment_value, _platform_all,
 		"\"<seconds>[:watch|:client]\": that many seconds into an automated test\n"
 		"game the host seats an enemy (a bot, else a split screen's second\n"
@@ -2864,6 +2925,12 @@ static const struct config_setting config_settings[] =
 		"pings what it aims at, again (taking it away) and again; then a client\n"
 		"sends one as another's player (refused) and a burst (counted)\n"
 		"(port/linux/NETCODE.md); 0 never." },
+	{ "debug.network_test_teammate_ping", _config_real, "0.0", "HALO_NETWORK_TEST_TEAMMATE_PING", _environment_value,
+		_platform_all,
+		"This many seconds into an automated test game (the host's, or a game of\n"
+		"one machine) the first player's first ally of another machine, or a bot,\n"
+		"pings what they aim at, once (the Spartan link's pop-up:\n"
+		"port/linux/game/spartan_link.c); 0 never." },
 	{ "debug.network_test_party", _config_real, "0.0", "HALO_NETWORK_TEST_PARTY", _environment_value, _platform_all,
 		"This many seconds into an automated test game the host invites each\n"
 		"player it may to its party (unless debug.party leads one), a client asks\n"
@@ -2899,6 +2966,11 @@ static const struct config_setting config_settings[] =
 		"Console lines an automated test's host runs in its first lobby, at their\n"
 		"second of its setup, before debug.network_test_start starts the game:\n"
 		"\"<second> <line>|<second> <line>...\"." },
+	{ "debug.network_test_coop_continue", _config_boolean, "false", "HALO_NETWORK_TEST_COOP_CONTINUE",
+		_environment_set_is_true, _platform_all,
+		"An automated test host's co-op game goes on from the host's own co-op\n"
+		"saved game, as co-op HOST's CONTINUE does (debug.network_test_profiles\n"
+		"gives player 1 the profile it is kept in)." },
 	{ "debug.network_test_cue_players", _config_integer, "1", "HALO_NETWORK_TEST_CUE_PLAYERS", _environment_value,
 		_platform_all,
 		"The players debug.network_test_cues waits for." },
@@ -3059,6 +3131,18 @@ static const struct config_setting config_settings[] =
 		"With debug.bot_player, a vehicle (part of its tag's name: \"warthog\",\n"
 		"\"ghost\") the player's bot boards when it is on foot, and drives at the\n"
 		"enemies it fights." },
+	{ "debug.campaign_bot", _config_boolean, "false", "HALO_CAMPAIGN_BOT", _environment_set_is_true, _platform_all,
+		"Benchmarks: a campaign level's first player played by code, the same\n"
+		"every run (port/linux/game/bots.c, docs/campaign_bot.md): it fights\n"
+		"the enemies in sight and walks debug.campaign_bot_route's places,\n"
+		"logging them and the checkpoints with their ticks." },
+	{ "debug.campaign_bot_route", _config_string, "\"\"", "HALO_CAMPAIGN_BOT_ROUTE", _environment_value, _platform_all,
+		"With debug.campaign_bot, the route file it walks, in the data folder\n"
+		"(beside maps: campaign_bot/b30.txt, from tools/campaign_bot); empty:\n"
+		"none, it fights and walks on ahead." },
+	{ "debug.campaign_bot_seconds", _config_real, "0.0", "HALO_CAMPAIGN_BOT_SECONDS", _environment_value, _platform_all,
+		"With debug.campaign_bot, quit once it has played this many seconds of\n"
+		"the level (game time); 0 never." },
 	{ "debug.update_answer", _config_string, "\"\"", "HALO_UPDATE_ANSWER", _environment_value, _platform_desktop,
 		"The answer to the new version question, for automated tests: \"yes\",\n"
 		"\"no\" or \"never\" (do not ask again, confirmed); empty asks." },
@@ -3170,6 +3254,27 @@ static const struct config_setting config_settings[] =
 		"--benchmark does (port/linux/game/benchmark.c): \"uncapped\" or\n"
 		"\"settings\" its pacing (display.benchmark_pacing's), \"on\" that\n"
 		"setting's; empty for none." },
+	{ "debug.stress_test", _config_string, "\"\"", "HALO_STRESS_TEST", _environment_value, _platform_all,
+		"Runs the stress test once the main menu is up, as halo --stress-test\n"
+		"does (port/linux/game/benchmark.c): the second half of Halo (a30, BSP\n"
+		"1) hosted for network co-op with debug.stress_test_multiplier times\n"
+		"its enemies, the campaign bot deathless, measured as the benchmark is.\n"
+		"\"uncapped\" or \"settings\" its pacing, \"1\" or \"on\"\n"
+		"display.benchmark_pacing's; empty (or \"0\") for none." },
+	{ "debug.stress_test_multiplier", _config_integer, "4", "HALO_STRESS_TEST_MULTIPLIER", _environment_value,
+		_platform_all,
+		"The stress test's enemies: co-op's static multiplier\n"
+		"(network.coop_enemies_multiplier) for its run, 2 to 8 (co-op's most\n"
+		"growth, coop_enemies.c's COOP_ENEMIES_MAXIMUM_GROWTH)." },
+	{ "debug.stress_test_partner", _config_boolean, "false", "HALO_STRESS_TEST_PARTNER", _environment_set_is_true,
+		_platform_all,
+		"The stress test with a co-op partner: another machine joins its game\n"
+		"(debug.network_test \"join\", tools/rig/README.md's recipe), the\n"
+		"game starts 20 seconds into the lobby, its timeline once both players\n"
+		"have units, and the partner is brought beside the host 2 seconds in\n"
+		"(Host Controls' BRING TO ME), so the host pays for keeping them\n"
+		"updated and draws their Spartan link feed. The run fails if they never\n"
+		"join or leave before its end." },
 	{ "debug.frame_log", _config_string, "\"\"", "HALO_FRAME_LOG", _environment_value, _platform_all,
 		"A file to write a line to for each frame presented once the scenario's\n"
 		"simulation has started: its seconds, then microseconds of the frame,\n"
@@ -3989,11 +4094,36 @@ refresh with the least latency (a press on screen 15 ms later at 60 Hz,
 against 24 off); off, mailbox drew twice the frames and showed half, and a
 limit near the refresh rate by the clock showed some twice and skipped
 others. Set in the file, the player's value wins. */
+#if defined(HALO_MACOS) && !defined(HALO_IOS)
+/* (port/macos/host_metal.m) whether the main display's refresh is
+variable: ProMotion, an adaptive sync display */
+int host_metal_display_adaptive(void);
+#endif
+#ifdef HALO_MACOS
+/* (port/macos/host_metal.m) whether the GPU has MetalFX's temporal scaler */
+int host_metal_metalfx_temporal(void);
+#endif
+
 static const char *config_default_of(const struct config_setting *setting)
 {
 #if defined(HALO_VULKAN) && !defined(HALO_ANDROID) && !defined(HALO_WINDOWS)
 	if (!strcmp(setting->name, "display.vsync") && config_gamescope())
 		return "true";
+#endif
+	/* (a Mac's variable refresh display, as gamescope: the display link
+	presents each frame as it is ready, the display's rate following the
+	frames, without tearing; host_metal.m) */
+#if defined(HALO_MACOS) && !defined(HALO_IOS)
+	if (!strcmp(setting->name, "display.vsync") && host_metal_display_adaptive())
+		return "true";
+#endif
+	/* (Apple MetalFX's temporal scaler where the GPU has it: the 3D view
+	drawn at a lower render scale and rebuilt at the display's pixels, the
+	HUD and menus drawn there; an Intel Mac's GPU without it, an older
+	iPhone's, or the spatial scaler alone: off, the picture as before) */
+#ifdef HALO_MACOS
+	if (!strcmp(setting->name, "display.temporal_aa") && host_metal_metalfx_temporal())
+		return "\"metalfx\"";
 #endif
 	return setting->default_value;
 }
@@ -4151,14 +4281,14 @@ static char *config_migrate(const char *text, toml_datum_t table)
 			strncmp(datum.u.s, old + 1, length - 2))
 			continue;
 		snprintf(section, sizeof(section), "%.*s", (int)(dot - name), name);
-		snprintf(line_text, sizeof(line_text), "# %s = %s\n", dot + 1, config_settings[setting].default_value);
+		snprintf(line_text, sizeof(line_text), "# %s = %s\n", dot + 1, config_default_of(&config_settings[setting]));
 		updated = config_set_line(result, section, dot + 1, line_text);
 		if (!updated)
 			continue;
 		free(result);
 		result = updated;
 		platform_log("settings: %s = %s was an older version's default: now this version's, %s", name, old,
-			config_settings[setting].default_value);
+			config_default_of(&config_settings[setting]));
 	}
 	return result;
 }
@@ -4959,7 +5089,7 @@ static const struct
 	{ "display.anisotropic_filtering", "0" },
 	{ "display.shadow_resolution", "128" },
 	{ "display.per_pixel_lighting", "false" },
-	/* ("native" in VR, whose eyes' many lines the Xbox's 480 stand for) */
+	/* ("native": the models measured in the display's lines, not the Xbox's 480) */
 	{ "display.model_detail", "\"auto\"" },
 	{ "display.dynamic_lights", "\"classic\"" },
 	{ "display.ambient_occlusion", "\"off\"" },
@@ -5292,6 +5422,7 @@ static const struct
 {
 	{ "display.mode", { "", "fullscreen", "borderless", "windowed", NULL }, "display.fullscreen's" },
 	{ "display.benchmark_pacing", { "uncapped", "settings", NULL }, NULL },
+	{ "display.benchmark_player", { "bot", "scripted", NULL }, NULL },
 	{ "display.resolution_scaling", { "native", "original", NULL }, NULL },
 	{ "display.anti_aliasing", { "off", "fxaa", "smaa", "ssaa2x", "msaa2x", "msaa4x", "msaa8x", NULL }, NULL },
 	{ "display.ambient_occlusion", { "off", "world", "ray_traced", NULL }, "off" },
@@ -6382,9 +6513,10 @@ int config_reload(const char *prefix)
 		memset(&value, 0, sizeof(value));
 		if (setting->type == _config_string)
 		{
-			size_t default_length = strlen(setting->default_value);
+			const char *default_value = config_default_of(setting);
+			size_t default_length = strlen(default_value);
 
-			value.string = default_length >= 2 ? config_copy(setting->default_value + 1, default_length - 2) : strdup("");
+			value.string = default_length >= 2 ? config_copy(default_value + 1, default_length - 2) : strdup("");
 		}
 		else
 		{
@@ -7286,6 +7418,17 @@ int config_graphics_value(const char *graphics, const char *name, char *text, si
 int config_boolean(const char *name)
 {
 	return config_read(name, _config_boolean)->boolean;
+}
+
+/* debug.network_forms_before, read once: the network's senders ask it of
+every message and entry */
+int halo_network_forms_before(void)
+{
+	static int before = -1;
+
+	if (before < 0)
+		before = config_boolean("debug.network_forms_before") != 0;
+	return before;
 }
 
 int halo_fixed_step(void)

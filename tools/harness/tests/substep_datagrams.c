@@ -173,6 +173,10 @@ static boolean network_substeps_live_pending(void)
 			return TRUE;
 	return FALSE;
 }
+/* (the network test's bytes by message type, network_distributed.c's) */
+static long distributed_type_bytes[256];
+/* (Royale's bots, left out in its games alone: none here) */
+static boolean distributed_player_is_bot(short player_index) { (void)player_index; return FALSE; }
 static struct player_datum *distributed_player(short player_index)
 {
 	return near[player_index] || far[player_index] ? &players[player_index] : NULL;
@@ -199,6 +203,7 @@ static boolean distributed_substep_state_due(long machine_index, short player_in
 }
 /* (every player asked for: test_substep_requests.py has the test) */
 static int config_boolean(char const *name) { (void)name; return 0; }
+static inline int halo_network_forms_before(void) { return config_boolean("debug.network_forms_before"); }
 static boolean distributed_substep_states_wanted(boolean always, long machine_index, short player_index)
 {
 	(void)always; (void)machine_index; (void)player_index; return TRUE;

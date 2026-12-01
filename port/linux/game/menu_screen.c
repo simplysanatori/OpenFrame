@@ -140,6 +140,10 @@ foot, and the blocks' widths (blocks.xml's) */
 as a picture: the PC version's items' box (256 by 33) */
 #define ITEM_STEP_PLAIN 36
 #define PICTURE_HEIGHT 33
+/* an item's backdrop (<item backdrop=...>, a button's frame behind its
+words): ITEM_WIDTH wide, this high, this far down the item */
+#define ITEM_BACKDROP_TOP 2
+#define ITEM_BACKDROP_HEIGHT 34
 #define BITMAP_GROUP_TAG 'bitm'
 /* cards (blocks.xml's screens/card: the campaign's mission card, 158 by
 240): their gap, and their row's room, below them too */
@@ -446,6 +450,9 @@ static struct screen_action const screen_actions[] =
 	/* (the host's VEHICLE HIJACKING turned over) */
 	{ "lobby hijack left", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_lobby },
 	{ "lobby hijack right", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_lobby },
+	/* (the host's SPARTAN LINK in a team game turned over) */
+	{ "lobby spartan link left", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_lobby },
+	{ "lobby spartan link right", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_lobby },
 	/* (the lobby's chat: a line begun, the on-screen keyboard's on a
 	controller or a touchscreen) */
 	{ "lobby chat", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_lobby },
@@ -498,9 +505,10 @@ static struct screen_action const screen_actions[] =
 	{ "layout bindings use", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_layout },
 	/* (the NVIDIA DLSS add-on's, screens/dlss_addon.xml (port/linux/src/
 	dlss_addon.c): NVIDIA's license accepted and the add-on downloaded, the
-	add-on removed, the license's lines paged) */
+	add-on removed, the game restarted for it, the license's lines paged) */
 	{ "dlss accept", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_dlss },
 	{ "dlss remove", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_dlss },
+	{ "dlss restart", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_dlss },
 	{ "dlss page up", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_dlss },
 	{ "dlss page down", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_dlss },
 	/* (Settings' GAME DATA, screens/game_data.xml (port/linux/src/
@@ -522,14 +530,14 @@ static char const *const screen_action_names[] =
 	"profile new", "profile delete", "profile color", "lobby row", "lobby start", "lobby team red", "lobby team blue",
 	"lobby team toggle", "lobby invite", "lobby settings", "lobby host", "lobby add player", "lobby bots left",
 	"lobby bots right", "lobby skill left", "lobby skill right", "lobby teams left", "lobby teams right",
-	"lobby hijack left", "lobby hijack right", "lobby chat", "lobby card", "lobby card friend", "lobby card mute", "lobby card kick", "lobby friends",
+	"lobby hijack left", "lobby hijack right", "lobby spartan link left", "lobby spartan link right", "lobby chat", "lobby card", "lobby card friend", "lobby card mute", "lobby card kick", "lobby friends",
 	"lobby friend left", "lobby friend right", "lobby friend invite", "lobby close",
 	"add player done", "add player back",
 	"close", "close all", "pause leave", "open host controls", "pause end game", "pause chapters",
 	"pause friendly fire", "pause revert", "pause restart", "pause quit",
 	"layout name", "layout legend", "layout clear", "layout shape left", "layout shape right", "layout color left",
-	"layout color right", "layout bindings use", "dlss accept", "dlss remove", "dlss page up", "dlss page down",
-	"data add", "data open folder",
+	"layout color right", "layout bindings use", "dlss accept", "dlss remove", "dlss restart", "dlss page up",
+	"dlss page down", "data add", "data open folder",
 };
 
 /* a binding's value: the saved game's mission and difficulty (player 1's
@@ -557,7 +565,7 @@ static char const *const screen_binding_names[] =
 	"lobby.red.count", "lobby.red.tone", "lobby.blue", "lobby.blue.count", "lobby.blue.tone", "lobby.gametype",
 	"lobby.map", "lobby.limits", "lobby.kind", "lobby.kind.tone", "lobby.tick", "lobby.opence", "lobby.after",
 	"lobby.bots", "lobby.bots.shown", "lobby.bots.some", "lobby.bots.locked", "lobby.bots.count.locked", "lobby.skill", "lobby.teams",
-	"lobby.hijack", "lobby.hijack.shown", "lobby.status", "lobby.start", "lobby.host", "lobby.settings", "lobby.controls", "lobby.waiting",
+	"lobby.hijack", "lobby.hijack.shown", "lobby.spartan_link", "lobby.spartan_link.shown", "lobby.status", "lobby.start", "lobby.host", "lobby.settings", "lobby.controls", "lobby.waiting",
 	"lobby.team.change", "lobby.invite", "lobby.add", "lobby.chat", "lobby.details", "lobby.card", "lobby.inviting",
 	"lobby.panel.open", "lobby.card.name", "lobby.card.color", "lobby.card.ping", "lobby.card.platform",
 	"lobby.card.party", "lobby.card.note", "lobby.card.facts", "lobby.card.friend",
@@ -567,11 +575,11 @@ static char const *const screen_binding_names[] =
 	"add.done", "pause.friendly_fire", "pause.host_controls", "pause.end_game",
 	"pause.chapters", "stick.left", "stick.right", "stick.left.drift", "stick.right.drift",
 	"benchmark.failure", "benchmark.verdict", "benchmark.held", "benchmark.pacing",
-	"benchmark.settings", "benchmark.gpu", "benchmark.cpu", "benchmark.file", "benchmark.scenario",
+	"benchmark.settings", "benchmark.gpu", "benchmark.cpu", "benchmark.file", "benchmark.scenario", "benchmark.player",
 	"layout.controller", "layout.title", "layout.state", "layout.shape", "layout.color", "layout.about",
 	"layout.set", "layout.unset", "layout.bindings",
 	"dlss.detail", "dlss.heading", "dlss.status", "dlss.credit", "dlss.license.empty", "dlss.can_accept",
-	"dlss.can_remove",
+	"dlss.can_remove", "dlss.can_restart", "dlss.panel",
 	"data.detail", "data.heading", "data.status", "data.from", "data.folder", "data.opened", "data.add",
 };
 
@@ -847,6 +855,8 @@ struct screen_open
 	/* (each item's picture's bitmap tag, NONE for its label; a card's, its
 	picture part's) */
 	long pictures[SCREEN_MAXIMUM_ITEMS];
+	/* (whether an item's picture is its backdrop, behind its label) */
+	boolean backdrops[SCREEN_MAXIMUM_ITEMS];
 	long card_pictures[SCREEN_MAXIMUM_ITEMS];
 	char ids[SCREEN_MAXIMUM_ITEMS][SCREEN_ID_LENGTH];
 	char actions[SCREEN_MAXIMUM_ITEMS][SCREEN_ACTION_LENGTH];
@@ -1386,6 +1396,7 @@ static boolean screen_build(struct screen_open *open, struct menu_screen const *
 				open->items[open->item_count] = made;
 				open->hints[open->item_count] = NULL;
 				open->pictures[open->item_count] = NONE;
+				open->backdrops[open->item_count] = FALSE;
 				snprintf(open->ids[open->item_count], SCREEN_ID_LENGTH, "%s", card->id ? card->id : "");
 				snprintf(open->actions[open->item_count], SCREEN_ACTION_LENGTH, "%s", card->action);
 				if (!focus || (focus_id && card->id && !strcmp(card->id, focus_id)))
@@ -1423,9 +1434,13 @@ static boolean screen_build(struct screen_open *open, struct menu_screen const *
 				if (!made)
 					break;
 				menu_screen_text(item->label, screen_value, &values, label, sizeof(label));
-				open->pictures[open->item_count] = item->picture ? screen_picture_tag(item->picture) : NONE;
-				/* (a picture in place of its words, which it stands for) */
-				screen_text_set(made, open->pictures[open->item_count] != NONE ? "" : label);
+				open->pictures[open->item_count] = item->picture ? screen_picture_tag(item->picture) :
+					item->backdrop ? screen_picture_tag(item->backdrop) : NONE;
+				open->backdrops[open->item_count] = !item->picture && open->pictures[open->item_count] != NONE;
+				/* (a picture in place of its words, which it stands for; a
+				backdrop behind them) */
+				screen_text_set(made, open->pictures[open->item_count] != NONE &&
+					!open->backdrops[open->item_count] ? "" : label);
 				open->items[open->item_count] = made;
 				open->hints[open->item_count] = NULL;
 				snprintf(open->ids[open->item_count], SCREEN_ID_LENGTH, "%s", item->id ? item->id : "");
@@ -1480,6 +1495,7 @@ static boolean screen_build(struct screen_open *open, struct menu_screen const *
 				open->items[open->item_count] = made;
 				open->hints[open->item_count] = NULL;
 				open->pictures[open->item_count] = NONE;
+				open->backdrops[open->item_count] = FALSE;
 				snprintf(open->ids[open->item_count], SCREEN_ID_LENGTH, "color%ld", color);
 				snprintf(open->actions[open->item_count], SCREEN_ACTION_LENGTH, "color %ld", color);
 				/* (first, the profile's own color) */
@@ -1719,6 +1735,7 @@ static boolean box_build(struct screen_open *open, struct menu_screen const *scr
 		open->item_blocks[open->item_count] = item;
 		open->hints[open->item_count] = NULL;
 		open->pictures[open->item_count] = NONE;
+		open->backdrops[open->item_count] = FALSE;
 		snprintf(open->ids[open->item_count], SCREEN_ID_LENGTH, "%s", item->id ? item->id : "");
 		snprintf(open->actions[open->item_count], SCREEN_ACTION_LENGTH, "%s", item->action);
 		/* (the item focused last, else the list's focus, else its first) */
@@ -1974,6 +1991,7 @@ static boolean dialog_build(struct screen_open *open, struct menu_screen const *
 		open->item_blocks[open->item_count] = item;
 		open->hints[open->item_count] = NULL;
 		open->pictures[open->item_count] = NONE;
+		open->backdrops[open->item_count] = FALSE;
 		snprintf(open->ids[open->item_count], SCREEN_ID_LENGTH, "%s", item->id ? item->id : "");
 		snprintf(open->actions[open->item_count], SCREEN_ACTION_LENGTH, "%s", item->action);
 		if (!focus || (focus_id && item->id && !strcmp(item->id, focus_id)))
@@ -3062,9 +3080,9 @@ boolean menu_screen_item_picture(struct widget_instance const *widget, long *bit
 			{
 				*bitmap_tag = open->pictures[index];
 				bounds->x0 = 0;
-				bounds->y0 = 0;
+				bounds->y0 = open->backdrops[index] ? ITEM_BACKDROP_TOP : 0;
 				bounds->x1 = ITEM_WIDTH;
-				bounds->y1 = PICTURE_HEIGHT;
+				bounds->y1 = open->backdrops[index] ? ITEM_BACKDROP_TOP + ITEM_BACKDROP_HEIGHT : PICTURE_HEIGHT;
 				return TRUE;
 			}
 		}

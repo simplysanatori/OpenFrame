@@ -73,6 +73,12 @@ options' gamma) first, where the setting is not 1.
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#elif !defined(_WIN32)
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#endif
 
 #ifdef __ANDROID__
 /* port/android/host/host_main.c: display.render_scale */
@@ -1205,6 +1211,7 @@ struct query_frame
 	int in_use;
 };
 
+#define PIPELINES_RECENT 8
 struct pipeline_entry
 {
 	struct pipeline_entry *next;
@@ -1353,6 +1360,15 @@ static struct
 	uint64_t pipelines_made, pipelines_saved;
 	char cache_path[1024];
 	struct pipeline_entry *pipelines[PIPELINE_BUCKETS];
+	/* the pipelines last found, as the render owner looks them up
+	(pipeline_find_apart): a frame's draws go back and forth between a few
+	(the world's, its decals', the transparents'), each found again by a
+	compare (its first bytes, the shaders, mostly differ), not the
+	description's hash and its bucket's walk. Here, not static, so that
+	they go with the table when vk is cleared (xgpu_vulkan_initialize_undo):
+	never a pipeline of a device let go of */
+	struct pipeline_entry *pipelines_recent[PIPELINES_RECENT];
+	uint32_t pipelines_recent_next;
 	struct shader_entry *shaders[SHADER_BUCKETS];
 	struct
 	{
@@ -1955,7 +1971,9 @@ ask whether a fence has passed (xgpu_vulkan_fence_ready) and be told when
 the GPU has done more (xgpu_vulkan_completion_notify): it plays the next
 frame's records while the GPU draws this one. Vulkan has no completion
 callback, so a thread waits on the timeline for whatever is submitted and
-calls the function given after each submission the GPU has passed. */
+calls the function given after each submission the GPU has passed, with
+the serial passed (0 for a lost device: only woken, the render thread's
+own wait reports it). */
 
 static struct
 {
@@ -1965,7 +1983,7 @@ static struct
 	/* the newest serial submitted, and the newest the thread has seen done */
 	uint64_t wanted, seen;
 	int started, stopping;
-	void (*completed)(void);
+	void (*completed)(uint64_t serial);
 } watcher = { .lock = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER };
 
 static void *watcher_main(void *unused)
@@ -2004,8 +2022,9 @@ static void *watcher_main(void *unused)
 		{
 			if (value > watcher.seen)
 				watcher.seen = value;
+			value = watcher.seen;
 			pthread_mutex_unlock(&watcher.lock);
-			watcher.completed();
+			watcher.completed(value);
 			pthread_mutex_lock(&watcher.lock);
 		}
 		else if (result != VK_TIMEOUT)
@@ -2014,7 +2033,7 @@ static void *watcher_main(void *unused)
 			own wait reports it) */
 			watcher.seen = watcher.wanted;
 			pthread_mutex_unlock(&watcher.lock);
-			watcher.completed();
+			watcher.completed(0);
 			pthread_mutex_lock(&watcher.lock);
 		}
 	}
@@ -2047,7 +2066,7 @@ static void watcher_stop(void)
 	watcher.started = 0;
 }
 
-int xgpu_vulkan_completion_notify(void (*completed)(void))
+int xgpu_vulkan_completion_notify(void (*completed)(uint64_t serial))
 {
 	if (watcher.started || !completed || !vk.device)
 		return watcher.started;
@@ -4802,8 +4821,30 @@ void xgpu_vulkan_image_make_levels(struct xgpu_vulkan_image *image, uint32_t fro
 	image_transfer_done(commands, image, NULL);
 }
 
+static int image_copy(struct xgpu_vulkan_image *source, uint32_t source_level, uint32_t source_layer,
+	struct xgpu_vulkan_image *destination, uint32_t destination_level, uint32_t destination_layer, int depth_alone);
+
 void xgpu_vulkan_image_copy(struct xgpu_vulkan_image *source, uint32_t source_level, uint32_t source_layer,
 	struct xgpu_vulkan_image *destination, uint32_t destination_level, uint32_t destination_layer)
+{
+	(void)image_copy(source, source_level, source_layer, destination, destination_level, destination_layer, 0);
+}
+
+int xgpu_vulkan_image_copy_depth(struct xgpu_vulkan_image *source, struct xgpu_vulkan_image *destination)
+{
+	if (!source || !destination || !(source->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ||
+		source->aspect != destination->aspect || source->description.format != destination->description.format ||
+		source->description.samples > 1 || destination->description.samples > 1 ||
+		source->description.width != destination->description.width ||
+		source->description.height != destination->description.height)
+	{
+		return 0;
+	}
+	return image_copy(source, 0, 0, destination, 0, 0, 1);
+}
+
+static int image_copy(struct xgpu_vulkan_image *source, uint32_t source_level, uint32_t source_layer,
+	struct xgpu_vulkan_image *destination, uint32_t destination_level, uint32_t destination_layer, int depth_alone)
 {
 	VkCommandBuffer commands;
 	VkImageCopy copy;
@@ -4829,7 +4870,7 @@ void xgpu_vulkan_image_copy(struct xgpu_vulkan_image *source, uint32_t source_le
 	/* (a transient image is an attachment alone: the stream copies no
 	multisampled image) */
 	if (!copy.extent.width || !copy.extent.height || source->transient || destination->transient)
-		return;
+		return 0;
 	source->used = destination->used = vk.serial;
 	image_use(source);
 	image_use(destination);
@@ -4840,8 +4881,11 @@ void xgpu_vulkan_image_copy(struct xgpu_vulkan_image *source, uint32_t source_le
 		vkCmdCopyImage(commands, source->image, VK_IMAGE_LAYOUT_GENERAL, destination->image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
 		copy.srcSubresource.aspectMask = copy.dstSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
 	}
-	vkCmdCopyImage(commands, source->image, VK_IMAGE_LAYOUT_GENERAL, destination->image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+	/* (the depth alone: the destination's stencil kept) */
+	if (!depth_alone || !(source->aspect & VK_IMAGE_ASPECT_DEPTH_BIT))
+		vkCmdCopyImage(commands, source->image, VK_IMAGE_LAYOUT_GENERAL, destination->image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
 	image_transfer_done(commands, destination, source);
+	return 1;
 }
 
 void xgpu_vulkan_image_copy_rectangle(struct xgpu_vulkan_image *source, uint32_t source_layer,
@@ -5212,18 +5256,14 @@ static unsigned char half_byte(const float *values, uint16_t half)
 	return (unsigned char)(value <= 0.0f ? 0 : value >= 1.0f ? 255 : (int)(value * 255.0f + 0.5f));
 }
 
-int xgpu_vulkan_read_pixels(struct xgpu_vulkan_image *image, uint32_t layer, void *pixels, uint32_t bytes_per_row,
-	int tone_map)
+/* a layer's first level copied into the readback buffer (its pixels as
+they are, rows from the first, size bytes), after the work recorded so far:
+waits for the GPU; 1 on success */
+static int readback(struct xgpu_vulkan_image *image, uint32_t layer, VkDeviceSize size)
 {
-	uint32_t width = image->description.width, height = image->description.height, row;
-	/* (display.hdr's half floats, and display.output_depth's 16-bit
-	channels: 8 bytes a pixel, made BGRA8's) */
-	int halves = image->description.format == XGPU_VULKAN_FORMAT_RGBA16F;
-	int deep = image->description.format == XGPU_VULKAN_FORMAT_RGBA16;
-	VkDeviceSize size = (VkDeviceSize)width * height * (halves || deep ? 8 : 4);
+	uint32_t width = image->description.width, height = image->description.height;
 	VkCommandBuffer commands;
 	VkBufferImageCopy copy;
-	const float *values;
 
 	if (image->description.samples > 1 || (image->aspect & VK_IMAGE_ASPECT_DEPTH_BIT))
 		return 0;
@@ -5256,6 +5296,34 @@ int xgpu_vulkan_read_pixels(struct xgpu_vulkan_image *image, uint32_t layer, voi
 	barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
 		VK_ACCESS_HOST_READ_BIT);
 	xgpu_vulkan_wait(xgpu_vulkan_fence());
+	return 1;
+}
+
+int xgpu_vulkan_read_halves(struct xgpu_vulkan_image *image, uint32_t layer, uint16_t **halves)
+{
+	size_t size = (size_t)image->description.width * image->description.height * 8;
+
+	*halves = NULL;
+	if (image->description.format != XGPU_VULKAN_FORMAT_RGBA16F)
+		return -1;
+	if (!readback(image, layer, (VkDeviceSize)size) || !(*halves = malloc(size)))
+		return 0;
+	memcpy(*halves, vk.readback_mapped, size);
+	return 1;
+}
+
+int xgpu_vulkan_read_pixels(struct xgpu_vulkan_image *image, uint32_t layer, void *pixels, uint32_t bytes_per_row,
+	int tone_map)
+{
+	uint32_t width = image->description.width, height = image->description.height, row;
+	/* (display.hdr's half floats, and display.output_depth's 16-bit
+	channels: 8 bytes a pixel, made BGRA8's) */
+	int halves = image->description.format == XGPU_VULKAN_FORMAT_RGBA16F;
+	int deep = image->description.format == XGPU_VULKAN_FORMAT_RGBA16;
+	const float *values;
+
+	if (!readback(image, layer, (VkDeviceSize)width * height * (halves || deep ? 8 : 4)))
+		return 0;
 	values = halves ? half_values() : NULL;
 	for (row = 0; row < height; row++)
 	{
@@ -5744,6 +5812,21 @@ static uint32_t description_hash(const struct xgpu_vulkan_pipeline_description *
 	return (uint32_t)bytes_hash64(description, sizeof(*description));
 }
 
+/* the calling thread (a pipeline compiler) behind the game's and the render
+thread: a pipeline asked for in play draws its stand-in, or nothing, until
+made, so on a few cores the frame comes first; a load or a draw that waits
+for one leaves them the cores. xgpu_astc_cache.c's workers the same */
+static void pipeline_compiler_thread_lower(void)
+{
+#if defined(_WIN32)
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#elif defined(__APPLE__)
+	pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#else
+	setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);
+#endif
+}
+
 /* Preparation queues owned native descriptions. Shader modules, the device
 and pipeline layout live until shutdown; no job borrows guest/map memory.
 Only the render owner publishes handles and statistics. A full queue, a
@@ -5754,9 +5837,14 @@ behind each short burst. Jobs contain descriptions, never vertex/texture data. *
 /* Compilers, each the driver's on one processor: one left the Steam Frame's
 eight cores idle while it made a map's 442 pipelines in 2 s, the game
 waiting 0.9 s of them. The game's and the render thread, and the VR
-runtime's, keep theirs. (A pipeline cache needs no lock of ours: Vulkan
-synchronizes one not made externally synchronized.) */
-#define PIPELINE_WORKERS_MOST 4
+runtime's, keep theirs; the rest compile. They work only while pipelines
+are asked for, and the game waits for those at a preparation's end (a
+load, or a setting that makes other pipelines in play: four of a Ryzen
+5900X's 24 made HDR's 575 in play in 0.4 s, no frame made). The most
+bounds the driver's memory of the compiles at once. (A pipeline cache
+needs no lock of ours: Vulkan synchronizes one not made externally
+synchronized.) */
+#define PIPELINE_WORKERS_MOST 16
 static VkPipeline pipeline_build(const struct xgpu_vulkan_pipeline_description *description,
 	VkResult *result, double *elapsed);
 static struct
@@ -5766,6 +5854,10 @@ static struct
 	pthread_cond_t changed;
 	int started, stop;
 	uint64_t submitted, claimed, published;
+	/* the jobs the compilers have finished (written under the mutex, read
+	without it), and their count at the render owner's last publish from
+	xgpu_vulkan_pipeline_ready */
+	uint64_t finished, finished_seen;
 	struct
 	{
 		struct xgpu_vulkan_pipeline_description description;
@@ -5782,6 +5874,7 @@ static struct
 static void *pipeline_compile_worker(void *unused)
 {
 	(void)unused;
+	pipeline_compiler_thread_lower();
 	pthread_mutex_lock(&pipeline_compiler.mutex);
 	for (;;)
 	{
@@ -5797,6 +5890,7 @@ static void *pipeline_compile_worker(void *unused)
 			&pipeline_compiler.jobs[index].result, &pipeline_compiler.jobs[index].elapsed);
 		pthread_mutex_lock(&pipeline_compiler.mutex);
 		pipeline_compiler.jobs[index].done = 1;
+		__atomic_store_n(&pipeline_compiler.finished, pipeline_compiler.finished + 1, __ATOMIC_RELEASE);
 		pthread_cond_broadcast(&pipeline_compiler.changed);
 	}
 	pthread_mutex_unlock(&pipeline_compiler.mutex);
@@ -6164,19 +6258,22 @@ static VkPipeline pipeline_build(const struct xgpu_vulkan_pipeline_description *
 static struct pipeline_entry *pipeline_find_apart(const struct xgpu_vulkan_pipeline_description *description,
 	int apart)
 {
-	static struct pipeline_entry *last;
-	uint32_t hash;
+	uint32_t hash, index;
 	struct pipeline_entry **bucket, *entry;
 
-	if (last && !memcmp(&last->description, description, sizeof(*description)))
-		return last;
+	for (index = 0; index < PIPELINES_RECENT; index++)
+	{
+		entry = vk.pipelines_recent[index];
+		if (entry && !memcmp(&entry->description, description, sizeof(*description)))
+			return entry;
+	}
 	hash = description_hash(description);
 	bucket = &vk.pipelines[hash % PIPELINE_BUCKETS];
 	for (entry = *bucket; entry; entry = entry->next)
 	{
 		if (entry->hash == hash && !memcmp(&entry->description, description, sizeof(*description)))
 		{
-			last = entry;
+			vk.pipelines_recent[vk.pipelines_recent_next++ % PIPELINES_RECENT] = entry;
 			return entry;
 		}
 	}
@@ -6187,7 +6284,7 @@ static struct pipeline_entry *pipeline_find_apart(const struct xgpu_vulkan_pipel
 	entry->description = *description;
 	entry->next = *bucket;
 	*bucket = entry;
-	last = entry;
+	vk.pipelines_recent[vk.pipelines_recent_next++ % PIPELINES_RECENT] = entry;
 	if (!apart || !pipeline_request_apart(entry))
 		pipeline_request(entry);
 	else
@@ -6228,9 +6325,13 @@ VkPipeline xgpu_vulkan_pipeline_ready(const struct xgpu_vulkan_pipeline_descript
 		return VK_NULL_HANDLE;
 	if (entry->waiting && !pipeline_request_apart(entry))
 		pipeline_request(entry);
-	if (entry->pending)
+	/* (the lock taken only once a compiler has finished one since the last
+	look: a pipeline still compiling is asked for by each of its draws) */
+	if (entry->pending &&
+		__atomic_load_n(&pipeline_compiler.finished, __ATOMIC_ACQUIRE) != pipeline_compiler.finished_seen)
 	{
 		pthread_mutex_lock(&pipeline_compiler.mutex);
+		pipeline_compiler.finished_seen = pipeline_compiler.finished;
 		pipeline_publish_completed();
 		pthread_mutex_unlock(&pipeline_compiler.mutex);
 	}
@@ -10363,37 +10464,46 @@ static void frame_pacing_update(void)
 }
 
 /* the frames ahead of the GPU bounded (xgpu_vulkan_pacing_frames_ahead):
-where the window's presents queue for the display (FIFO), the game starts a
-frame only once the frame before is done on the GPU, whatever the display
-says of them (issue #274: NVIDIA's Windows driver queued five refreshes of
-them); the guest's own bound else (mailbox and immediate replace or tear,
-and the headset paces the VR mode). With a display that says nothing of its
-presents, on gamescope's headless 60 Hz, the press reached the screen in
-57 ms, against 96 ms unbounded (68 ms with one frame more allowed) */
+where the window's presents queue for the display (FIFO) and the display
+says nothing of them (or not yet), the game starts a frame only once the
+frame before is done on the GPU (issue #274: NVIDIA's Windows driver queued
+five refreshes of them); the guest's own bound else (mailbox and immediate
+replace or tear, and the headset paces the VR mode). With a display that
+says nothing of its presents, on gamescope's headless 60 Hz, the press
+reached the screen in 57 ms, against 96 ms unbounded (68 ms with one frame
+more allowed).
+
+Paced or bounded by the display (vk.paced: its present wait answers), at
+most one frame waits for it already (host_render_stream.c's display_wait),
+and the game starts a frame while the frame before is still on the GPU, no
+more than that one. Held for the GPU there too, the game, the render thread
+and the GPU took turns: each frame's time was the sum of theirs, not the
+longest of them, and a frame limit the work fits in by far was not held
+(VRR at 138 Hz, 4K: about 3.5 ms of the game's, 2 of the render thread's
+and 3 of the GPU's held the 135 frames a second VRR allows to about 105) */
 static void frames_ahead_update(int present_window)
 {
-	/* (HALO_VULKAN_FRAMES_AHEAD=1: with FIFO the game starts a frame while
-	the frame before is still on the GPU, and no more than that one. A GPU
-	that takes most of a refresh to draw a frame otherwise idles while the
-	game and the render thread make the next, and the frame's time is the
-	sum of theirs and its own, not the longer of them) */
-	static int fifo_ahead = -1;
+	/* (HALO_VULKAN_FRAMES_AHEAD: 1, with FIFO one frame before still on the
+	GPU, paced by the display or not; 0, none, paced or not; unset, as
+	above) */
+	static int fifo_ahead = -2;
 	int ahead;
 
-	if (fifo_ahead < 0)
+	if (fifo_ahead < -1)
 	{
 		const char *asked = getenv("HALO_VULKAN_FRAMES_AHEAD");
 
-		fifo_ahead = asked && atoi(asked) > 0 ? 1 : 0;
+		fifo_ahead = !asked || !*asked ? -1 : atoi(asked) > 0 ? 1 : 0;
 	}
-	ahead = present_window && vk.swapchain && vk.present_mode == VK_PRESENT_MODE_FIFO_KHR ? fifo_ahead : -1;
+	ahead = present_window && vk.swapchain && vk.present_mode == VK_PRESENT_MODE_FIFO_KHR ?
+		(fifo_ahead >= 0 ? fifo_ahead : vk.paced ? 1 : 0) : -1;
 	if (ahead + 2 == vk.frames_ahead)
 		return;
 	vk.frames_ahead = ahead + 2;
 	xgpu_vulkan_pacing_frames_ahead(ahead);
 	host_logf(HOST_LOG_INFO, "vulkan: the game's frames %s", !ahead ?
 		"start once the frame before is done on the GPU (FIFO)" : ahead > 0 ?
-		"start with at most one frame before still on the GPU (FIFO, HALO_VULKAN_FRAMES_AHEAD)" :
+		"start with at most one frame before still on the GPU (FIFO)" :
 		"ahead of the GPU as the stream allows");
 }
 
@@ -11261,8 +11371,15 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	elsewhere); "memory of its own" (the kernel's driver's jobs waiting by
 	the block of memory); the render thread told of a frame's completion,
 	xgpu_vulkan_completion_notify. HALO_VULKAN_CLEAR_ALONE,
-	HALO_VULKAN_OWN_MEMORY =0 or =1, HALO_VULKAN_FENCE_WAIT=1 or =0:
-	whatever the GPU) */
+	HALO_VULKAN_OWN_MEMORY =0 or =1: whatever the GPU.
+	The render thread told of the frames' completion on every GPU (unless
+	HALO_VULKAN_FENCE_WAIT=1): where it waited for the oldest frame's fence
+	whenever it had played what was committed, the frames the game committed
+	meanwhile waited with it, and the game, its frames in flight unretired,
+	waited for the render thread to play them after the GPU was done (an
+	RTX 4090 at 4K uncapped, the a30 stress fight: 2.3% of its frames over
+	4.17 ms, the game waiting about 2 ms with the render thread playing the
+	two frames it had been held from) */
 	{
 		const char *alone = getenv("HALO_VULKAN_CLEAR_ALONE"), *bounds = getenv("HALO_VULKAN_DRAW_BOUNDS");
 		const char *narrow = getenv("HALO_VULKAN_NARROW_BARRIERS"), *pass_transfers = getenv("HALO_VULKAN_PASS_TRANSFERS");
@@ -11274,7 +11391,7 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		vk.narrow_barriers = !(narrow && *narrow) || atoi(narrow) != 0;
 		vk.pass_transfers = !(pass_transfers && *pass_transfers) || atoi(pass_transfers) != 0;
 		vk.own_memory = own_memory && *own_memory ? atoi(own_memory) != 0 : v3d;
-		vk.capabilities.completion_told = fence_wait && *fence_wait ? atoi(fence_wait) == 0 : v3d;
+		vk.capabilities.completion_told = !(fence_wait && *fence_wait) || atoi(fence_wait) == 0;
 	}
 	vk.capabilities.scaled_shorts = format_has(VK_FORMAT_R16G16_SSCALED, 1, VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) &&
 		format_has(VK_FORMAT_R16G16B16_SSCALED, 1, VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) &&

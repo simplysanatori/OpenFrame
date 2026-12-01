@@ -26,6 +26,12 @@ short coop_enemies_extra_count(
 	long encounter_index,
 	short count);
 
+/* actors.c: how many times the level's enemies this game multiplies, as
+extra enemies are placed (rounded up: 200% two, STATIC MULTIPLIER 4 four),
+1 where it places none (the original's game, and a co-op client's), which
+its actors' perception and path timeslices a tick are */
+short coop_enemies_scale(
+	void);
 /* the places tried on the rings around a starting location */
 #define COOP_ENEMIES_SPREAD_SPOTS 90
 
@@ -62,7 +68,7 @@ boolean coop_enemies_rider_unseated(
 	long vehicle_index,
 	long unit_index);
 
-/* network_coop.c, after each of the host's ticks: the riders kept placed
+/* network_coop.c, at each of the host's ticks' ends: the riders kept placed
 at their vehicle's seats once its own riders get out */
 void coop_enemies_update(
 	void);

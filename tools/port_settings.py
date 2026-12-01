@@ -72,6 +72,9 @@ VERTICAL_SENSITIVITIES = [(f"{value:g}X", f"{value:g}") for value in (0.25, 0.5,
 # MENU_PLATFORM, "vr": the VR build, playing in the headset, and "hdr": a
 # renderer that draws display.hdr)
 MENU_PLATFORMS = ("desktop", "android", "vr", "hdr", "touch", "pointer", "computer")
+# display.benchmark_bots's: the bots in the built-in benchmark's match (at most its map's most: benchmark.c's
+# benchmark_maps)
+BENCHMARK_BOTS = [(str(count), str(count)) for count in (4, 8, 12, 16, 24, 32, 40)]
 # display.hdr_paper_white_nits's values: the system's SDR white, or nits
 PAPER_WHITES = [("SYSTEM", "0")] + [(f"{nits} NITS", str(nits)) for nits in range(80, 501, 20)]
 # display.hdr_ui_nits's: paper white's, or nits
@@ -798,7 +801,7 @@ SETTINGS_WIDE_SPINNER = 120
 SEGMENTED_MOST = 3
 SEGMENT_PAD, SEGMENT_LEAST, SEGMENT_GAP, SEGMENT_HEIGHT = 8, 48, 4, 18
 SEGMENT_NOT = {"display.vrr", "display.resolution", "display.window_size", "display.refresh_rate",
-               "audio.output_device", "audio.input_device"}
+               "audio.output_device", "audio.input_device", "display.benchmark_map"}
 
 # ---------- the tall layout (the menu engine's: docs/menu_engine.md, "Deliberate differences")
 #
@@ -994,6 +997,9 @@ VEHICLE_FIELDS_OF_VIEW = FIELDS_OF_VIEW._replace(
 FRAME_RATE_LIMITS = Slider(30, 540, 1, 10, 1000, whole=True,
                            stops=(("AUTO", "0"),) + tuple((str(n), str(n)) for n in (
                                30, 60, 75, 90, 100, 120, 144, 165, 200, 240, 280, 360, 480, 540)) + (("NONE", "-1"),))
+# display.menu_max_fps's: the display's refresh rate (0), common rates, or
+# display.max_fps's alone (-1)
+MENU_FRAME_RATE_LIMITS = [("REFRESH", "0")] + [(str(n), str(n)) for n in (30, 60, 120, 144, 240)] + [("OFF", "-1")]
 # display.gamma's: Halo PC's gamma, past 1 brighter; 1 none (d3d8_device.c's
 # GAMMA_LEAST and GAMMA_MOST)
 GAMMA = Slider(0.5, 2.0, 0.05, 0.5, 2.0)
@@ -1042,8 +1048,9 @@ FIRST_PERSON = ("video_settings/first_person", "first_person_screen")
 # (display.vsync, display.vrr and its margin, display.max_fps and
 # display.low_latency: how the frames meet the display)
 FRAME_RATE = ("video_settings/frame_rate", "frame_rate_screen")
-# (Frame Rate & Sync's PERFORMANCE TOOLS: the performance overlay and the
-# developers' timings and logs, their own page as Frame Rate's is full)
+# (Frame Rate & Sync's PERFORMANCE TOOLS: the performance overlay, the
+# developers' timings and logs and the benchmark, their own page as Frame
+# Rate's is full)
 PERFORMANCE_TOOLS = ("video_settings/frame_rate/performance_tools", "performance_tools_screen")
 # (display.gamma, and display.hdr's settings and the display's peak on the
 # renderers that draw it)
@@ -1097,6 +1104,9 @@ STREAMER = ("interface_settings/streamer_mode", "streamer_mode_screen")
 # stream_state.c), display.input_display (input_display.c) and
 # game.practice_keys (practice.c))
 STREAMING = ("interface_settings/streaming", "streaming_screen")
+# (Interface's SPARTAN LINK: display.spartan_link_shown and display.spartan_link,
+# port/linux/game/spartan_link.c)
+SPARTAN_LINK = ("interface_settings/spartan_link", "spartan_link_screen")
 # (Online's multiplayer rules, the host's choice in a network game, a page of
 # their own once Online had no room for VEHICLE HIJACKING)
 GAMEPLAY = ("network_setup/gameplay", "gameplay_screen")
@@ -1469,12 +1479,11 @@ PAGES = {
              "The buttons the HUD draws. Classic: plain Xbox buttons. Gems: shaded Xbox buttons. Dark Gems: the "
              "menus' button artwork.", None),
             # (port/linux/game/spartan_link.c: co-op and team games; HIGH-RES
-            # TEXT moved to Video's GRAPHICS to make room)
-            ("SPARTAN LINK", "display.spartan_link",
-             [("SMALL", "small"), ("MEDIUM", "medium"), ("LARGE", "large"), ("OFF", "off")],
-             "Your living teammates' views in the HUD's top line, with their names, shields and distances, in "
-             "co-op and team games: the SPARTAN LINK key (or D-pad Down) shows and hides them. Off: the key does "
-             "nothing.", None),
+            # TEXT moved to Video's GRAPHICS to make room; its rows a page of
+            # their own once it had two)
+            ("SPARTAN LINK ›", None, _page_screen(*SPARTAN_LINK),
+             "Your teammates' views beside the motion tracker in co-op and team games: on or off (B or D-pad Down "
+             "in a game), and their size.", None),
             # (the streamers' and runners' tools: a state file, the input
             # display, the match timer, the practice keys; MATCH TIMER moved
             # there to make room for the row)
@@ -1605,6 +1614,14 @@ PAGES = {
              "steadier frame rate. Above 100% draws more, scaled down: smoother, for over twice the work at 150%. "
              "Xbox draws 640x480.",
              "computer"),
+            # (Metal with MetalFX: its own row in the same place, AUTO first,
+            # display.render_scale's 0, the Mac's default: 67% while MetalFX
+            # upscales, else Full; menu_functions.c's render_resolution_text)
+            ("RENDER RESOLUTION", "display.render_resolution", [("AUTO", "0")] + RENDER_RESOLUTIONS,
+             "Auto draws 67% while Apple MetalFX upscales, and Full without it. Full draws at your screen's "
+             "resolution. Below 100% draws fewer pixels, scaled up: a steadier frame rate. Above 100% draws more, "
+             "scaled down. Xbox draws 640x480. The HUD and menus are always sharp.",
+             "computer", "render_resolution_metalfx"),
             ("ANTI-ALIASING", "display.anti_aliasing",
              [("OFF", "off"), ("FXAA", "fxaa"), ("SMAA", "smaa"), ("MSAA 2X", "msaa2x"), ("MSAA 4X", "msaa4x"),
               ("MSAA 8X", "msaa8x")],
@@ -1620,7 +1637,7 @@ PAGES = {
             ("MODEL DETAIL", "display.model_detail",
              [("AUTO", "auto"), ("XBOX", "stock"), ("FULL", "native"), ("HIGHEST", "highest")],
              "How detailed characters and vehicles stay in the distance. Xbox simplifies them as on a TV; Full keeps "
-             "their detail for your screen; Highest always draws the most. Auto is Full in VR.", None),
+             "their detail for your screen; Highest always draws the most. Auto is Full.", None),
             ("SMOOTH MOTION", "display.interpolation", ON_OFF,
              "Draws movement smoothly between the game's 30 updates a second, so that it looks fluid at any frame "
              "rate. Off shows each update as it is.", None),
@@ -1751,17 +1768,20 @@ PAGES = {
              "The most frames drawn a second with VSync off. Auto is twice the display's refresh rate. More feels "
              "smoother and uses more power; None draws as fast as it can.|Click the number (or press A) to type 10 "
              "to 1000.", "desktop"),
+            # (display.menu_max_fps: sdl_platform.c's frame_interval_ns, while
+            # the main menu's map is up; with VSync on too)
+            ("MENU MAX FPS", "display.menu_max_fps", MENU_FRAME_RATE_LIMITS,
+             "The most frames drawn a second in the main menu and the lobby, so the graphics card rests there "
+             "instead of drawing hundreds. Refresh is the display's refresh rate; Off keeps Max FPS. Games are not "
+             "changed.", "desktop"),
             ("LOW LATENCY", "display.low_latency", [("AUTO", "auto"), ("ON", "on"), ("OFF", "off")],
              "With VSync on, starts each frame just in time for the refresh it is shown at, so a press reaches the "
              "screen sooner. Off starts each frame as soon as the one before is waiting. Auto is on.", None),
             # (the performance overlay and the developers' timings: their own
-            # page, PERFORMANCE_TOOLS)
+            # page, PERFORMANCE_TOOLS, with the benchmark)
             ("PERFORMANCE TOOLS ›", None, _page_screen(*PERFORMANCE_TOOLS),
-             "The performance overlay, and timings and logs of where each frame's time goes, for finding what "
-             "slows the game down.", None),
-            # (port/linux/game/benchmark.c: from the main menu only, its match
-            # taking the place of the game: SETTINGS_ROW_WHEN; its results
-            # the new menus' screens/benchmark.xml)
+             "The performance overlay, the benchmark, and timings and logs of where each frame's time goes, for "
+             "finding what slows the game down.", None),
             # (display.temporal_aa: shown where the renderer has a technique,
             # Vulkan's AMD FSR, and NVIDIA DLSS where its module and an NVIDIA
             # GPU are, and Metal's MetalFX (a row of its own each in the same
@@ -1811,14 +1831,6 @@ PAGES = {
              "the edges, in the same place and darkness as the game's, which frees the processor's shadow work. Off "
              "draws them as the Xbox did.",
              "desktop android"),
-            (SECTION, "BENCHMARK"),
-            ("BENCHMARK PACING", "display.benchmark_pacing", [("UNCAPPED", "uncapped"), ("YOUR SETTINGS", "settings")],
-             "What the benchmark measures. Uncapped turns VSync, Variable Refresh and the frame cap off for the run: "
-             "what your computer can draw. Your Settings keeps them: what you see as you play.", None),
-            ("RUN BENCHMARK", None, None,
-             "Plays a fixed minute of Blood Gulch with 40 bots, then shows the average frame rate, the 1% low, the "
-             "frame times, the GPU and CPU time and your settings, and saves them in the benchmarks folder.|From "
-             "the main menu only.", None, "benchmark", "port settings benchmark"),
         ],
     },
     PERFORMANCE_TOOLS[0]: {
@@ -1843,6 +1855,38 @@ PAGES = {
             ("DEMO FRAME TIMES", "debug.demo_perf_log", ON_OFF,
              "Saves a log of each frame's times beside every demo recorded, lined up with the demo's ticks, so a "
              "hitch seen in play can be found in the demo. The demo itself is unchanged.", None),
+            # (port/linux/game/benchmark.c: from the main menu only, its match
+            # taking the place of the game: SETTINGS_ROW_WHEN; its results
+            # the new menus' screens/benchmark.xml. Its own section here, as
+            # Frame Rate & Sync has no room for its map, bots and player)
+            (SECTION, "BENCHMARK"),
+            ("BENCHMARK PACING", "display.benchmark_pacing", [("UNCAPPED", "uncapped"), ("YOUR SETTINGS", "settings")],
+             "What the benchmark measures. Uncapped turns VSync, Variable Refresh and the frame cap off for the run: "
+             "what your computer can draw. Your Settings keeps them: what you see as you play.", None),
+            # (display.benchmark_map: port/linux/game/menu_tags.c adds the
+            # stock multiplayer maps in the maps folder after Blood Gulch,
+            # benchmark.c's benchmark_map_choices; the bots at most the map's
+            # most, benchmark.c's benchmark_maps)
+            ("BENCHMARK MAP", "display.benchmark_map", [("BLOOD GULCH", "bloodgulch")],
+             "The map the benchmark plays, of the multiplayer maps you have. Compare results only from the same map, "
+             "bots and player: the results name all three.", None),
+            ("BENCHMARK BOTS", "display.benchmark_bots", BENCHMARK_BOTS,
+             "How many bots fight in the benchmark's match. A map takes only as many as suit it: 40 on the big "
+             "maps, 16 on Hang 'Em High, 8 on Longest. The results say how many played.", None),
+            ("BENCHMARK PLAYER", "display.benchmark_player", [("BOT", "bot"), ("SCRIPTED", "scripted")],
+             "Who plays the view measured. Bot plays as the other bots do, the same match every run. Scripted is "
+             "the walker of earlier results, to compare with them; it differs a little from run to run.", None),
+            ("RUN BENCHMARK", None, None,
+             "Plays a fixed minute of the Benchmark Map with its bots, then shows the average frame rate, the 1% low, "
+             "the frame times, the GPU and CPU time and your settings, and saves them in the benchmarks "
+             "folder.|From the main menu only.", None, "benchmark", "port settings benchmark"),
+            # (benchmark.c's stress test: Halo's second half, hosted for
+            # co-op, its enemies multiplied; at the Benchmark Pacing above,
+            # its results the benchmark's screen)
+            ("STRESS TEST", None, None,
+             "Plays 90 seconds of Halo's second half, where dropships keep landing, with four times the enemies, "
+             "then shows the same results as the benchmark. Needs the campaign's maps.|From the main menu only.",
+             None, "stress_test", "port settings stress test"),
         ],
     },
     FIRST_PERSON[0]: {
@@ -1985,7 +2029,8 @@ PAGES = {
             ("INVERT LOOK", "profile.invert_look", YES_NO, "Pushing the right stick up looks down.", None),
             ("GYRO & FLICK STICK ›", None, _page_screen(*GYRO),
              "Aim by turning a controller that has a gyroscope; the right stick's aim style (Classic or "
-             "Modern) and turning direction, and the right stick as a flick stick.", None),
+             "Modern) and turning direction, the right stick as a flick stick, and a DualSense's trigger "
+             "resistance.", None),
             ("INVERT FLIGHT", "profile.flight_inversion", YES_NO,
              "Flying vehicles pitch as aircraft do: pushing up flies down.", None),
             ("AUTO-CENTER LOOK", "profile.autocenter", YES_NO, "Levels the view while you walk.", None),
@@ -2072,7 +2117,7 @@ PAGES = {
             # first row and the flick stick's: menu_functions.c's
             # gyro_rows_show, which writes the first's value and
             # Calibrate's; Gyro Button's only while Gyro Aiming holds)
-            (SECTION, "GYRO AIMING"),
+            (SECTION, "GYRO AIMING & TRIGGERS"),
             ("GYRO", None, None,
              "Whether a controller with a gyroscope is connected: a DualSense, a DualShock 4, a Switch Pro "
              "Controller or Joy-Cons, a Steam Deck.|With Steam Input, turn it off for GOAT H1.", None, "gyro_found"),
@@ -2115,6 +2160,11 @@ PAGES = {
              "Put the controller down on something still, then select this: it measures the gyroscope at rest "
              "for a second and a half.|It also does so whenever it is held still.", None,
              "gyro_calibrate", "port settings gyro calibrate"),
+            # (a DualSense's own, beside its gyro: the Controller page has no
+            # room for another row, nor this page for another section)
+            ("TRIGGER RESISTANCE", "input.trigger_resistance", ON_OFF,
+             "A DualSense's fire trigger pushes back while you play: whichever trigger fires in your layout. Never "
+             "in menus, on pause or while dead.", None),
             (SECTION, "RIGHT STICK"),
             # (the Controller page has no room for it: its VERTICAL
             # SENSITIVITY took its place)
@@ -2221,6 +2271,27 @@ PAGES = {
             ("VEHICLE HIJACKING", "game.vehicle_hijack", ON_OFF,
              "Hold the action button beside an enemy's Ghost, Warthog or landed Banshee to throw the rider out "
              "and take it. Online: the host's choice.", None),
+            # (port/linux/game/spartan_link.c: a team game's host's,
+            # network_standard.c's network_standard_spartan_link_allowed)
+            ("SPARTAN LINK", "game.spartan_link", ON_OFF,
+             "Team games you host: players may show their teammates' views beside the motion tracker. Co-op "
+             "always has it. Online: the host's choice.", None),
+        ],
+    },
+    SPARTAN_LINK[0]: {
+        "screen": SPARTAN_LINK[1], "title": "SPARTAN LINK",
+        "rows": [
+            (SECTION, "SPARTAN LINK"),
+            # (each player's own, remembered from game to game; the key turns
+            # it over in a game and writes it)
+            ("SPARTAN LINK", "display.spartan_link_shown", ON_OFF,
+             "Your living teammates' views beside the motion tracker, with their names, shields and distances, in "
+             "co-op and team games. In a game the SPARTAN LINK key (B) or D-pad Down turns it on and off, and it "
+             "stays as you left it.", None),
+            ("FEED SIZE", "display.spartan_link",
+             [("SMALL", "small"), ("MEDIUM", "medium"), ("LARGE", "large"), ("OFF", "off")],
+             "How large the teammates' views are. Off turns the Spartan link off altogether: its key and D-pad "
+             "Down do nothing.", None),
         ],
     },
     STREAMING[0]: {
@@ -2461,8 +2532,8 @@ SETTINGS_SEARCH_WORDS = {
              "look_vertical_sensitivity", "stick_zoom_sensitivity", "gyro_sensitivity",
              "gyro_vertical_sensitivity", "touch_gyro_sensitivity", "touch_gyro_vertical_sensitivity"],
     "dpi": ["mouse_sensitivity"],
-    "fps": ["max_fps", "perf_overlay", "frame_rate_sync"],
-    "framerate": ["frame_rate_sync", "max_fps", "perf_overlay"],
+    "fps": ["max_fps", "menu_max_fps", "perf_overlay", "frame_rate_sync"],
+    "framerate": ["frame_rate_sync", "max_fps", "menu_max_fps", "perf_overlay"],
     "frametime": ["perf_overlay"], "gpu": ["perf_overlay"], "stats": ["perf_overlay"],
     "gsync": ["vrr", "vrr_cap_margin"], "freesync": ["vrr", "vrr_cap_margin"], "vrr": ["vrr"],
     "aa": ["anti_aliasing", "anti_aliasing_android"],
@@ -2482,7 +2553,8 @@ SETTINGS_SEARCH_WORDS = {
     "deadzone": ["stick_settings", "left_stick_dead_zone", "right_stick_dead_zone", "left_stick_outer_dead_zone",
                  "right_stick_outer_dead_zone", "look_dead_zone_shape", "stick_test"],
     "drift": ["stick_test", "left_stick_dead_zone", "right_stick_dead_zone"],
-    "rumble": ["vibration", "rumble_strength"], "haptics": ["rumble_strength"],
+    "rumble": ["vibration", "rumble_strength"], "haptics": ["rumble_strength", "trigger_resistance"],
+    "dualsense": ["trigger_resistance"], "adaptive": ["trigger_resistance"],
     "keybinds": ["key_bindings"], "keys": ["key_bindings"],
     "mic": ["input_device", "voice_chat"], "microphone": ["input_device", "voice_chat"],
     "upnp": ["allow_upnp"],
@@ -3010,7 +3082,7 @@ def _settings_platform(rows: list, start: int):
 # the rows in the place of the row before them, each platform having one of
 # them at most, or the model's conditions showing one (SETTINGS_ROW_WHEN):
 # Window Size in Resolution's, Android's anti-aliasing in the desktop's
-SETTINGS_SAME_PLACE = {"window_size", "anti_aliasing_android", "temporal_aa_dlss", "temporal_aa_metalfx", "temporal_aa_dlss_get",
+SETTINGS_SAME_PLACE = {"window_size", "render_resolution_metalfx", "anti_aliasing_android", "temporal_aa_dlss", "temporal_aa_metalfx", "temporal_aa_dlss_get",
 "touch_gyro_sensitivity",
                        "touch_gyro_vertical_sensitivity", "touch_gyro_smoothing"}
 # the rows hidden while VR Setup's row is shown (the game in the headset),
@@ -3031,6 +3103,8 @@ SETTINGS_ROW_WHEN = {
     # (Window Size the window's, Resolution fullscreen's and borderless's, in
     # one place; Refresh Rate fullscreen's)
     "resolution": "!mode=windowed", "window_size": "mode=windowed",
+    # (Render Resolution's AUTO where Metal has MetalFX: settings_condition_term's temporal_metalfx)
+    "render_resolution": "!temporal_metalfx", "render_resolution_metalfx": "temporal_metalfx",
     "refresh_rate": "mode=fullscreen+refresh_rates",
     "hud_button_style": "high_res_hud=true",
     # (with vsync on the display paces the frames)
@@ -3062,7 +3136,8 @@ SETTINGS_ROW_WHEN = {
     # (in a game: not those that would drop it or are the main menu's, nor
     # those whose screens are ui.map's or make a profile)
     "online": "!in_game", "allow_upnp": "!in_game", "join_from_clipboard": "!in_game", "auto": "!in_game",
-    "mods": "!in_game", "game_data": "!in_game", "benchmark": "!in_game", "benchmark_pacing": "!in_game",
+    "mods": "!in_game", "game_data": "!in_game", "benchmark": "!in_game", "stress_test": "!in_game", "benchmark_pacing": "!in_game",
+    "benchmark_map": "!in_game", "benchmark_bots": "!in_game", "benchmark_player": "!in_game",
     "name": "profile+!in_game", "color": "profile+!in_game", "profiles": "profile+!in_game",
     "create_profile": "!profile+!in_game",
     **{key: "gyro" for key in ("gyro_aim", "gyro_sensitivity", "gyro_vertical_sensitivity", "gyro_space",
@@ -4049,11 +4124,12 @@ SHIELD_EFFECTS_HELP = [
 PLAYLIST_EDIT = "main_menu/settings_select/multiplayer_setup/playlist_edit"
 OPENCE_EDIT = "main_menu/settings_select/multiplayer_setup/opence_options_edit"
 OPENCE_ROWS = [
-    ("oce_mode", "MODE:", ["NONE", "SWAT", "INFECTION", "GUN GAME"], [
+    ("oce_mode", "MODE:", ["NONE", "SWAT", "INFECTION", "GUN GAME", "ROYALE"], [
         "The game type's own rules.",
         "No shields, and a shot to the head kills. Slayer only.",
         "Humans killed join the zombies, who win when\\nno human is left. Team Slayer only.",
-        "Each kill gives the next weapon; a kill with the\\nlast wins. Free for all Slayer only."]),
+        "Each kill gives the next weapon; a kill with the\\nlast wins. Free for all Slayer only.",
+        "Squads of two, no respawns: the last squad alive\\nwins. Free for all Slayer, GOAT H1 games only."]),
     ("oce_hardcore", "HARDCORE:", ["OFF", "ON"], [
         "The motion sensor and aim assist as the game\\ntype has them.",
         "No motion sensor, no aim assist, and a kill\\nrestores the killer's health and shields."]),
@@ -4076,6 +4152,13 @@ OPENCE_ROWS = [
     ("gg_melee", "MELEE DEMOTES:", ["OFF", "ON"], [
         "A melee kill takes nothing from the victim.",
         "A melee kill takes the victim back a weapon."]),
+    ("br_bleed", "BLEED OUT:", ["10 SECONDS", "20 SECONDS", "30 SECONDS", "45 SECONDS", "60 SECONDS"],
+     ["How long a downed player crawls before they are\\nout, unless their squadmate revives them."] * 5),
+    ("br_revive", "REVIVE TIME:", ["1 SECOND", "2 SECONDS", "3 SECONDS", "5 SECONDS"],
+     ["How long a squadmate holds Action beside a\\ndowned player to revive them."] * 4),
+    ("br_gulag", "RECLAIMER:", ["OFF", "ON"], [
+        "A player who dies is out.",
+        "A player who dies fights a 1v1 in the Reclaimer,\\nonce, to come back."]),
 ]
 OPENCE_ITEM = f"{PLAYLIST_EDIT}/playlist_edit_opence_item"
 # the game's name, as players read it (#1031), and the editor's row and
@@ -5171,7 +5254,8 @@ SETUP_NODE_WHEN = {
     # (OPENCE OPTIONS: Infection's rows and Gun Game's, by MODE)
     f"{OPENCE_EDIT}/opence_screen": {
         f"{OPENCE_EDIT}/op_{key}": f"oce_mode={OPENCE_ROWS[0][2].index(mode)}"
-        for key, _, _, _ in OPENCE_ROWS for prefix, mode in (("inf_", "INFECTION"), ("gg_", "GUN GAME"))
+        for key, _, _, _ in OPENCE_ROWS
+        for prefix, mode in (("inf_", "INFECTION"), ("gg_", "GUN GAME"), ("br_", "ROYALE"))
         if key.startswith(prefix)
     },
 }

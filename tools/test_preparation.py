@@ -297,6 +297,8 @@ static int consumed, checkpointed;
 static void xgpu_backend_consume(void) { consumed++; }
 /* (the settings a draw is journaled under alike: none here) */
 static void journal_settings_blind(unsigned long words[3]) { words[0] = words[1] = words[2] = 0; }
+/* (a played record's bitmaps read ahead, kept at a checkpoint: none here) */
+static void journal_prefetch_hold(void) {}
 static void checkpoint(void *const *textures)
 {
     assert(consumed == checkpointed + 1);
@@ -401,10 +403,13 @@ typedef uintptr_t VkPipeline;
 typedef int VkResult;
 #define VK_NULL_HANDLE 0
 #define PIPELINE_BUCKETS 8
+#define PIPELINES_RECENT 8
 struct xgpu_vulkan_pipeline_description { uintptr_t value; };
 ''' + entries + r'''
 static struct {
     struct pipeline_entry *pipelines[PIPELINE_BUCKETS];
+    struct pipeline_entry *pipelines_recent[PIPELINES_RECENT];
+    uint32_t pipelines_recent_next;
     uint64_t pipeline_count, pipelines_made;
     struct { unsigned pipelines_made; double pipeline_seconds; } statistics;
 } vk;
@@ -438,6 +443,7 @@ static void host_logf(int level, const char *format, ...)
 {
     (void)level; (void)format;
 }
+static void pipeline_compiler_thread_lower(void) {}
 ''' + code + r'''
 static VkPipeline pipeline_build(const struct xgpu_vulkan_pipeline_description *description,
     VkResult *result, double *elapsed)

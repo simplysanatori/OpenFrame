@@ -133,6 +133,7 @@ void object_bounds_cache_invalidate(void);
 /* port: port/linux/game/determinism_log.c */
 void determinism_log_game_state_allocation(char const *name, void const *address, long size);
 #include "demo.h" /* port: port/linux/game/demo.c */
+#include "../../port/linux/src/saved_game_writer.h" /* port: a co-op host's saved game's copy */
 
 /* port: riding taken from the settings after every load (bipeds.c) */
 void bipeds_riding_latch(void);
@@ -171,6 +172,8 @@ static void game_state_allocation_record(
 	long size,
 	boolean gpu);
 static void game_state_set_revert_time(
+	void);
+static void game_state_coop_saved(
 	void);
 
 /* ---------- globals */
@@ -289,6 +292,11 @@ static void game_state_port_rewritten(
 	void)
 {
 	effects_port_game_state_rewritten();
+	/* port: the slots of the objects the sub-steps walk (objects.c) */
+	objects_port_game_state_rewritten();
+	/* port: what the renderer keeps of the decals for drawing them
+	(rasterizer_xbox_decals.c) */
+	rasterizer_decals_port_game_state_rewritten();
 
 	return;
 }
@@ -325,11 +333,15 @@ game_state_check_data_arrays' report */
 static char const *game_state_last_event = "startup";
 static long game_state_last_event_time = NONE;
 
+/* port: the campaign bot's log of the checkpoints (port/linux/game/bots.c) */
+void bots_campaign_note_event(char const *event);
+
 static void game_state_note_event(
 	char const *event)
 {
 	game_state_last_event = event;
 	game_state_last_event_time = game_time_initialized() ? game_time_get() : NONE;
+	bots_campaign_note_event(event);
 }
 
 static void game_state_data_arrays_new_map(void);
@@ -389,7 +401,11 @@ void game_state_save(
 	game_state_globals.saved_game_valid = (game_state_write_to_file()!=FALSE);
 	/* port: never associate new players with an older or failed save. */
 	if (game_state_globals.saved_game_valid)
+	{
 		network_coop_checkpoint_saved();
+		/* port: and a co-op host's checkpoint its own saved game */
+		game_state_coop_saved();
+	}
 	main_start_time();
 	game_state_note_event("checkpoint saved");
 
@@ -420,6 +436,18 @@ void game_state_port_restamp_revert_time(
 	void)
 {
 	game_state_globals.revert_time = game_time_get();
+}
+
+/* port: the revert's stamp, kept outside the game state and read by the
+ticks (the scripts' game_reverted: a skippable cutscene's cinematic_skip_start
+plays it where its save was not reverted to), for a demo
+(port/linux/game/demo.c's G records): a playback has the recording's, not
+what its own loads of the recording's whole game states stamp */
+void *game_state_port_demo_state(
+	long *size)
+{
+	*size = (long)sizeof(game_state_globals.revert_time);
+	return &game_state_globals.revert_time;
 }
 
 void game_state_revert(
@@ -1270,6 +1298,150 @@ void game_state_load_core(
 	}
 
 	return;
+}
+
+/* port: a network co-op host's own saved game. Its checkpoints are written
+to the checkpoint's file as any game's, and the same image to coopsave.bin
+in player 1's profile, beside the solo savegame.bin, which co-op never
+writes or reads: a solo game and a co-op one never take each other's place.
+What its ticks keep outside the game state is rebuilt as it loads
+(network_coop.c's network_coop_game_started), but for the extra vehicles'
+home table, kept beside it in coophomes.bin with the tick it was saved at
+(coop_vehicles.c) */
+#define COOP_SAVED_GAME_NAME "coopsave.bin"
+#define COOP_SAVED_HOMES_NAME "coophomes.bin"
+
+/* the file, for this machine's game: FALSE if it is no network co-op host
+with a profile (a client, a dedicated server, a demo's playback) */
+static boolean game_state_coop_file(
+	char *path,
+	char const *name)
+{
+	if (game_connection() != _game_connection_network_server || !network_coop_active() || demo_playing())
+		return FALSE;
+	return game_state_port_coop_storage_file(path, name);
+}
+
+/* a co-op host's checkpoint just written (game_state_save): the extra
+vehicles' table at once, a small file; the image on the checkpoint's writer
+thread after its own file (saved_game_writer_copy) */
+static void game_state_coop_saved(
+	void)
+{
+	static byte homes[64 * 1024];
+	char path[256];
+	long size;
+
+	if (!game_state_coop_file(path, COOP_SAVED_HOMES_NAME))
+		return;
+	size = coop_vehicles_saved_homes(homes, (long)sizeof(homes), global_scenario_get());
+	if (!size || !game_state_port_file_write(path, homes, size))
+		error(_error_silent, "co-op: the saved game's vehicle homes could not be written");
+	if (game_state_coop_file(path, COOP_SAVED_GAME_NAME))
+	{
+		saved_game_writer_copy(path);
+		error(_error_silent, "co-op: the checkpoint at tick %ld is the host's saved game too", game_time_get());
+	}
+}
+
+/* where the header is in the game state, and so in an image of it */
+static long game_state_coop_header_offset(
+	void)
+{
+	return (long)((byte *)game_state_globals.header - (byte *)game_state_globals.base_address);
+}
+
+/* a co-op saved game's header, from its image, its strings ended in it;
+NULL if the file (size) is not an image of this build's size, or what was
+read of it (read) holds no header */
+static struct game_state_header *game_state_coop_header(
+	void *image,
+	long size,
+	long read)
+{
+	long offset = game_state_coop_header_offset();
+	struct game_state_header *header;
+
+	if (!image || (size != game_state_image_size() && size != GAME_STATE_SIZE) || offset < 0 ||
+		read < offset + (long)sizeof(*header))
+	{
+		return NULL;
+	}
+	header = (struct game_state_header *)((byte *)image + offset);
+	header->map_name[NUMBEROF(header->map_name) - 1] = 0;
+	header->build_number[NUMBEROF(header->build_number) - 1] = 0;
+	return header;
+}
+
+boolean game_state_port_coop_saved_game(
+	char *map_name,
+	short *difficulty)
+{
+	long head_size = game_state_coop_header_offset() + (long)sizeof(struct game_state_header);
+	char path[256];
+	long size = 0;
+	void *head;
+	struct game_state_header *header = NULL;
+	boolean found = FALSE;
+
+	map_name[0] = 0;
+	if (!game_state_port_coop_storage_file(path, COOP_SAVED_GAME_NAME))
+		return FALSE;
+	/* (its header alone, read as the screen opens: campaign_levels_read) */
+	head = malloc(head_size);
+	if (head && game_state_port_file_read_head(path, head, head_size, &size))
+		header = game_state_coop_header(head, size, head_size);
+	/* (of this build's layout: another's would be refused as it loads) */
+	if (header && header->allocation_size_checksum == (unsigned long)game_state_globals.allocation_size_checksum)
+	{
+		csstrncpy(map_name, header->map_name, sizeof(header->map_name) - 1);
+		map_name[sizeof(header->map_name) - 1] = 0;
+		*difficulty = header->difficulty;
+		found = map_name[0] != 0;
+	}
+	free(head);
+	return found;
+}
+
+boolean game_state_port_coop_load(
+	void)
+{
+	char path[256];
+	long size = 0, homes_size = 0;
+	void *image, *homes = NULL;
+	struct game_state_header *header;
+	boolean loaded;
+
+	if (!game_state_coop_file(path, COOP_SAVED_GAME_NAME))
+		return FALSE;
+	image = game_state_port_file_read(path, &size);
+	header = game_state_coop_header(image, size, size);
+	if (!header || !game_state_header_valid(header, FALSE))
+	{
+		error(_error_silent, "co-op: the host's saved game is not taken (%s)",
+			image ? "not of this map or build" : "there is none");
+		free(image);
+		return FALSE;
+	}
+	if (header->difficulty != game_difficulty_level_get())
+	{
+		error(_error_silent, "co-op: the host's saved game is not taken: it is of difficulty %d, this game of %d",
+			header->difficulty, game_difficulty_level_get());
+		free(image);
+		return FALSE;
+	}
+	if (game_state_coop_file(path, COOP_SAVED_HOMES_NAME))
+		homes = game_state_port_file_read(path, &homes_size);
+	game_state_note_event("co-op saved game loaded");
+	game_state_call_before_load_procs();
+	/* (the vehicles' homes, which the load's after_load takes if they are
+	of its tick) */
+	coop_vehicles_saved_homes_load(homes, homes_size, global_scenario_get());
+	loaded = game_state_image_accept(image, size);
+	game_state_call_after_load_procs();
+	free(homes);
+	free(image);
+	return loaded;
 }
 
 void game_state_initialize(

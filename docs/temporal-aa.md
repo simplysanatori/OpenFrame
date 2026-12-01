@@ -1,6 +1,6 @@
 # Temporal AA groundwork: motion and jitter
 
-`display.temporal_aa` picks a temporal technique: `"off"` (the default), `"fsr"`, `"dlss"` or `"metalfx"`. It works at
+`display.temporal_aa` picks a temporal technique: `"off"` (the default; `"metalfx"` on a Mac, iPhone or iPad whose GPU has MetalFX's temporal scaler: Apple silicon, an A14 or later; an Intel Mac's GPU without it, or a device with the spatial scaler alone, stays off), `"fsr"`, `"dlss"` or `"metalfx"`. It works at
 any render scale, the native one included. Milestone 1 (this) makes what every technique reads: each window's
 per-pixel motion and a sub-pixel jitter. No SDK is drawn yet. With `"off"` nothing here runs: the frames, passes and
 uploads are as before.
@@ -73,8 +73,8 @@ renderer has it: Settings > Video > Frame Rate & Sync > Upscaler (`xgpu_backend_
   light too: the accumulation's sharpening build leaves the output to RCAS, which reads this frame's upscaled colour.
   0 dispatches neither (the frame as without it). MetalFX's output goes through the same RCAS, ported to MSL
   (`xgpu_metal_temporal.m`), in place of its copy into the back buffer; 0 is the plain copy. DLSS ignores it.
-- **Phones (#1228).** `display.temporal_aa` `"fsr"` on Android or `"metalfx"` on iOS (off by default; the
-  Upscaler row on both). With it the host draws the screen's pixels (the swapchain or drawable at full size) and gives the game the
+- **Phones (#1228).** `display.temporal_aa` `"fsr"` on Android or `"metalfx"` on iOS (FSR off by default, MetalFX on where the GPU has
+  its temporal scaler; the Upscaler row on both). With it the host draws the screen's pixels (the swapchain or drawable at full size) and gives the game the
   render scale (`HALO_UPSCALE_RENDER_SCALE`): the 3D view is drawn at it and upscaled, with the LOD bias, as on a
   computer. Otherwise the host draws the render scale and the system stretches it, as before. The host chooses at
   the start; a change in the game takes full effect at the next one. An iPhone whose GPU has MetalFX's spatial
@@ -141,9 +141,13 @@ The game's packages hold none of NVIDIA's files (`tools/dlss_addon.py check-pack
   panel. NVIDIA's logo is not shown: its marks' use needs NVIDIA's approval of a sample.
 - **Tests.** `HALO_DLSS_ADDON_URL` (a folder's address, `http://127.0.0.1:<port>/` allowed) serves the pinned files in
   place of the release; `HALO_DLSS_ADDON_FOLDER` is another add-ons' folder.
-- **The release workflow must** (not done; CI is off): build with `--dlss` on Linux and Windows, `ninja dlss_addon`,
-  upload each `build/dlss-addon/openh1-dlss-*` file to the release, `tools/dlss_addon.py pin --tag <the release's tag>`
-  with both manifests, and only then build the game's packages, so that they pin the uploaded bytes.
+- **The release workflow** (`.github/workflows/build.yml`, a release run's alone): `dlss-addon-linux` and
+  `dlss-addon-windows` build with `--dlss` and `ninja dlss_addon`; `dlss-pin` runs `tools/dlss_addon.py pin --tag
+  build-<N>` (the changes job's number, the release's tag) with both manifests; `linux-x86_64` and `windows` wait for
+  it and build the game with that pin; the release job checks the packages hold none of NVIDIA's files, then publishes
+  each `openh1-dlss-*` file beside them, the very bytes pinned. Other runs build none of it and keep the committed pin.
+  DLSS never holds a release back: a platform whose add-on fails is left out of the pin, and with no pin the game keeps
+  the committed one and the release publishes no add-on.
 
 ## Milestone 4: Metal's motion and `"metalfx"` (macOS, iOS)
 
