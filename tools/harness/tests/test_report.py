@@ -125,7 +125,10 @@ def markers(source):
 
 def generated(fault=None):
     source = read("port/linux/src/report.c")
-    issues = re.search(r"^#define REPORT_ISSUES .*$", source, re.M).group(0)
+    # (OpenFrame: report.c defines the issues' address and the game's name twice, for OPENFRAME and not;
+    # the harness builds without OPENFRAME, so the last of each)
+    issues = re.findall(r"^#define REPORT_ISSUES .*$", source, re.M)[-1] + "\n" + \
+        re.findall(r"^#define REPORT_GAME_NAME .*$", source, re.M)[-1]
     defines = "\n".join(re.search(r"^#define " + name + r" .*$", source, re.M).group(0) for name in
                         ("REPORT_CRASH_LINES", "REPORT_CRASH_LOG_LINES", "REPORT_CRASH_LINE_MOST",
                          "REPORT_CRASH_LOG_HEADING"))

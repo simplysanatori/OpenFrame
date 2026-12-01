@@ -89,7 +89,7 @@ OpenH1's, and name it) */
 #define REPORT_GAME_NAME "OpenFrame"
 #else
 #define REPORT_ISSUES "https://github.com/OpenH1/goath1/issues/new"
-#define REPORT_GAME_NAME "OpenH1"
+#define REPORT_GAME_NAME "GOAT H1"
 #endif
 
 #include "platform.h"
