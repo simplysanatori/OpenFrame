@@ -65,6 +65,21 @@ struct xgpu_vulkan_image *xgpu_vulkan_textures_header(uint32_t header)
 	return NULL;
 }
 
+/* the light transport's mode (xgpu_vulkan_lt.c), which the ray-traced
+scene's objects' opacity follows: off here */
+int xgpu_vulkan_lt_mode(void)
+{
+	return 0;
+}
+
+/* the light transport's kernels (xgpu_vulkan_lt.c), the opacity
+micromaps' among them: none here */
+VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
+{
+	(void)source;
+	return VK_NULL_HANDLE;
+}
+
 /* the ray-traced scene's skinning's shader (xgpu_vulkan_stream.c): none
 here, no skinned object traced */
 int xgpu_vulkan_rt_skin_shader(uint32_t **words, uint32_t *count)

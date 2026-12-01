@@ -106,14 +106,15 @@ GRID, GRID_COPY) */
 RESTIR): with BOUNCE each pixel's reservoir (its new sample and its
 history), with COMBINE the spatial reuse and the pixel's estimate */
 #define INDIRECT_RESTIR 32
-#define INDIRECT_TREE_CODES 0u
-#define INDIRECT_TREE_SORT 1u
-#define INDIRECT_TREE_BUILD 2u
+#define INDIRECT_TREE_HEAD 0u
 #define INDIRECT_TREE_LEAVES 3u
-#define INDIRECT_TREE_REFIT 4u
 #define INDIRECT_TREE_MATERIALS 5u
 /* (a visibility test's rays: lt/light_tree.glsl's TREE_RAYS) */
 #define INDIRECT_TREE_RAYS 6u
+/* (the leaves' power table: its scan's steps and its guide, lt/light_tree.glsl's
+TREE_SCAN and TREE_GUIDE) */
+#define INDIRECT_TREE_SCAN 7u
+#define INDIRECT_TREE_GUIDE 8u
 /* (the tree's header's words, a node's, the draws' texels a row:
 lt/light_tree.glsl's TREE_HEADER, TREE_NODE_WORDS, TREE_WIDTH) */
 #define INDIRECT_TREE_HEADER 64u
@@ -862,7 +863,7 @@ static void indirect_light_tree(const struct xgpu_vulkan_lt_indirect_frame *fram
 	const float parameters[4][4])
 {
 	struct xgpu_vulkan_capabilities capabilities;
-	uint32_t list, count, generation, padded = 1, half = 0, k, j, index;
+	uint32_t list, count, generation, padded = 1, k, index;
 	uint64_t bytes;
 
 	xgpu_vulkan_capabilities(&capabilities);
@@ -872,9 +873,10 @@ static void indirect_light_tree(const struct xgpu_vulkan_lt_indirect_frame *fram
 	while (padded < count)
 		padded *= 2;
 	/* (the header, the codes' halves, the nodes, the material table, the
-	map from the list's emitters to their leaves) */
+	map from the list's emitters to their leaves, then the power table: its
+	sums' two halves and its guide, 16-byte aligned) */
 	bytes = ((uint64_t)INDIRECT_TREE_HEADER + 4u * (uint64_t)padded + INDIRECT_TREE_NODE_WORDS * 2u * (uint64_t)count +
-		XGPU_WORLD_RT_MATERIALS + count) * 4u;
+		XGPU_WORLD_RT_MATERIALS + count + 3u + 3u * (uint64_t)padded) * 4u;
 	if (!xgpu_vulkan_rt_light_tree(bytes))
 		return;
 	for (index = 0; index < 2; index++)
@@ -884,30 +886,26 @@ static void indirect_light_tree(const struct xgpu_vulkan_lt_indirect_frame *fram
 		if (!indirect.tree_targets[index])
 			return;
 	}
-	/* (a new list, kernels or buffer: built again) */
+	/* (a new list, kernels or buffer: its header again; leaf i is the
+	list's emitter i, so nothing is sorted or built) */
 	if (generation != indirect.tree_generation || indirect.tree_kernels != xgpu_vulkan_lt_kernels_generation() ||
 		bytes > indirect.tree_bytes)
 	{
-		indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_CODES, 0, list, padded, 0, padded);
-		for (k = 1; (1u << k) <= padded; k++)
-		{
-			for (j = k; j-- > 0;)
-			{
-				indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_SORT, half, list, padded, j | k << 8, padded);
-				half ^= 1u;
-			}
-		}
-		indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_BUILD, half, list, padded, 0, count > 1 ? count - 1 : 1);
+		indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_HEAD, 0, list, padded, 0, count);
 		indirect.tree_generation = generation;
 		indirect.tree_kernels = xgpu_vulkan_lt_kernels_generation();
 		indirect.tree_bytes = bytes > indirect.tree_bytes ? bytes : indirect.tree_bytes;
-		host_logf(HOST_LOG_INFO, "vulkan: light transport: the light tree built over %u emitters", count);
+		host_logf(HOST_LOG_INFO, "vulkan: light transport: the light table made over %u emitters", count);
 	}
 	/* (each shader's normalization, then the leaves by it: at most a range a material) */
 	indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_MATERIALS, 0, list, padded, 0,
 		count < XGPU_WORLD_RT_MATERIALS ? count : XGPU_WORLD_RT_MATERIALS);
 	indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_LEAVES, 0, list, padded, 0, count);
-	indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_REFIT, 0, list, padded, 0, count);
+	/* (the leaves' power table the samples draw from: the scan's log2 P
+	steps, then the guide) */
+	for (k = 0; (2u << k) <= padded; k++)
+		indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_SCAN, 0, list, padded, k, padded);
+	indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_GUIDE, 0, list, padded, 0, count);
 }
 
 /* the radiance cache's frame (lt/indirect_cache.glsl), before the bounce

@@ -71,13 +71,9 @@
 // the suns' rays a sun where the pixel has no history (a reset, a cut, a disocclusion), so that the first frame's
 // shadow is as good as the later ones' average
 #define SUN_FIRST 12
-// a light this wide (radians: b30's fill, 50 degrees) or wider, and its rays a frame
-#define SUN_WIDE 0.17
-#define SUN_WIDE_RAYS 8
-// ... and a narrow one's (the sun's penumbra: a crown's edge, a structure's)
-#define SUN_NARROW_RAYS 2
-// the visible sky's samples a frame (sky_direct), as a wide fill's rays were
-#define SKY_RAYS SUN_WIDE_RAYS
+// (a pixel's suns and visible sky take one ray each a frame past SUN_FIRST: Ray Reconstruction's input is one
+// independent sample a pixel, which it averages over the pixel's history and neighbours itself; 2 a narrow sun, 8 a
+// wide fill and 8 the sky were 18 rays a pixel, a third of the direct light's time)
 // how far the suns' rays go (world units): past any BSP (a Halo BSP is well under 1 km across), so a dynamic object
 // at any height between a surface and the sun shadows it (a Pelican high overhead)
 #define SUN_REACH 4096.0
@@ -330,6 +326,9 @@ layout(set = 1, binding = 3) uniform usampler2D guides;
 layout(set = 1, binding = 4) uniform sampler2D light_table;
 layout(set = 1, binding = 5) uniform sampler2D reservoirs;
 layout(set = 3, binding = 8) uniform accelerationStructureEXT scene;
+// (its twin, every object triangle a candidate: walked again where a hit was an object left out; xgpu_vulkan_rt.c's
+// rt.candidates)
+layout(set = 3, binding = 15) uniform accelerationStructureEXT scene_candidates;
 layout(set = 4, binding = 0, std430) readonly buffer HitTable
 {
     uint words[];
@@ -504,6 +503,31 @@ vec3 candidate_through(rayQueryEXT q, vec3 d, vec2 cone)
     return pow(max(through, vec3(0.0)), vec3(2.2));
 }
 
+// alpha_passes and candidate_through at once, for a walk that asks both of a candidate: whether it is taken (true:
+// alpha_passes's), and where it is not, through the light it lets through (candidate_through's; 1 where tint is
+// false, or the candidate is transparent and lies past t_past, its map then not read). test false: an alpha-tested
+// candidate's map is not read either (only the light through matters: the walk takes no candidate). Its material
+// read once and its map once, so that one walk inlines one texel read, not one for each question (the driver's
+// registers: a kernel's most is its whole code's)
+bool candidate_taken(rayQueryEXT q, vec3 d, vec2 cone, bool test, bool tint, float t_past, out vec3 through)
+{
+    through = vec3(1.0);
+    if (rayQueryGetIntersectionGeometryIndexEXT(q, false) != 1)
+        return true;
+    uint at = candidate_material(q);
+    bool transparent = (table.words[at + 2u] & MATERIAL_TRANSPARENT) != 0u;
+    if (transparent ? !tint || rayQueryGetIntersectionTEXT(q, false) > t_past : !test)
+        return false;
+    vec4 texel = !transparent || table.words[at + 4u] != 0u ? candidate_texel(q, d, cone, at) : vec4(1.0);
+    if (!transparent)
+        return texel.a > uintBitsToFloat(table.words[at + 3u]);
+    uint word = table.words[at + 15u];
+    vec3 let_through = (word >> TRANSMISSION_MODE_SHIFT) == TRANSMISSION_ALPHA ? vec3(1.0 - texel.a) :
+        unpackUnorm4x8(word).rgb * (255.0 / TRANSMISSION_SCALE) * texel.rgb;
+    through = pow(max(let_through, vec3(0.0)), vec3(2.2));
+    return false;
+}
+
 // whether the segment from origin along d for t_max is clear (the light's wearer, the object it is on and the
 // receiver's own object left out; the structure never), and through the light the transparent surfaces it passes let
 // through (each one's candidate_through: a candidate is reported once, its geometry's no-duplicate flag, and every
@@ -513,29 +537,45 @@ vec3 candidate_through(rayQueryEXT q, vec3 d, vec2 cone)
 // The first surface it is blocked by ends the walk (gl_RayFlagsTerminateOnFirstHitEXT: any one blocks it, which is
 // nearest does not matter, and the transparent ones met before it are 0 all the same). tint false: whether it is
 // clear alone (visible_from's), the transparent surfaces' light not read
+// The objects' opaque geometry stops a ray in the hardware, as the structure's does (xgpu_vulkan_rt.c's
+// rt_instance_of), so the objects left out are left out after the walk: where the hit it ends on is one of theirs,
+// the walk is made again in the scene's twin, whose object triangles are every one a candidate (scene_candidates), each
+// left out or taken as it comes, which is what the walk was before. The first walk is exact where it ends on nothing (it met no opaque
+// surface, so no candidate was skipped but those left out) or on a surface taken (any blocks it).
 float visible_through(vec3 origin, vec3 d, float t_max, int receiver, uint owner, uint carrier, uint mask,
     bool tint, out vec3 through)
 {
-    through = vec3(1.0);
     vec3 unit = normalize(d);
     vec2 cone = vec2(pixel_wide(origin), 0.0);
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, mask, origin, 0.0, d, t_max);
-    while (rayQueryProceedEXT(q))
+    for (uint walk = 0u; walk < 2u; walk++)
     {
-        int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
-        bool taken = candidate == 0 || (uint(candidate) != owner && uint(candidate) != carrier && candidate != receiver);
-        if (!taken)
-            continue;
-        if (alpha_passes(q, unit, cone))
-            rayQueryConfirmIntersectionEXT(q);
-        else if (tint)
-            through *= candidate_through(q, unit, cone);
-    }
-    if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT)
-    {
-        through = vec3(0.0);
-        return 0.0;
+        through = vec3(1.0);
+        if (walk == 0u)
+            rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, mask, origin, 0.0, d, t_max);
+        else
+            rayQueryInitializeEXT(q, scene_candidates, gl_RayFlagsTerminateOnFirstHitEXT, mask, origin, 0.0, d, t_max);
+        while (rayQueryProceedEXT(q))
+        {
+            int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
+            bool taken = candidate == 0 ||
+                (uint(candidate) != owner && uint(candidate) != carrier && candidate != receiver);
+            if (!taken)
+                continue;
+            vec3 let_through;
+            if (candidate_taken(q, unit, cone, true, tint, uintBitsToFloat(0x7f800000u), let_through))
+                rayQueryConfirmIntersectionEXT(q);
+            else
+                through *= let_through;
+        }
+        if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+            break;
+        int hit = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
+        if (walk == 1u || hit == 0 || (uint(hit) != owner && uint(hit) != carrier && hit != receiver))
+        {
+            through = vec3(0.0);
+            return 0.0;
+        }
     }
     // (the weapon's pixel, its ray from the eye: the world shadows it where it shadows the eye, and the weapon and
     // hands shadow it where they stand between its own point and where the ray ends (the light's point, or along the
@@ -1411,9 +1451,7 @@ vec3 sun_real(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, int rays)
         // (none of the cone above the surface's horizon)
         if (dot(n, f) <= -sqrt(max(1.0 - half_cos * half_cos, 0.0)))
             continue;
-        // (a wide light, b30's 50 degree fill, partly hidden (under the far trees' crowns, along a structure's
-        // edge): its seen share over SUN_WIDE_RAYS a frame, its noise there the frame's held p99 otherwise)
-        int n_rays = t5.w > SUN_WIDE ? max(rays, SUN_WIDE_RAYS) : max(rays, SUN_NARROW_RAYS);
+        int n_rays = rays;
         for (int k = 0; k < n_rays; k++)
         {
             vec2 disk = concentric(stratified(pixel, 17.0 + float(s) * 16.0 + float(k)));
@@ -1856,7 +1894,7 @@ void main()
     if ((pass.lights.z & LIGHTS_REAL) != 0)
     {
         bool fresh = (pass.control.w & (RESET | GRADIENT)) == RESET || !reproject(p, n, words.w, q);
-        lit += sky_direct(p, n, shaded, pixel, fresh ? max(SUN_FIRST, SKY_RAYS) : SKY_RAYS);
+        lit += sky_direct(p, n, shaded, pixel, fresh ? SUN_FIRST : 1);
     }
     // (lit live: the objects' own lamps, a Pelican's bay lit by its strips)
     if ((pass.lights.z & LIGHTS_REAL) != 0 && pass.emitter_bases.w > 0)

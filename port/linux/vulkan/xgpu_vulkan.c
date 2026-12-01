@@ -1371,6 +1371,8 @@ static struct
 	/* (the push descriptor extension: the four per-draw textures are pushed rather
 	than kept as descriptor sets (HALO_VULKAN_PUSH_TEXTURES=0: kept sets) */
 	int push_textures;
+	/* (VK_EXT_opacity_micromap enabled with the ray queries: xgpu_vulkan_rt.c) */
+	int micromaps;
 	/* what the next submission's first barrier must still be for, as it was
 	without the numbers: a barrier for the vertex stages that no pass of its
 	submission came after (a buffer's upload; the early commands' end, in a
@@ -7761,12 +7763,12 @@ static VkDescriptorPool descriptor_pool_get(void)
 		info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
 		info.maxSets = SETS_A_POOL;
 		info.poolSizeCount = vk.capabilities.color_read ? (vk.capabilities.pixel_interlock ? 4 : 3) : 2;
-		/* (display.ambient_occlusion "ray_traced"'s scene, in the occlusion's
-		sets, where the device has ray queries) */
+		/* (display.ambient_occlusion "ray_traced"'s scene and its twin, in
+		the occlusion's sets, where the device has ray queries) */
 		if (vk.capabilities.ray_queries)
 		{
 			sizes[info.poolSizeCount].type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-			sizes[info.poolSizeCount].descriptorCount = SETS_A_POOL;
+			sizes[info.poolSizeCount].descriptorCount = SETS_A_POOL * 2u;
 			info.poolSizeCount++;
 		}
 		info.pPoolSizes = sizes;
@@ -7855,6 +7857,11 @@ static VkDescriptorSet input_set(void)
 	return vk.input_set;
 }
 
+/* the occlusion set's bindings (XGPU_VULKAN_SET_OCCLUSION): its twelve
+images and block, and where the device has ray queries the scene and its
+twin, every object triangle a candidate (the last two) */
+#define OCCLUSION_BINDINGS 14
+
 /* display.ambient_occlusion "world"'s set, as a draw that lights by the
 occlusion binds it: the last one, where it is of the same field and
 submission, else one written now */
@@ -7863,9 +7870,9 @@ static VkDescriptorSet occlusion_set(void)
 	VkDescriptorImageInfo field_image, table_image, scenery_image, objects_image, pixels_image, shadows_image, bounce_image;
 	VkDescriptorImageInfo lt_table_image, lt_grid_image, lt_glass_image, lt_sky_image;
 	VkDescriptorBufferInfo block;
-	VkWriteDescriptorSet writes[13];
-	VkWriteDescriptorSetAccelerationStructureKHR scene_write;
-	VkAccelerationStructureKHR scene = VK_NULL_HANDLE;
+	VkWriteDescriptorSet writes[OCCLUSION_BINDINGS];
+	VkWriteDescriptorSetAccelerationStructureKHR scene_write, candidates_write;
+	VkAccelerationStructureKHR scene = VK_NULL_HANDLE, candidates = VK_NULL_HANDLE;
 	struct xgpu_vulkan_image *field = xgpu_vulkan_world_ao_field_image();
 	struct xgpu_vulkan_image *table = xgpu_vulkan_world_ao_table_image();
 	struct xgpu_vulkan_image *scenery = xgpu_vulkan_world_ao_scenery_image();
@@ -7893,7 +7900,8 @@ static VkDescriptorSet occlusion_set(void)
 	if (vk.capabilities.ray_queries)
 	{
 		scene = xgpu_vulkan_rt_scene();
-		if (!scene)
+		candidates = xgpu_vulkan_rt_scene_candidates();
+		if (!scene || !candidates)
 			return VK_NULL_HANDLE;
 	}
 	field->used = vk.serial;
@@ -7983,8 +7991,13 @@ static VkDescriptorSet occlusion_set(void)
 		writes[12].dstBinding = XGPU_VULKAN_BINDING_WORLD_AO_SCENE;
 		writes[12].descriptorCount = 1;
 		writes[12].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+		candidates_write = scene_write;
+		candidates_write.pAccelerationStructures = &candidates;
+		writes[13] = writes[12];
+		writes[13].pNext = &candidates_write;
+		writes[13].dstBinding = XGPU_VULKAN_BINDING_WORLD_AO_SCENE_CANDIDATES;
 	}
-	vkUpdateDescriptorSets(vk.device, scene ? 13 : 12, writes, 0, NULL);
+	vkUpdateDescriptorSets(vk.device, scene ? OCCLUSION_BINDINGS : OCCLUSION_BINDINGS - 2, writes, 0, NULL);
 	return vk.occlusion_set;
 }
 
@@ -13005,6 +13018,12 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		vk.properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU && !getenv("HALO_VULKAN_NO_RAY_QUERIES");
 	VkPhysicalDeviceAccelerationStructureFeaturesKHR available_structures, structures;
 	VkPhysicalDeviceRayQueryFeaturesKHR available_queries, queries;
+	/* (and the alpha-tested triangles' opacity micromaps where the device
+	has them, xgpu_vulkan_rt.c's rt_omm_*; HALO_VULKAN_NO_MICROMAPS as a
+	device without them) */
+	int micromaps = ray_queries && device_has_extension(VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME) &&
+		!getenv("HALO_VULKAN_NO_MICROMAPS");
+	VkPhysicalDeviceOpacityMicromapFeaturesEXT available_micromaps, micromap_features;
 	VkPhysicalDeviceBufferDeviceAddressFeatures addresses;
 	VkPhysicalDeviceDescriptorIndexingFeatures indexing;
 	void **chain;
@@ -13072,6 +13091,13 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		*chain = &available_structures;
 		available_structures.pNext = &available_queries;
 		chain = &available_queries.pNext;
+	}
+	memset(&available_micromaps, 0, sizeof(available_micromaps));
+	available_micromaps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT;
+	if (micromaps)
+	{
+		*chain = &available_micromaps;
+		chain = &available_micromaps.pNext;
 	}
 	memset(&available_id, 0, sizeof(available_id));
 	available_id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR;
@@ -13264,6 +13290,17 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		extensions[extension_count++] = VK_KHR_RAY_QUERY_EXTENSION_NAME;
 		extensions[extension_count++] = VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME;
 		vk.capabilities.ray_queries = 1;
+		vk.micromaps = 0;
+		if (micromaps && available_micromaps.micromap)
+		{
+			memset(&micromap_features, 0, sizeof(micromap_features));
+			micromap_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT;
+			micromap_features.micromap = VK_TRUE;
+			*chain = &micromap_features;
+			chain = &micromap_features.pNext;
+			extensions[extension_count++] = VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME;
+			vk.micromaps = 1;
+		}
 	}
 	/* (display.temporal_aa "dlss": the device's extensions NGX asks for, and
 	buffer addresses, which it uses; nothing of it without its module) */
@@ -13312,10 +13349,15 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	{
 		VkPhysicalDeviceAccelerationStructurePropertiesKHR structure_properties;
 		VkPhysicalDeviceProperties2 properties;
+		VkPhysicalDeviceOpacityMicromapPropertiesEXT micromap_properties;
 		struct xgpu_vulkan_rt_device device;
 
 		memset(&structure_properties, 0, sizeof(structure_properties));
 		structure_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR;
+		memset(&micromap_properties, 0, sizeof(micromap_properties));
+		micromap_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_PROPERTIES_EXT;
+		if (vk.micromaps)
+			structure_properties.pNext = &micromap_properties;
 		memset(&properties, 0, sizeof(properties));
 		properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
 		properties.pNext = &structure_properties;
@@ -13325,6 +13367,8 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		device.get_device_proc_addr = vkGetDeviceProcAddr;
 		device.memory = vk.memory_properties;
 		device.scratch_alignment = structure_properties.minAccelerationStructureScratchOffsetAlignment;
+		device.micromaps = vk.micromaps;
+		device.micromap_levels = micromap_properties.maxOpacity4StateSubdivisionLevel;
 		device.timestamp_period = vk.capabilities.gpu_timestamps ? vk.properties.limits.timestampPeriod : 0.0f;
 		vk.capabilities.ray_queries = xgpu_vulkan_rt_create(&device);
 		/* (the render geometry's budget by the GPU's class: a discrete
@@ -13546,7 +13590,7 @@ debug.vulkan_bar_uploads, on by default; off, neither) */
 
 static int layouts_make(void)
 {
-	VkDescriptorSetLayoutBinding draw[6], textures[13];
+	VkDescriptorSetLayoutBinding draw[6], textures[OCCLUSION_BINDINGS];
 	VkDescriptorSetLayoutCreateInfo info;
 	VkPipelineLayoutCreateInfo layout;
 	VkDescriptorSetLayout sets[5];
@@ -13689,7 +13733,10 @@ static int layouts_make(void)
 		textures[12].descriptorCount = 1;
 		textures[12].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 		textures[12].pImmutableSamplers = NULL;
-		info.bindingCount = 13;
+		/* (and its twin, every object triangle a candidate) */
+		textures[13] = textures[12];
+		textures[13].binding = XGPU_VULKAN_BINDING_WORLD_AO_SCENE_CANDIDATES;
+		info.bindingCount = OCCLUSION_BINDINGS;
 	}
 	info.pBindings = textures;
 	if (!check(vkCreateDescriptorSetLayout(vk.device, &info, NULL, &vk.occlusion_layout), "vkCreateDescriptorSetLayout"))

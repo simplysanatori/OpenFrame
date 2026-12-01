@@ -453,33 +453,46 @@ vec4 di_grid_texel(ivec2 at)
     return best;
 }
 
-// the pixel's cell's groups and weights (the level's light sources')
-float di_cell_w[DI_SLOTS];
-int di_cell_g[DI_SLOTS];
+// the pixel's cell's groups and weights (the level's light sources'): its row in the light table (-1 none) and their
+// sum, the slots themselves read from the table where they are walked (di_cell_slots: two a texel), not kept (kept,
+// DI_SLOTS groups and weights live across the RIS were the kernels' registers and local memory)
+int di_cell_row;
 float di_cell_total;
+#ifdef LT_DI_RESERVOIR
+// (the reservoirs' kernel keeps the cell's texels: its RIS walks the slots once a candidate, DI_CANDIDATES times a
+// kind, and reading them again each walk cost more than keeping them (its pass 6.2 -> 7.4-8.8 ms on the 4090); the
+// kernels that walk them once or twice read them where they walk)
+vec4 di_cell_texels[DI_STATIC_TEXELS];
+#endif
+
+// texel t's two slots of the pixel's cell: their groups and weights (0 an empty slot's)
+void di_cell_slots(int t, out ivec2 g, out vec2 w)
+{
+#ifdef LT_DI_RESERVOIR
+    vec4 e = di_cell_texels[t];
+#else
+    vec4 e = texelFetch(light_table, ivec2(GRID_COLUMN + t, di_cell_row), 0);
+#endif
+    g = ivec2(int(e.x), int(e.z));
+    w = vec2(e.x >= 0.0 ? e.y : 0.0, e.z >= 0.0 ? e.w : 0.0);
+}
 
 void di_cell_read(vec3 p)
 {
     int cell = di_cell(p);
     di_cell_total = 0.0;
+    di_cell_row = cell < 0 ? -1 : pass.di.w + cell;
     if (cell < 0)
-    {
-        for (int k = 0; k < DI_SLOTS; k++)
-        {
-            di_cell_g[k] = -1;
-            di_cell_w[k] = 0.0;
-        }
         return;
-    }
-    int row = pass.di.w + cell;
     for (int t = 0; t < DI_STATIC_TEXELS; t++)
     {
-        vec4 e = texelFetch(light_table, ivec2(GRID_COLUMN + t, row), 0);
-        di_cell_g[2 * t] = int(e.x);
-        di_cell_w[2 * t] = e.x >= 0.0 ? e.y : 0.0;
-        di_cell_g[2 * t + 1] = int(e.z);
-        di_cell_w[2 * t + 1] = e.z >= 0.0 ? e.w : 0.0;
-        di_cell_total += di_cell_w[2 * t] + di_cell_w[2 * t + 1];
+#ifdef LT_DI_RESERVOIR
+        di_cell_texels[t] = texelFetch(light_table, ivec2(GRID_COLUMN + t, di_cell_row), 0);
+#endif
+        ivec2 g;
+        vec2 w;
+        di_cell_slots(t, g, w);
+        di_cell_total += w.x + w.y;
     }
 }
 
@@ -509,8 +522,14 @@ float di_group_chance(int group)
     if (di_cell_total > 0.0)
     {
         float w = 0.0;
-        for (int slot = 0; slot < DI_SLOTS; slot++)
-            w += di_cell_g[slot] == group ? di_cell_w[slot] : 0.0;
+        for (int t = 0; t < DI_STATIC_TEXELS; t++)
+        {
+            ivec2 g;
+            vec2 slot_w;
+            di_cell_slots(t, g, slot_w);
+            w += g.x == group ? slot_w.x : 0.0;
+            w += g.y == group ? slot_w.y : 0.0;
+        }
         chance += (1.0 - global_share) * w / di_cell_total;
     }
     return chance;
@@ -528,10 +547,14 @@ int di_group_pick(float u)
     int last = -1;
     for (int slot = 0; slot < DI_SLOTS; slot++)
     {
-        up_to += di_cell_w[slot];
-        if (di_cell_w[slot] > 0.0)
+        ivec2 g;
+        vec2 w;
+        di_cell_slots(slot / 2, g, w);
+        float slot_w = (slot & 1) == 0 ? w.x : w.y;
+        up_to += slot_w;
+        if (slot_w > 0.0)
         {
-            last = di_cell_g[slot];
+            last = (slot & 1) == 0 ? g.x : g.y;
             if (v < up_to)
                 return last;
         }
@@ -1284,26 +1307,42 @@ DiReservoir di_sample(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ui
 // the main draw's light of kind k at the pixel: its reservoir merged with DI_NEIGHBOURS neighbours' within
 // DI_REACH pixels on a like surface (the old samplers' spatial pass, which the punctual lights' and the level's light
 // sources' reservoirs had: a pick drawn with a small chance at one pixel, a large weight, is shared by its
-// neighbours at their own MIS weights instead of standing alone for the frames its history keeps it). The MIS is the
-// generalized balance heuristic over the reservoirs merged, by their counts M and their targets at their own
-// surfaces (unshadowed); the merged pick shaded with one shadow ray where it is a neighbour's (the pixel's own
+// neighbours at their own MIS weights instead of standing alone for the frames its history keeps it). The MIS is
+// pairwise (below), by the reservoirs' counts M and their targets (unshadowed); the merged pick shaded with one shadow ray where it is a neighbour's (the pixel's own
 // was traced or validated this frame, W 0 where unseen). A neighbour's pick unseen where it was drawn weighs 0 here
 // (visibility reuse, as in the temporal merge)
 #define DI_REACH 12.0
+// (the merge's domains: the pixel's own (j 0) and its neighbours taken, each kept as its pixel alone (x + 65536 y,
+// one word of a uvec4: DI_NEIGHBOURS + 1 at most 4) and read again where it is weighed (di_domain), not kept whole:
+// the domains' points, normals, receivers, heroes and reservoirs as arrays indexed at run time were the kernel's
+// local memory and its most registers; the same texels give the same values)
+#if DI_NEIGHBOURS + 1 > 4
+#error "di_spatial keeps its domains' pixels in a uvec4"
+#endif
+
+// a neighbour's domain at its pixel at (di_spatial's j > 0): its point, normals (the shaded one the geometric where the
+// guides hold none or it faces away), receiver, heroes (kind 1's) and reservoir of kind k
+void di_domain(ivec2 at, int k, int half_width, out vec3 p, out vec3 n, out vec3 shaded, out int receiver,
+    out ivec4 heroes, out DiReservoir r)
+{
+    uvec4 there = texelFetch(inputs, at, 0);
+    n = unfold(unpackSnorm2x16(there.x));
+    shaded = unfold(unpackSnorm2x16(texelFetch(guides, at, 0).x));
+    if (dot(shaded, shaded) < 0.5 || dot(shaded, n) < 0.0)
+        shaded = n;
+    p = di_point(at, there);
+    receiver = int(there.w);
+    heroes = k == 1 ? di_heroes_at(at) : ivec4(-1, 0, -1, 0);
+    r = di_read(texelFetch(reservoirs, at + ivec2(k * half_width, 0), 0));
+}
+
 vec3 di_spatial(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, float distance, int k, int half_width)
 {
     uint h = seed(pixel, 21u + uint(k));
-    vec3 ps[DI_NEIGHBOURS + 1], ns[DI_NEIGHBOURS + 1], ss[DI_NEIGHBOURS + 1];
-    int receivers[DI_NEIGHBOURS + 1];
-    DiReservoir rs[DI_NEIGHBOURS + 1];
     // (each domain's heroes, the dynamic lights': a target there is the light less its heroes')
-    ivec4 hs[DI_NEIGHBOURS + 1];
-    hs[0] = k == 1 ? di_heroes_at(pixel) : ivec4(-1, 0, -1, 0);
-    ps[0] = p;
-    ns[0] = n;
-    ss[0] = shaded;
-    receivers[0] = receiver;
-    rs[0] = di_read(texelFetch(reservoirs, pixel + ivec2(k * half_width, 0), 0));
+    ivec4 own_heroes = k == 1 ? di_heroes_at(pixel) : ivec4(-1, 0, -1, 0);
+    DiReservoir own_r = di_read(texelFetch(reservoirs, pixel + ivec2(k * half_width, 0), 0));
+    uvec4 domains = uvec4(0u);
     int count = 1;
     for (int j = 0; j < DI_NEIGHBOURS; j++)
     {
@@ -1316,54 +1355,104 @@ vec3 di_spatial(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, float di
         if ((there.y & INPUT_PRESENT) == 0u || abs(uintBitsToFloat(there.z) - distance) > 0.1 * distance ||
             dot(there_n, n) < 0.9)
             continue;
-        vec3 there_shaded = unfold(unpackSnorm2x16(texelFetch(guides, at, 0).x));
-        if (dot(there_shaded, there_shaded) < 0.5 || dot(there_shaded, there_n) < 0.0)
-            there_shaded = there_n;
-        ps[count] = di_point(at, there);
-        ns[count] = there_n;
-        ss[count] = there_shaded;
-        receivers[count] = int(there.w);
-        hs[count] = k == 1 ? di_heroes_at(at) : ivec4(-1, 0, -1, 0);
-        rs[count] = di_read(texelFetch(reservoirs, at + ivec2(k * half_width, 0), 0));
+        domains[count] = uint(at.x) + 65536u * uint(at.y);
         count++;
     }
-    float w_sum = 0.0, chosen_target = 0.0;
+    // (pairwise MIS, Bitterli 2022 with confidence weights, as ReSTIR GI's spatial merge (lt/indirect.glsl's gi_pair):
+    // the pixel's own reservoir c against each neighbour i as a pair, c's count split among the pairs (M_c / k), the
+    // pairs weighted lambda_i = (M_i + M_c / k) / (M_c + sum M_j); the same unshadowed targets as before, each pair's
+    // weights summing to 1 at every sample. Its targets O(k) (c's sample here; at each neighbour's surface c's sample,
+    // and the neighbour's own sample there and here), each neighbour's domain read once, all through one
+    // di_target_of (its one copy for the shader compiler, ~/dev/rt2-compile-fix.md); the generalized balance
+    // heuristic took every sample's target at every domain, (k + 1) squared, each domain read again for each)
+    int pairs = count - 1;
+    float m_total = own_r.m;
+    for (int i = 1; i < count; i++)
+        m_total += di_read(texelFetch(reservoirs, ivec2(domains[i] & 65535u, domains[i] >> 16) +
+            ivec2(k * half_width, 0), 0)).m;
+    float m_share = pairs > 0 ? own_r.m / float(pairs) : own_r.m;
+    float c_own = 0.0, m_c = 0.0, w_sum = 0.0, chosen_target = 0.0;
     int chosen = -1;
-    for (int i = 0; i < count; i++)
+    DiReservoir chosen_r = own_r;
+    vec3 pi = p, ni = n, si = shaded;
+    int ri = receiver;
+    ivec4 hi = own_heroes;
+    DiReservoir r = own_r;
+    float there = 0.0, own = 0.0;
+    // (the evaluations in turn, s = 3 i + e: s 0 c's sample here; then each neighbour i's e 0 c's sample at its
+    // surface, e 1 its own sample there, e 2 its own sample here)
+    for (int s = 0; s < 3 * count - 2; s++)
     {
-        if (rs[i].row < 0 || rs[i].w <= 0.0)
-            continue;
-        // (its target at each reservoir's surface, the pixel's own first (j 0: here; none there, the pick skipped):
-        // one di_target_of)
-        float here = 0.0, own = 0.0, all = 0.0;
-        for (int j = 0; j < count; j++)
+        int i = s == 0 ? 0 : (s - 1) / 3 + 1, e = s == 0 ? 2 : (s - 1) % 3;
+        if (s > 0 && e == 0)
+            di_domain(ivec2(domains[i] & 65535u, domains[i] >> 16), k, half_width, pi, ni, si, ri, hi, r);
+        bool from_c = s == 0 || e == 0;
+        if (from_c ? !(own_r.row >= 0 && own_r.w > 0.0) || (s > 0 && !(c_own > 0.0)) :
+            r.row < 0 || r.w <= 0.0 || (e == 2 && !(own > 0.0)))
         {
-            float t = di_target_of(rs[i].row, rs[i].xi, ps[j], ns[j], ss[j], receivers[j], hs[j]);
-            if (j == 0)
-            {
-                here = t;
-                if (here <= 0.0)
-                    break;
-            }
-            all += rs[j].m * t;
-            if (j == i)
-                own = rs[j].m * t;
+            if (s > 0 && e == 0)
+                there = 0.0;
+            if (e == 1)
+                own = 0.0;
+            if (s == 0 || e != 2)
+                continue;
         }
-        if (here <= 0.0)
-            continue;
-        float w = all > 0.0 ? own / all * here * rs[i].w : 0.0;
-        if (w <= 0.0)
-            continue;
-        w_sum += w;
-        if (random(h) * w_sum < w)
+        else
         {
-            chosen = i;
-            chosen_target = here;
+            bool at_i = s > 0 && e < 2;
+            float target = di_target_of(from_c ? own_r.row : r.row, from_c ? own_r.xi : r.xi, at_i ? pi : p,
+                at_i ? ni : n, at_i ? si : shaded, at_i ? ri : receiver, at_i ? hi : own_heroes);
+            if (s == 0)
+            {
+                c_own = target;
+                continue;
+            }
+            if (e == 0)
+                there = target;
+            else if (e == 1)
+                own = target;
+            else
+            {
+                // (the pair done: c's share of it, and its neighbour's sample streamed)
+                float here = target;
+                float lambda = m_total > 0.0 ? (r.m + m_share) / m_total : 0.0;
+                float whole = r.m * own + m_share * here;
+                float w = (whole > 0.0 && here > 0.0 ? lambda * r.m * own / whole : 0.0) * here * r.w;
+                if (w > 0.0)
+                {
+                    w_sum += w;
+                    if (random(h) * w_sum < w)
+                    {
+                        chosen = i;
+                        chosen_target = here;
+                        chosen_r = r;
+                    }
+                }
+            }
+        }
+        if (e == 2 && c_own > 0.0)
+        {
+            float lambda = m_total > 0.0 ? (r.m + m_share) / m_total : 0.0;
+            float whole = r.m * there + m_share * c_own;
+            m_c += whole > 0.0 ? lambda * m_share * c_own / whole : 0.0;
+        }
+    }
+    {
+        float w = (pairs > 0 ? m_c : 1.0) * c_own * own_r.w;
+        if (w > 0.0)
+        {
+            w_sum += w;
+            if (random(h) * w_sum < w)
+            {
+                chosen = 0;
+                chosen_target = c_own;
+                chosen_r = own_r;
+            }
         }
     }
     if (chosen < 0)
         return vec3(0.0);
-    vec3 f = di_light(rs[chosen].row, p, n, shaded, rs[chosen].xi, receiver);
+    vec3 f = di_light(chosen_r.row, p, n, shaded, chosen_r.xi, receiver);
     vec3 seen = chosen > 0 && (pass.control.w & VISIBILITY) != 0 ? di_through() : vec3(1.0);
     return f * seen * (w_sum / chosen_target);
 }
@@ -1455,17 +1544,26 @@ vec3 di_hit_light(vec3 p, vec3 n, vec3 shaded, int receiver, float wide, inout u
 void main()
 {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
+    // (the reservoirs' draws (RESERVOIR) a kernel of their own, e1_di_reservoir.frag (LT_DI_RESERVOIR), the rest
+    // e1_di.frag (xgpu_vulkan_lt.c's di_reservoir_pass): reservoir a constant in each, so neither holds the other's
+    // code (the driver's registers and local memory are a kernel's whole code's most: the reservoirs' draw took the
+    // spatial reuse's and the shading's, ~/dev/rt2-speed-architecture.md)
+#ifdef LT_DI_RESERVOIR
+    const bool reservoir = true;
+#else
+    const bool reservoir = false;
     if ((pass.control.w & DI_GRID) != 0)
     {
         result = di_grid_texel(pixel);
         return;
     }
+#endif
     if ((pass.control.w & GRADIENT) != 0)
         pixel = lt_gradient_pixel_in(pixel, pass.history.y);
     // (the reservoirs' halves: the left the level's light sources', the right the dynamic lights', at the
     // pixel a window's width to the left)
     int half_width = textureSize(inputs, 0).x, kind = 0;
-    if ((pass.control.w & RESERVOIR) != 0 && pixel.x >= half_width)
+    if (reservoir && pixel.x >= half_width)
     {
         kind = pixel.x >= 2 * half_width ? 2 : 1;
         pixel.x -= kind * half_width;
@@ -1491,7 +1589,6 @@ void main()
     // 8 candidates each frame, lit or dark: the specks on lamp-lit ground, worse at 4K's half-resolution lighting)
     bool reuse = (pass.control.w & GRADIENT) == 0;
     ivec2 q;
-    bool reservoir = (pass.control.w & RESERVOIR) != 0;
     if (reservoir)
     {
         // (the third part: the pixel's heroes, kept for its neighbours' spatial merge and the next frame's temporal
@@ -1590,12 +1687,12 @@ void main()
         else if (receiver == 0)
             lit += sun_cmax(n) - sun_share(p, n, pixel, fresh ? SUN_FIRST : 1);
     }
-    // (lit live: the visible sky's direct light, the sky map's, SKY_RAYS samples a frame as a wide fill's rays were,
+    // (lit live: the visible sky's direct light, the sky map's, one sample a frame (a ray a sun's, above),
     // SUN_FIRST where the pixel has no history: lt/e1.frag's sky_direct)
     if ((pass.lights.z & LIGHTS_REAL) != 0)
     {
         bool fresh = (pass.control.w & (RESET | GRADIENT)) == RESET || !reproject(p, n, words.w, q);
-        lit += sky_direct(p, n, shaded, pixel, fresh ? max(SUN_FIRST, SKY_RAYS) : SKY_RAYS);
+        lit += sky_direct(p, n, shaded, pixel, fresh ? SUN_FIRST : 1);
     }
     vec3 mean = vec3(0.0);
     float count = 0.0;
