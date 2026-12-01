@@ -71,12 +71,15 @@ audio.volume sets the master volume (default 1.0); audio.reverb = false
 turns the reverb off, and audio.doppler = false the Doppler shift;
 audio.listening_mode "night" evens the loudness out (night_compress);
 audio.spatial chooses the HRTF or the pan ("auto", "headphones", "speakers");
+audio.hrtf_file fits the HRTF to a SOFA file's measured responses in place of the
+Xbox's (hrtf_load, hrtf_fit);
 audio.resampler chooses the Xbox's low pass ("xbox"), the mixer's sinc one
 ("sinc") or between neighbouring frames ("linear"); audio.enabled = false skips opening a device;
 audio.channels chooses stereo or 5.1; audio.stereo_spread how far apart a
 placed stereo voice's channels are heard (0 to 1)
 (port_config.c). For automated tests, debug.audio_record records the mix to a
-WAV file (its front pair, on 5.1) and debug.audio_log logs the 3D voices' places
+WAV file (every channel in float, before the limiter; or with
+debug.audio_record_format "stereo16" 16-bit stereo as heard) and debug.audio_log logs the 3D voices' places
 and gains (record, voices_log).
 */
 
@@ -84,6 +87,7 @@ and gains (record, voices_log).
 #include "sdl_platform.h"
 #include "port_config.h"
 #include "voice_audio.h"
+#include "hrtf_sofa.h"
 
 #include <SDL3/SDL.h>
 #include <math.h>
@@ -117,8 +121,11 @@ step of the position through its HRTF too) */
 #define RESAMPLER_TABLE_STEPS 256
 #define RESAMPLER_CUTOFF 0.96
 #define RESAMPLER_KAISER_BETA 6.5
-#define RESAMPLER_MAXIMUM_STRETCH 2
-#define RESAMPLER_HISTORY 128
+/* (4: the game's own highest frequency, 4 times the output rate) */
+#define RESAMPLER_MAXIMUM_STRETCH 4
+/* (the frames a low pass narrowed the most reaches, 2 x RESAMPLER_ZERO_CROSSINGS
+x RESAMPLER_MAXIMUM_STRETCH, and the one it is at, rounded up) */
+#define RESAMPLER_HISTORY 256
 /* the Xbox's resampler, which a voice's reverb send goes through
 (send_phases): a low pass of SEND_ZERO_CROSSINGS source frames each side, in
 SEND_TAPS taps (whole vectors: those past it are 0) */
@@ -391,6 +398,11 @@ voices play out in time, as the game expects; the mixer's gain fades to it
 (sound_fade) */
 static volatile BOOL sound_on = TRUE;
 static float sound_gain = 1.0f;
+/* audio.background_volume (0 to 1), and whether the window is in the
+background now (platform_window_background), both read on the game's thread
+(DirectSoundDoWork); the mixer's gain fades to it there (sound_target) */
+static volatile float background_volume = 1.0f;
+static volatile BOOL in_background;
 /* audio.doppler */
 static BOOL doppler_enabled = TRUE;
 /* whether mono 3D voices go through the HRTF: on stereo, audio.spatial;
@@ -1000,6 +1012,16 @@ static const struct
 	  { 0.1f, -0.2f, 0.1f, 0.3f, 0.1f, 0.3f, -0.8f, 0.6f, 1.1f } },
 };
 
+/* the table hrtf_lookup reads: the Xbox's (hrtf_table, hrtf_poles), or with
+audio.hrtf_file one fitted to a SOFA file's measured responses (hrtf_fit,
+hrtf_load) */
+static struct hrtf_direction hrtf_fitted[HRTF_ELEVATIONS][HRTF_AZIMUTHS], hrtf_fitted_poles[2];
+static const struct hrtf_direction (*hrtf_rows)[HRTF_AZIMUTHS] = hrtf_table;
+static const struct hrtf_direction *hrtf_ends = hrtf_poles;
+
+/* the elevations of the table's rows, with the poles below and above */
+static const float hrtf_elevations[HRTF_ELEVATIONS + 2] = { -90.0f, -60.0f, -40.0f, -20.0f, 0.0f, 20.0f, 40.0f, 60.0f, 90.0f };
+
 static struct
 {
 	/* each low pass's b0 (and b2), b1, a1 and a2 (a0 1) */
@@ -1067,7 +1089,7 @@ elevation (-90 to 90), interpolated round, and up and down between its rows
 and the poles */
 static void hrtf_lookup(float azimuth, float elevation, struct hrtf_direction *out)
 {
-	static const float rows[HRTF_ELEVATIONS + 2] = { -90.0f, -60.0f, -40.0f, -20.0f, 0.0f, 20.0f, 40.0f, 60.0f, 90.0f };
+	const float *rows = hrtf_elevations;
 	float column = azimuth / 15.0f, round;
 	struct hrtf_direction at[2];
 	int first, row, side;
@@ -1083,13 +1105,358 @@ static void hrtf_lookup(float azimuth, float elevation, struct hrtf_direction *o
 		int at_row = row + side;
 
 		if (at_row == 0)
-			at[side] = hrtf_poles[0];
+			at[side] = hrtf_ends[0];
 		else if (at_row == HRTF_ELEVATIONS + 1)
-			at[side] = hrtf_poles[1];
+			at[side] = hrtf_ends[1];
 		else
-			hrtf_blend(&hrtf_table[at_row - 1][first], &hrtf_table[at_row - 1][first + 1], round, &at[side]);
+			hrtf_blend(&hrtf_rows[at_row - 1][first], &hrtf_rows[at_row - 1][first + 1], round, &at[side]);
 	}
 	hrtf_blend(&at[0], &at[1], (elevation - rows[row]) / (rows[row + 1] - rows[row]), out);
+}
+
+/* ---------- the HRTF fitted to measured responses (audio.hrtf_file)
+
+With audio.hrtf_file, the table is fitted when the sound starts to a SOFA
+file's measured head-related impulse responses (hrtf_sofa.c reads them;
+hrtf_load), in the same bands and one delay a direction, at the Xbox's
+directions and poles, so the mixer and its cost are the Xbox's table's. For
+each of the table's directions: the measured directions within
+HRTF_FIT_SAME_DEGREES of it on the sphere (great-circle), all alike; if
+none is that near, the HRTF_FIT_NEAREST nearest, weighted by the inverse of
+their distance. A direction measured to the left counts as its mirror to the
+right (its ears swapped). Each ear's level in each band: its response's
+mean power over the band (from 0 Hz, split at hrtf_crossovers, to
+HRTF_FIT_TOP_HERTZ or the file's half rate), the directions' blended as
+power. The delay: the left ear's onset (where its response first reaches
+HRTF_FIT_ONSET of its peak, -20 dB, interpolated), with its Data.Delay,
+after the right's, in output frames (blended as frames), 0 to
+HRTF_FRAMES - 3. Ahead, behind and at the poles the ears are made alike
+(their mean power) and the delay 0, as the Xbox's are, so that a sound
+crossing from right to left does not step. Then every level is moved alike,
+so that a sound ahead is as loud overall (the mean power of both ears'
+bands) as the Xbox's. On 5.1 hrtf_behind is added as to the Xbox's. */
+
+#define HRTF_FIT_NEAREST 3
+#define HRTF_FIT_SAME_DEGREES 0.5
+#define HRTF_FIT_TOP_HERTZ 20000.0
+#define HRTF_FIT_ONSET 0.1
+#define HRTF_FIT_PI 3.14159265358979323846
+
+/* a measured direction's figures: each ear's bands (dB) and the left ear's
+delay after the right (output frames), worked out when first needed */
+struct hrtf_fit_measured
+{
+	BOOL done;
+	double decibels[2][HRTF_BANDS];
+	double delay;
+};
+
+struct hrtf_fit_input
+{
+	unsigned long measurements, samples;
+	double rate;
+	const float *responses;
+	const double *delays;
+	double (*vectors)[3]; /* each measured direction's right, up and ahead */
+	struct hrtf_fit_measured *measured;
+};
+
+static void hrtf_fit_fft(double *re, double *im, unsigned long size)
+{
+	unsigned long i, j = 0, bit, length, k;
+
+	for (i = 1; i < size; i++)
+	{
+		for (bit = size >> 1; j & bit; bit >>= 1)
+			j ^= bit;
+		j ^= bit;
+		if (i < j)
+		{
+			double r = re[i], m = im[i];
+
+			re[i] = re[j];
+			im[i] = im[j];
+			re[j] = r;
+			im[j] = m;
+		}
+	}
+	for (length = 2; length <= size; length <<= 1)
+		for (k = 0; k < length / 2; k++)
+		{
+			double angle = -2.0 * HRTF_FIT_PI * (double)k / (double)length, wr = cos(angle), wi = sin(angle);
+
+			for (i = k; i < size; i += length)
+			{
+				unsigned long other = i + length / 2;
+				double r = re[other] * wr - im[other] * wi, m = re[other] * wi + im[other] * wr;
+
+				re[other] = re[i] - r;
+				im[other] = im[i] - m;
+				re[i] += r;
+				im[i] += m;
+			}
+		}
+}
+
+/* where response first reaches HRTF_FIT_ONSET of its peak (samples) */
+static double hrtf_fit_onset(const float *response, unsigned long samples)
+{
+	double peak = 0.0, threshold;
+	unsigned long n;
+
+	for (n = 0; n < samples; n++)
+		peak = fabs(response[n]) > peak ? fabs(response[n]) : peak;
+	threshold = HRTF_FIT_ONSET * peak;
+	for (n = 0; peak > 0.0 && n < samples; n++)
+		if (fabs(response[n]) >= threshold)
+		{
+			double before = n ? fabs(response[n - 1]) : 0.0, at = fabs(response[n]);
+
+			return n ? (double)(n - 1) + (threshold - before) / (at - before) : 0.0;
+		}
+	return 0.0;
+}
+
+/* measured direction m's figures (input->measured[m]); FALSE if a band
+holds no frequency of its responses (a rate too low) */
+static BOOL hrtf_fit_measure(const struct hrtf_fit_input *input, unsigned long m)
+{
+	struct hrtf_fit_measured *measured = &input->measured[m];
+	unsigned long size = 512, k;
+	double top = input->rate / 2.0 < HRTF_FIT_TOP_HERTZ ? input->rate / 2.0 : HRTF_FIT_TOP_HERTZ, onset[2];
+	double *re, *im;
+	int ear, band;
+
+	if (measured->done)
+		return TRUE;
+	while (size < input->samples)
+		size <<= 1;
+	re = malloc(size * sizeof(double));
+	im = malloc(size * sizeof(double));
+	if (!re || !im)
+	{
+		free(re);
+		free(im);
+		return FALSE;
+	}
+	for (ear = 0; ear < 2; ear++)
+	{
+		const float *response = input->responses + (m * 2 + (unsigned long)ear) * input->samples;
+		double power[HRTF_BANDS] = { 0 };
+		unsigned long bins[HRTF_BANDS] = { 0 };
+
+		for (k = 0; k < size; k++)
+		{
+			re[k] = k < input->samples ? response[k] : 0.0;
+			im[k] = 0.0;
+		}
+		hrtf_fit_fft(re, im, size);
+		for (k = 0; k <= size / 2; k++)
+		{
+			double hertz = (double)k * input->rate / (double)size;
+
+			if (hertz >= top)
+				break;
+			for (band = 0; band < HRTF_BANDS - 1 && hertz >= hrtf_crossovers[band]; band++)
+				;
+			power[band] += re[k] * re[k] + im[k] * im[k];
+			bins[band]++;
+		}
+		for (band = 0; band < HRTF_BANDS; band++)
+		{
+			if (!bins[band])
+			{
+				free(re);
+				free(im);
+				return FALSE;
+			}
+			measured->decibels[ear][band] = 10.0 * log10(power[band] / (double)bins[band] + 1.0e-30);
+		}
+		onset[ear] = input->delays[m * 2 + (unsigned long)ear] + hrtf_fit_onset(response, input->samples);
+	}
+	free(re);
+	free(im);
+	measured->delay = (onset[0] - onset[1]) * OUTPUT_RATE / input->rate;
+	measured->done = TRUE;
+	return TRUE;
+}
+
+/* the dot product of the table's direction target (right, up, ahead) with
+candidate c: measured direction c / 2, mirrored (to the other side, its
+ears swapped) if c is odd */
+static double hrtf_fit_dot(const struct hrtf_fit_input *input, const double *target, unsigned long c)
+{
+	const double *v = input->vectors[c / 2];
+
+	return target[0] * (c & 1 ? -v[0] : v[0]) + target[1] * v[1] + target[2] * v[2];
+}
+
+/* the table's direction target (a unit vector right, up and ahead) fitted
+from the measured ones (out); FALSE if a band is empty */
+static BOOL hrtf_fit_direction(const struct hrtf_fit_input *input, const double *target, struct hrtf_direction *out)
+{
+	double same = cos(HRTF_FIT_SAME_DEGREES * HRTF_FIT_PI / 180.0);
+	double power[2][HRTF_BANDS] = { { 0 } }, delay = 0.0, weights = 0.0, nearest_dot[HRTF_FIT_NEAREST];
+	unsigned long nearest[HRTF_FIT_NEAREST], c, candidates = input->measurements * 2;
+	int found = 0, i, ear, band;
+
+	/* (the nearest few, nearest first) */
+	for (c = 0; c < candidates; c++)
+	{
+		double dot = hrtf_fit_dot(input, target, c);
+
+		if (found == HRTF_FIT_NEAREST && dot <= nearest_dot[HRTF_FIT_NEAREST - 1])
+			continue;
+		i = found < HRTF_FIT_NEAREST ? found++ : HRTF_FIT_NEAREST - 1;
+		for (; i > 0 && nearest_dot[i - 1] < dot; i--)
+		{
+			nearest_dot[i] = nearest_dot[i - 1];
+			nearest[i] = nearest[i - 1];
+		}
+		nearest_dot[i] = dot;
+		nearest[i] = c;
+	}
+	for (c = 0; c < candidates; c++)
+	{
+		double dot = hrtf_fit_dot(input, target, c), weight = 0.0;
+		unsigned long m = c / 2;
+		int mirrored = (int)(c & 1);
+
+		if (nearest_dot[0] >= same)
+			weight = dot >= same ? 1.0 : 0.0;
+		else
+			for (i = 0; i < found; i++)
+				if (nearest[i] == c)
+					weight = 1.0 / acos(dot > -1.0 ? dot : -1.0);
+		if (weight <= 0.0)
+			continue;
+		if (!hrtf_fit_measure(input, m))
+			return FALSE;
+		for (ear = 0; ear < 2; ear++)
+			for (band = 0; band < HRTF_BANDS; band++)
+				power[ear][band] += weight * pow(10.0, input->measured[m].decibels[ear ^ mirrored][band] / 10.0);
+		delay += weight * (mirrored ? -input->measured[m].delay : input->measured[m].delay);
+		weights += weight;
+	}
+	if (weights <= 0.0)
+		return FALSE;
+	for (ear = 0; ear < 2; ear++)
+		for (band = 0; band < HRTF_BANDS; band++)
+			(ear ? out->right : out->left)[band] = (float)(10.0 * log10(power[ear][band] / weights + 1.0e-30));
+	delay /= weights;
+	out->delay = (float)(delay < 0.0 ? 0.0 : delay > HRTF_FRAMES - 3 ? HRTF_FRAMES - 3 : delay);
+	return TRUE;
+}
+
+/* direction's ears alike (their mean power) and no delay */
+static void hrtf_fit_alike(struct hrtf_direction *direction)
+{
+	int band;
+
+	for (band = 0; band < HRTF_BANDS; band++)
+	{
+		double power = 0.5 * (pow(10.0, direction->left[band] / 10.0) + pow(10.0, direction->right[band] / 10.0));
+
+		direction->left[band] = direction->right[band] = (float)(10.0 * log10(power + 1.0e-30));
+	}
+	direction->delay = 0.0f;
+}
+
+/* a direction's overall level (dB): the mean power of both ears' bands */
+static double hrtf_fit_level(const struct hrtf_direction *direction)
+{
+	double power = 0.0;
+	int band;
+
+	for (band = 0; band < HRTF_BANDS; band++)
+		power += pow(10.0, direction->left[band] / 10.0) + pow(10.0, direction->right[band] / 10.0);
+	return 10.0 * log10(power / (2.0 * HRTF_BANDS));
+}
+
+/* the table fitted to measured responses (hrtf_sofa.h's: measurements x 2
+ears x samples at rate; each one's direction, its azimuth counterclockwise
+and elevation in degrees, and each ear's delay in samples), and the mixer
+switched to it (hrtf_rows, hrtf_ends); FALSE, and why, if it cannot be */
+static BOOL hrtf_fit(unsigned long measurements, unsigned long samples, double rate, const float *responses,
+	const double *directions, const double *delays, char *why, size_t why_size)
+{
+	static struct hrtf_direction table[HRTF_ELEVATIONS][HRTF_AZIMUTHS], poles[2];
+	struct hrtf_fit_input input;
+	double offset;
+	unsigned long m;
+	int row, column, band;
+	BOOL fitted = TRUE;
+
+	if (!measurements || samples < 8 || !(rate > 0.0))
+	{
+		snprintf(why, why_size, "it holds no responses");
+		return FALSE;
+	}
+	input.measurements = measurements;
+	input.samples = samples;
+	input.rate = rate;
+	input.responses = responses;
+	input.delays = delays;
+	input.vectors = malloc(measurements * sizeof(*input.vectors));
+	input.measured = calloc(measurements, sizeof(*input.measured));
+	if (!input.vectors || !input.measured)
+	{
+		free(input.vectors);
+		free(input.measured);
+		snprintf(why, why_size, "there is not the memory to fit it");
+		return FALSE;
+	}
+	for (m = 0; m < measurements; m++)
+	{
+		double azimuth = directions[m * 2] * (HRTF_FIT_PI / 180.0), elevation = directions[m * 2 + 1] * (HRTF_FIT_PI / 180.0);
+
+		/* (SOFA's azimuth is to the left) */
+		input.vectors[m][0] = -sin(azimuth) * cos(elevation);
+		input.vectors[m][1] = sin(elevation);
+		input.vectors[m][2] = cos(azimuth) * cos(elevation);
+	}
+	for (row = 0; row < HRTF_ELEVATIONS + 2 && fitted; row++)
+	{
+		BOOL pole = row == 0 || row == HRTF_ELEVATIONS + 1;
+		double elevation = hrtf_elevations[row] * (HRTF_FIT_PI / 180.0);
+
+		for (column = 0; column < (pole ? 1 : HRTF_AZIMUTHS) && fitted; column++)
+		{
+			double azimuth = column * 15.0 * (HRTF_FIT_PI / 180.0);
+			double target[3] = { sin(azimuth) * cos(elevation), sin(elevation), cos(azimuth) * cos(elevation) };
+			struct hrtf_direction *direction = pole ? &poles[row != 0] : &table[row - 1][column];
+
+			fitted = hrtf_fit_direction(&input, target, direction);
+			if (pole || column == 0 || column == HRTF_AZIMUTHS - 1)
+				hrtf_fit_alike(direction);
+		}
+	}
+	free(input.vectors);
+	free(input.measured);
+	if (!fitted)
+	{
+		snprintf(why, why_size, "its responses do not reach every band (a rate of %.0f Hz; at least %.0f)", rate,
+			2.0 * hrtf_crossovers[HRTF_BANDS - 2] + 1000.0);
+		return FALSE;
+	}
+	/* (as loud ahead as the Xbox's) */
+	offset = hrtf_fit_level(&hrtf_table[HRTF_ELEVATIONS / 2][0]) - hrtf_fit_level(&table[HRTF_ELEVATIONS / 2][0]);
+	for (row = 0; row < HRTF_ELEVATIONS + 2; row++)
+		for (column = 0; column < (row < HRTF_ELEVATIONS ? HRTF_AZIMUTHS : 1); column++)
+		{
+			struct hrtf_direction *direction = row < HRTF_ELEVATIONS ? &table[row][column] : &poles[row - HRTF_ELEVATIONS];
+
+			for (band = 0; band < HRTF_BANDS; band++)
+			{
+				direction->left[band] = (float)(direction->left[band] + offset);
+				direction->right[band] = (float)(direction->right[band] + offset);
+			}
+		}
+	memcpy(hrtf_fitted, table, sizeof(hrtf_fitted));
+	memcpy(hrtf_fitted_poles, poles, sizeof(hrtf_fitted_poles));
+	hrtf_rows = (const struct hrtf_direction (*)[HRTF_AZIMUTHS])hrtf_fitted;
+	hrtf_ends = hrtf_fitted_poles;
+	return TRUE;
 }
 
 /* the HRTF's parameters for a sound right, up and ahead of the head, as
@@ -2031,10 +2398,16 @@ static void resampler_reset(struct sdl_stream *stream)
 
 /* how much the low pass is narrowed for a voice taking frames step at a time:
 for one faster than the output rate, to keep what it takes above the output's
-band out (up to RESAMPLER_MAXIMUM_STRETCH times) */
+band out (up to RESAMPLER_MAXIMUM_STRETCH times). The Xbox's and the linear
+resamplers are never narrowed, but the frames taken ahead (and so when a
+packet is finished, and a voice run dry stops) follow it: theirs stays at
+RESAMPLER_UNNARROWED_STRETCH, as it always was */
+#define RESAMPLER_UNNARROWED_STRETCH 2
 static float resampler_scale(double step)
 {
-	return step > 1.0 ? (float)(1.0 / (step < RESAMPLER_MAXIMUM_STRETCH ? step : RESAMPLER_MAXIMUM_STRETCH)) : 1.0f;
+	double most = resampler_mode == RESAMPLER_SINC ? RESAMPLER_MAXIMUM_STRETCH : RESAMPLER_UNNARROWED_STRETCH;
+
+	return step > 1.0 ? (float)(1.0 / (step < most ? step : most)) : 1.0f;
 }
 
 static float packet_sample(const struct voice_packet *packet, unsigned long frame, unsigned long channel,
@@ -3455,18 +3828,32 @@ static struct
 	BOOL initialized;
 } limiter;
 
-/* the sound turned off or on (audio.enabled, Settings > Audio's SOUND) as
-it plays: the output's gain faded to 0 or 1 over SOUND_FADE_FRAMES, with
-no click, and held there; the gain it reached */
-#define SOUND_FADE_FRAMES 480
-static float sound_fade(float *output, unsigned long frames, unsigned long channels, float gain, BOOL on)
+/* the output's gain, the master stage after the limiter: 0 with the sound
+off (audio.enabled, Settings > Audio's SOUND), audio.background_volume's
+while the window is in the background (shown without the focus: another
+window in front of it, or minimized; never in the VR mode, whose headset is
+what is looked at), 1 otherwise. A network game plays on as before: only
+what is heard is scaled */
+static float sound_target(BOOL on, BOOL background, float volume)
 {
-	float target = on ? 1.0f : 0.0f;
+	if (!on)
+		return 0.0f;
+	if (!background)
+		return 1.0f;
+	return volume < 0.0f ? 0.0f : volume > 1.0f ? 1.0f : volume;
+}
+
+/* the output's gain faded to target (sound_target) at a full step's
+SOUND_FADE_FRAMES (10 ms from 1 to 0), with no click, and held there; the
+gain it reached */
+#define SOUND_FADE_FRAMES 480
+static float sound_fade(float *output, unsigned long frames, unsigned long channels, float gain, float target)
+{
 	unsigned long frame, channel;
 
-	if (gain == target)
+	if (gain == target && (target == 0.0f || target == 1.0f))
 	{
-		if (!on)
+		if (target == 0.0f)
 			memset(output, 0, frames * channels * sizeof(float));
 		return gain;
 	}
@@ -3750,92 +4137,280 @@ static void dsound_log_flush(void)
 
 /* ---------- recording
 
-debug.audio_record: the mix as it plays, to a WAV file of 16-bit stereo at
-the output rate, its sizes written again each second, so that a test that
-stops the game mid-run still leaves a whole file. On the mixer's thread (the
-device's or the clock's); opened before either starts (audio_start). */
+debug.audio_record: the mix as it plays, at the output rate, to a WAV file
+whose sizes are written again each second, so that a test that stops the
+game mid-run still leaves a whole file (and at exit). In 32-bit float
+(WAVE_FORMAT_EXTENSIBLE, IEEE float) with every output channel (on 5.1 front
+left, front right, center, LFE, back left, back right) as the mix stands
+before the limiter and the master stage (audio.enabled's fade,
+audio.background_volume): nothing over full scale is cut. With
+debug.audio_record_format "stereo16", as it was: 16-bit stereo (the front
+pair, on 5.1) as heard, after them.
+
+The mixer's thread (the device's or the clock's) never writes the file: each
+mix's frames go to a ring of slots that only it fills and only the
+recording's thread empties (record_thread), with no lock. A mix the ring has
+no room for is counted, and the thread writes as many frames of silence in
+its place, so that the file keeps its time. Opened before the mixer starts
+(audio_start). */
+
+#define RECORD_SLOTS 128 /* 2.7 s of 1024-frame mixes */
+#define RECORD_FLOAT_HEADER 80 /* RIFF, fmt (extensible, 40), fact, data */
+#define RECORD_PCM_HEADER 44
+
+struct record_slot
+{
+	unsigned long frames, channels, dropped_before;
+	float samples[MIX_CHUNK_FRAMES * MAXIMUM_OUTPUT_CHANNELS];
+};
 
 static FILE *record_file;
-static unsigned long record_frames;
+/* (the mixer's thread) the frames recorded (dsound_sdl_recorded_frames),
+and those of mixes the ring had no room for, to go with the next slot */
+static unsigned long record_frames, record_dropped;
+/* whether recording, and after the limiter (stereo16) */
+static BOOL record_on, record_limited;
+static struct record_slot *record_slots;
+static unsigned long record_slots_written, record_slots_read;
+static pthread_t record_worker;
+static int record_stopping;
+/* (the recording's thread) the header's channels (0: none written yet) and
+the frames written */
+static unsigned long record_file_channels, record_file_frames;
 
+static void record_word(unsigned char *at, unsigned long value, int bytes)
+{
+	int index;
+
+	for (index = 0; index < bytes; index++)
+		at[index] = (unsigned char)(value >> (8 * index));
+}
+
+/* (the recording's thread) the header, with the sizes of what is written */
+static void record_header(unsigned char *header)
+{
+	unsigned long channels = record_file_channels, width = record_limited ? 2 : 4;
+	unsigned long bytes = record_file_frames * channels * width;
+	unsigned long size = record_limited ? RECORD_PCM_HEADER : RECORD_FLOAT_HEADER;
+	/* (KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) */
+	static const unsigned char ieee_float[16] =
+	{
+		0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+	};
+
+	memset(header, 0, size);
+	memcpy(header, "RIFF", 4);
+	record_word(header + 4, size - 8 + bytes, 4);
+	memcpy(header + 8, "WAVEfmt ", 8);
+	record_word(header + 16, record_limited ? 16 : 40, 4);
+	record_word(header + 20, record_limited ? 1 : 0xfffe, 2);
+	record_word(header + 22, channels, 2);
+	record_word(header + 24, OUTPUT_RATE, 4);
+	record_word(header + 28, OUTPUT_RATE * channels * width, 4);
+	record_word(header + 32, channels * width, 2);
+	record_word(header + 34, width * 8, 2);
+	if (record_limited)
+	{
+		memcpy(header + 36, "data", 4);
+		record_word(header + 40, bytes, 4);
+		return;
+	}
+	record_word(header + 36, 22, 2);
+	record_word(header + 38, 32, 2);
+	/* (front left and right; on 5.1 center, LFE, back left and right too) */
+	record_word(header + 40, channels == 6 ? 0x3f : 0x3, 4);
+	memcpy(header + 44, ieee_float, 16);
+	memcpy(header + 60, "fact", 4);
+	record_word(header + 64, 4, 4);
+	record_word(header + 68, record_file_frames, 4);
+	memcpy(header + 72, "data", 4);
+	record_word(header + 76, bytes, 4);
+}
+
+/* (the recording's thread) the header written again, with the sizes */
 static void record_sizes(void)
 {
-	unsigned long bytes = record_frames * OUTPUT_CHANNELS * 2;
-	unsigned char size[4];
+	unsigned char header[RECORD_FLOAT_HEADER];
 	long end = ftell(record_file);
 
-	size[0] = (unsigned char)(bytes + 36);
-	size[1] = (unsigned char)((bytes + 36) >> 8);
-	size[2] = (unsigned char)((bytes + 36) >> 16);
-	size[3] = (unsigned char)((bytes + 36) >> 24);
-	fseek(record_file, 4, SEEK_SET);
-	fwrite(size, 1, 4, record_file);
-	size[0] = (unsigned char)bytes;
-	size[1] = (unsigned char)(bytes >> 8);
-	size[2] = (unsigned char)(bytes >> 16);
-	size[3] = (unsigned char)(bytes >> 24);
-	fseek(record_file, 40, SEEK_SET);
-	fwrite(size, 1, 4, record_file);
+	record_header(header);
+	fseek(record_file, 0, SEEK_SET);
+	fwrite(header, 1, record_limited ? RECORD_PCM_HEADER : RECORD_FLOAT_HEADER, record_file);
 	fseek(record_file, end, SEEK_SET);
 	fflush(record_file);
 }
 
+/* (the recording's thread) a slot's frames to the file, after the silence of
+the mixes dropped before it; frames of another count of channels than the
+header's (none so far: the channels are chosen before the first mix) as many
+as both have, the rest silent */
+static void record_write(const struct record_slot *slot)
+{
+	static float samples[MIX_CHUNK_FRAMES * MAXIMUM_OUTPUT_CHANNELS];
+	static short pcm[MIX_CHUNK_FRAMES * 2];
+	unsigned long frame, channel, silent;
+
+	if (!record_file_channels)
+	{
+		unsigned char header[RECORD_FLOAT_HEADER];
+
+		record_file_channels = record_limited ? 2 : slot->channels;
+		record_header(header);
+		fwrite(header, 1, record_limited ? RECORD_PCM_HEADER : RECORD_FLOAT_HEADER, record_file);
+	}
+	if (slot->dropped_before)
+		platform_log("audio: the recording fell behind: %lu frames recorded as silence", slot->dropped_before);
+	memset(samples, 0, sizeof(samples));
+	memset(pcm, 0, sizeof(pcm));
+	for (silent = slot->dropped_before; silent; )
+	{
+		unsigned long frames = silent < MIX_CHUNK_FRAMES ? silent : MIX_CHUNK_FRAMES;
+
+		if (record_limited)
+			fwrite(pcm, sizeof(short), frames * 2, record_file);
+		else
+			fwrite(samples, sizeof(float), frames * record_file_channels, record_file);
+		silent -= frames;
+	}
+	for (frame = 0; frame < slot->frames; frame++)
+	{
+		for (channel = 0; channel < record_file_channels; channel++)
+		{
+			float sample = channel < slot->channels ? slot->samples[frame * slot->channels + channel] : 0.0f;
+
+			if (!record_limited)
+			{
+				samples[frame * record_file_channels + channel] = sample;
+				continue;
+			}
+			/* (on 5.1, the front pair) rounded to the nearest step, at the
+			scale the mixer reads samples at, so that a voice played as it is
+			is recorded as it is; cutting toward zero took half a step off
+			each sample on average */
+			sample *= 32768.0f;
+			pcm[frame * 2 + channel] =
+				(short)lrintf(sample > 32767.0f ? 32767.0f : (sample < -32768.0f ? -32768.0f : sample));
+		}
+	}
+	if (record_limited)
+		fwrite(pcm, sizeof(short), slot->frames * 2, record_file);
+	else
+		fwrite(samples, sizeof(float), slot->frames * record_file_channels, record_file);
+	record_file_frames += slot->dropped_before + slot->frames;
+}
+
+/* the recording's thread: the slots filled, written, every 10 ms; the sizes
+each second of sound, and once stopped (record_close) */
+static void *record_thread(void *unused)
+{
+	unsigned long read = 0, sized = 0;
+	struct timespec wait = { 0, 10000000 };
+
+	(void)unused;
+	for (;;)
+	{
+		int stopping = __atomic_load_n(&record_stopping, __ATOMIC_ACQUIRE);
+
+		while (read != __atomic_load_n(&record_slots_written, __ATOMIC_ACQUIRE))
+		{
+			record_write(&record_slots[read % RECORD_SLOTS]);
+			read++;
+			__atomic_store_n(&record_slots_read, read, __ATOMIC_RELEASE);
+		}
+		if (record_file_frames / OUTPUT_RATE != sized)
+		{
+			sized = record_file_frames / OUTPUT_RATE;
+			record_sizes();
+		}
+		if (stopping)
+			break;
+		nanosleep(&wait, NULL);
+	}
+	if (record_file_channels)
+		record_sizes();
+	return NULL;
+}
+
+/* the recording stopped: what is in the ring written, the sizes, the file
+closed (at exit too, so that a game quit leaves the whole file). The ring is
+kept: at exit the mixer's thread may still be in the middle of a mix */
+static void record_close(void)
+{
+	if (!record_on)
+		return;
+	record_on = FALSE;
+	__atomic_store_n(&record_stopping, 1, __ATOMIC_RELEASE);
+	pthread_join(record_worker, NULL);
+	fclose(record_file);
+	record_file = NULL;
+}
+
 static void record_open(void)
 {
-	static const unsigned char header[44] =
-	{
-		'R', 'I', 'F', 'F', 36, 0, 0, 0, 'W', 'A', 'V', 'E',
-		'f', 'm', 't', ' ', 16, 0, 0, 0, 1, 0, OUTPUT_CHANNELS, 0,
-		OUTPUT_RATE & 0xff, (OUTPUT_RATE >> 8) & 0xff, (OUTPUT_RATE >> 16) & 0xff, 0,
-		(OUTPUT_RATE * OUTPUT_CHANNELS * 2) & 0xff, ((OUTPUT_RATE * OUTPUT_CHANNELS * 2) >> 8) & 0xff,
-		((OUTPUT_RATE * OUTPUT_CHANNELS * 2) >> 16) & 0xff, 0,
-		OUTPUT_CHANNELS * 2, 0, 16, 0,
-		'd', 'a', 't', 'a', 0, 0, 0, 0,
-	};
 	const char *path = config_string("debug.audio_record");
+	const char *format = config_string("debug.audio_record_format");
+	static BOOL closed_at_exit;
 
-	if (!path || !path[0])
+	if (!path || !path[0] || record_on)
 		return;
-	record_file = fopen(path, "wb");
+	record_limited = format && !strcmp(format, "stereo16");
+	if (!record_slots)
+		record_slots = malloc(RECORD_SLOTS * sizeof(*record_slots));
+	record_file = record_slots ? fopen(path, "wb") : NULL;
 	if (!record_file)
 	{
 		platform_log("audio: cannot record to %s", path);
 		return;
 	}
-	fwrite(header, 1, sizeof(header), record_file);
-	fflush(record_file);
-	platform_log("audio: recording to %s", path);
+	record_frames = record_dropped = 0;
+	record_slots_written = record_slots_read = 0;
+	record_file_channels = record_file_frames = 0;
+	record_stopping = 0;
+	if (pthread_create(&record_worker, NULL, record_thread, NULL))
+	{
+		platform_log("audio: cannot record to %s (no thread)", path);
+		fclose(record_file);
+		record_file = NULL;
+		return;
+	}
+	record_on = TRUE;
+	if (!closed_at_exit)
+	{
+		closed_at_exit = TRUE;
+		atexit(record_close);
+	}
+	platform_log("audio: recording to %s (%s)", path,
+		record_limited ? "16-bit stereo, as heard" : "32-bit float, every channel, before the limiter");
 }
 
-static void record(const float *output, unsigned long frames)
+/* (the mixer's thread) frames of output_channels to the ring: limited, the
+mix after the limiter and the master stage, else before them (record_limited
+says which is recorded) */
+static void record(const float *output, unsigned long frames, BOOL limited)
 {
-	short samples[MIX_CHUNK_FRAMES * OUTPUT_CHANNELS];
-	unsigned long index, count = frames * OUTPUT_CHANNELS;
+	unsigned long written;
 
-	if (!record_file)
+	if (!record_on || limited != record_limited)
 		return;
-	if (count > MIX_CHUNK_FRAMES * OUTPUT_CHANNELS)
-		count = MIX_CHUNK_FRAMES * OUTPUT_CHANNELS;
-	for (index = 0; index < count; index++)
+	if (frames > MIX_CHUNK_FRAMES)
+		frames = MIX_CHUNK_FRAMES;
+	written = record_slots_written;
+	if (written - __atomic_load_n(&record_slots_read, __ATOMIC_ACQUIRE) >= RECORD_SLOTS)
 	{
-		/* (on 5.1, the front pair) rounded to the nearest step, at the
-		scale the mixer reads samples at, so that a voice played as it is is
-		recorded as it is; cutting toward zero took half a step off each
-		sample on average */
-		float sample = output[index / OUTPUT_CHANNELS * output_channels + index % OUTPUT_CHANNELS] * 32768.0f;
-
-		samples[index] = (short)lrintf(sample > 32767.0f ? 32767.0f : (sample < -32768.0f ? -32768.0f : sample));
-	}
-	fwrite(samples, sizeof(short), count, record_file);
-	if ((record_frames + frames) / OUTPUT_RATE != record_frames / OUTPUT_RATE)
-	{
-		record_frames += frames;
-		record_sizes();
+		record_dropped += frames;
 	}
 	else
 	{
-		record_frames += frames;
+		struct record_slot *slot = &record_slots[written % RECORD_SLOTS];
+
+		slot->frames = frames;
+		slot->channels = output_channels;
+		slot->dropped_before = record_dropped;
+		record_dropped = 0;
+		memcpy(slot->samples, output, frames * output_channels * sizeof(float));
+		__atomic_store_n(&record_slots_written, written + 1, __ATOMIC_RELEASE);
 	}
+	__atomic_store_n(&record_frames, record_frames + frames, __ATOMIC_RELAXED);
 }
 
 /* ---------- the hand-off
@@ -4306,6 +4881,21 @@ static void mix_buffers(float *output, unsigned long frames)
 	pthread_mutex_unlock(&buffers_lock);
 }
 
+/* the mix's last stages (frames of output_channels): what is below hearing
+out, audio.listening_mode "night", the limiter and the master stage, and
+the recording (debug.audio_record) before or after the last two */
+static void mix_end(float *output, unsigned long frames)
+{
+	subsonic(output, frames);
+	/* (audio.listening_mode "night") */
+	night_compress(output, frames);
+	record(output, frames, FALSE);
+	limit(output, frames);
+	sound_gain = sound_fade(output, frames, output_channels, sound_gain,
+		sound_target(sound_on, in_background, background_volume));
+	record(output, frames, TRUE);
+}
+
 /* a mix of frames into output: the game's side taken over first, waiting
 for it only without a device (wait) */
 static void mix(float *output, unsigned long frames, BOOL wait)
@@ -4395,12 +4985,7 @@ static void mix(float *output, unsigned long frames, BOOL wait)
 	}
 	if (mix_profile_on)
 		mix_part_end(_mix_part_chat, &part_at);
-	subsonic(output, frames);
-	/* (audio.listening_mode "night") */
-	night_compress(output, frames);
-	limit(output, frames);
-	sound_gain = sound_fade(output, frames, output_channels, sound_gain, sound_on);
-	record(output, frames);
+	mix_end(output, frames);
 	if (mix_profile_on)
 		mix_part_end(_mix_part_rest, &part_at);
 	mix_nanoseconds += SDL_GetTicksNS() - started;
@@ -4843,7 +5428,7 @@ void dsound_sdl_frame(double seconds)
 /* the frames of sound recorded so far (debug.audio_record) */
 unsigned long dsound_sdl_recorded_frames(void)
 {
-	return record_frames;
+	return __atomic_load_n(&record_frames, __ATOMIC_RELAXED);
 }
 
 /* audio.channels on Android: stereo; elsewhere what output_channels_choose
@@ -4884,13 +5469,15 @@ heard sooner, but each request must be answered sooner too, or the device
 runs dry (timing). 0, the default: BUFFER_FRAMES_AUTO to start, doubled up
 to BUFFER_FRAMES_AUTO_MOST each time the device runs dry, which the log
 says (timing_check; the sound stops for a moment as the device opens
-again). On Android and iOS 1024: there 512 broke the menus' music up (the
-thread that runs the guest getting too little time). */
-#ifdef HALO_WINDOWS
-#define BUFFER_FRAMES_AUTO 512
-#else
+again). On Windows too: SDL's WASAPI driver rounds a request to the steps
+of the system's audio engine (IAudioClient3's shared mode periods) within
+the driver's smallest and its default, so 256 starts at the device's
+smallest period, or the step nearest 256 (336 frames, 7 ms, on a driver
+that allows less than the engine's 10 ms; 480 on most), where 512, as it
+was, took the default alone; and a dropout grows it to the default. On Android and iOS 1024:
+there 512 broke the menus' music up (the thread that runs the guest
+getting too little time). */
 #define BUFFER_FRAMES_AUTO 256
-#endif
 #define BUFFER_FRAMES_AUTO_MOST 2048
 static long buffer_frames = 1024;
 static BOOL buffer_frames_auto;
@@ -5061,6 +5648,30 @@ static float stereo_spread_read(void)
 	return value > 0.0 ? (value < 1.0 ? (float)value : 1.0f) : 0.0f;
 }
 
+/* audio.hrtf_file: the HRTF fitted to the measured responses of a SOFA
+file (hrtf_sofa.c, hrtf_fit); none, or one that cannot be read or fitted
+(logged once), the Xbox's */
+static void hrtf_load(const char *path)
+{
+	struct hrtf_sofa sofa;
+	char why[192];
+
+	if (!path || !*path)
+		return;
+	if (!hrtf_sofa_read(path, &sofa, why, sizeof(why)))
+	{
+		platform_log("audio: audio.hrtf_file \"%s\" is not read (%s): the Xbox's HRTF instead", path, why);
+		return;
+	}
+	if (!hrtf_fit(sofa.measurements, sofa.samples, sofa.rate, sofa.responses, sofa.directions, sofa.delays, why,
+		sizeof(why)))
+		platform_log("audio: audio.hrtf_file \"%s\" is not fitted (%s): the Xbox's HRTF instead", path, why);
+	else
+		platform_log("audio: the HRTF is fitted to %s (%lu directions measured, %lu samples at %.0f Hz)", path,
+			sofa.measurements, sofa.samples, sofa.rate);
+	hrtf_sofa_free(&sofa);
+}
+
 static void audio_start(void)
 {
 	if (audio_started)
@@ -5072,6 +5683,7 @@ static void audio_start(void)
 	night_enabled = !strcmp(config_string("audio.listening_mode"), "night");
 	stereo_spread = stereo_spread_read();
 	sound_on = config_boolean("audio.enabled");
+	background_volume = (float)config_real("audio.background_volume");
 	sound_gain = sound_on ? 1.0f : 0.0f;
 	mix_profile_initialize();
 	resampler_mode = resampler_mode_read();
@@ -5079,6 +5691,7 @@ static void audio_start(void)
 	resampler_phases_initialize();
 	reverb_initialize();
 	hrtf_initialize();
+	hrtf_load(config_string("audio.hrtf_file"));
 	record_open();
 	paced = frames_clock(NULL);
 	if (paced)
@@ -5459,8 +6072,9 @@ static void voices_log(void)
 		unsigned long dropouts;
 		double silence_ms;
 
-		if (record_file)
-			snprintf(recorded, sizeof(recorded), "; %.2f s recorded", (double)record_frames / OUTPUT_RATE);
+		if (record_on)
+			snprintf(recorded, sizeof(recorded), "; %.2f s recorded",
+				(double)dsound_sdl_recorded_frames() / OUTPUT_RATE);
 		pthread_mutex_lock(&timing_lock);
 		latest_ns = timing.latest_ns;
 		timing.latest_ns = 0;
@@ -5536,8 +6150,8 @@ VOID WINAPI DirectSoundDoWork(void)
 		log_flushed_ns = SDL_GetTicksNS();
 		dsound_log_flush();
 	}
-	/* (audio.volume, audio.reverb, audio.doppler, audio.listening_mode, audio.stereo_spread, audio.enabled
-	and audio.resampler read again when the settings change: on the game's thread, not the mixer's,
+	/* (audio.volume, audio.reverb, audio.doppler, audio.listening_mode, audio.stereo_spread, audio.enabled,
+	audio.background_volume and audio.resampler read again when the settings change: on the game's thread, not the mixer's,
 	whose lock the config's file I/O would hold) */
 	if (volume_read_at != config_changes())
 	{
@@ -5548,6 +6162,7 @@ VOID WINAPI DirectSoundDoWork(void)
 		night_enabled = !strcmp(config_string("audio.listening_mode"), "night");
 		stereo_spread = stereo_spread_read();
 		sound_on = config_boolean("audio.enabled");
+		background_volume = (float)config_real("audio.background_volume");
 		log_voices = config_boolean("debug.audio_log");
 		snprintf(spatial_setting, sizeof(spatial_setting), "%s", config_string("audio.spatial"));
 #ifdef HALO_VR
@@ -5560,6 +6175,10 @@ VOID WINAPI DirectSoundDoWork(void)
 	vr_running = halo_vr_running() != 0;
 	vr_hrtf = hrtf_setting;
 #endif
+	/* (the window in the background: audio.background_volume's gain, which
+	the mixer fades to; in the VR mode the headset is looked at, not the
+	window) */
+	in_background = !vr_running && platform_window_background();
 	/* the HRTF, or the pan (audio.spatial), each frame: the mixer
 	crossfades each voice from one to the other as it changes; what the
 	host says the sound plays on is logged */

@@ -21,6 +21,15 @@ pass is found: they write only where there is an edge. The intermediate
 images are the target's size (the shaders' coordinates are the
 target's).
 
+As SMAA's own design has it, the edges' pass marks its pixels in a
+stencil (emptied with the edges; the edge shader discards a pixel with no
+edge, which then writes neither), and the weights' pass runs only where
+it is marked: elsewhere the shader would write zero over the zero the
+clear left, so the weights are the same, without the searches' cost over
+every pixel. The blend runs over every pixel still: where its weights
+(its own, its right and its lower neighbor's) are zero it writes the
+copy's texel back unchanged.
+
 The present step's turn (xgpu_vulkan_post_rotate) is a pass of the same
 kind: the frame drawn turned by quarter turns into an image of its own, for
 a swapchain made for the display's orientation while the phone is held
@@ -79,8 +88,9 @@ static struct
 	uint32_t width, height;
 	uint8_t format;
 	/* the target's pixels before the pass, and SMAA's edges and blending
-	weights */
-	struct xgpu_vulkan_image *color, *edges, *weights;
+	weights, and the stencil marking the edges' pixels (a stencil alone,
+	XGPU_VULKAN_FORMAT_S8) */
+	struct xgpu_vulkan_image *color, *edges, *weights, *marks;
 	/* SMAA's lookup textures */
 	struct xgpu_vulkan_image *area, *search;
 	/* linear and clamped, as FXAA and SMAA sample */
@@ -97,6 +107,8 @@ static struct
 	struct xgpu_vulkan_image *encoded;
 	/* display.panini's pipelines could not be made (logged once) */
 	int panini_failed;
+	/* the loading screen's sharp frame's pipelines (made at the start) */
+	VkPipeline loading[3];
 } post;
 
 /* ---------- images */
@@ -145,6 +157,15 @@ static struct xgpu_vulkan_image *lookup_texture(const uint32_t *words, uint32_t 
 	return image;
 }
 
+/* SMAA's images let go (FXAA chosen instead) */
+static void smaa_images_release(void)
+{
+	xgpu_vulkan_image_destroy(post.edges);
+	xgpu_vulkan_image_destroy(post.weights);
+	xgpu_vulkan_image_destroy(post.marks);
+	post.edges = post.weights = post.marks = NULL;
+}
+
 /* the passes' images, of the target's size (SMAA's only for SMAA); color
 is the target's format, so that the copy is exact */
 static int images_fit(int smaa, uint8_t format, uint32_t width, uint32_t height)
@@ -154,7 +175,8 @@ static int images_fit(int smaa, uint8_t format, uint32_t width, uint32_t height)
 		xgpu_vulkan_image_destroy(post.color);
 		xgpu_vulkan_image_destroy(post.edges);
 		xgpu_vulkan_image_destroy(post.weights);
-		post.color = post.edges = post.weights = NULL;
+		xgpu_vulkan_image_destroy(post.marks);
+		post.color = post.edges = post.weights = post.marks = NULL;
 		post.width = width;
 		post.height = height;
 		post.format = format;
@@ -166,8 +188,9 @@ static int images_fit(int smaa, uint8_t format, uint32_t width, uint32_t height)
 			width, height);
 		post.weights = image_make(XGPU_VULKAN_FORMAT_BGRA8, XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET,
 			width, height);
+		post.marks = image_make(XGPU_VULKAN_FORMAT_S8, XGPU_VULKAN_USAGE_TARGET, width, height);
 	}
-	return post.color && (!smaa || (post.edges && post.weights));
+	return post.color && (!smaa || (post.edges && post.weights && post.marks));
 }
 
 /* ---------- pipelines */
@@ -221,6 +244,30 @@ static int target_format_drawn(uint8_t format)
 		format == XGPU_VULKAN_FORMAT_RGBA16;
 }
 
+/* the core's comparisons and stencil operations (xgpu_backend.h's
+XGPU_COMPARE_* and XGPU_STENCIL_*: xgpu_vulkan.c compare_op, stencil_op) */
+enum { COMPARE_EQUAL = 2, COMPARE_ALWAYS = 7, STENCIL_REPLACE = 2 };
+
+/* SMAA's edges' pass marks its pixels in the stencil (the shader discards
+a pixel with no edge); the weights' pass runs where they are marked. No
+depth is tested or written */
+static void marks_describe(int program, struct xgpu_vulkan_pipeline_description *description)
+{
+	if (program != XGPU_VULKAN_POST_SMAA_EDGES && program != XGPU_VULKAN_POST_SMAA_WEIGHTS)
+		return;
+	description->depth_format = XGPU_VULKAN_FORMAT_S8;
+	description->stencil_test = 1;
+	description->stencil_read_mask = 0xff;
+	if (program == XGPU_VULKAN_POST_SMAA_EDGES)
+	{
+		description->stencil_function = COMPARE_ALWAYS;
+		description->stencil_pass = STENCIL_REPLACE;
+		description->stencil_write_mask = 0xff;
+	}
+	else
+		description->stencil_function = COMPARE_EQUAL;
+}
+
 int xgpu_vulkan_post_prepare(int smaa, uint8_t format, int preparing)
 {
 	int first = smaa ? XGPU_VULKAN_POST_SMAA_EDGES : XGPU_VULKAN_POST_FXAA;
@@ -252,6 +299,7 @@ int xgpu_vulkan_post_prepare(int smaa, uint8_t format, int preparing)
 		description->color_mask = into_target ? 7 : 15;
 		description->color_format = into_target ? format : XGPU_VULKAN_FORMAT_BGRA8;
 		description->samples = 1;
+		marks_describe(program, description);
 		if (preparing ? !xgpu_vulkan_pipeline_prepare(description) : !xgpu_vulkan_pipeline(description))
 			return prepare_failed(smaa, "pipelines");
 	}
@@ -309,6 +357,9 @@ static void pass_draw_with(int program, struct xgpu_vulkan_image *into, uint32_t
 	struct xgpu_vulkan_image *image0, struct xgpu_vulkan_image *image1, struct xgpu_vulkan_image *image2,
 	const float bounds[4], const float window[4], const float panini[8])
 {
+	/* (SMAA's edges and weights with the stencil of their marks) */
+	struct xgpu_vulkan_image *marks = program == XGPU_VULKAN_POST_SMAA_EDGES ||
+		program == XGPU_VULKAN_POST_SMAA_WEIGHTS ? post.marks : NULL;
 	uint8_t format = xgpu_vulkan_image_description(into)->format;
 	uint32_t into_samples = xgpu_vulkan_image_description(into)->samples;
 	struct xgpu_vulkan_pipeline_description pipeline;
@@ -359,10 +410,11 @@ static void pass_draw_with(int program, struct xgpu_vulkan_image *into, uint32_t
 	dynamic.viewport[2] = dynamic.scissor[2] = rectangle[2] - rectangle[0];
 	dynamic.viewport[3] = dynamic.scissor[3] = rectangle[3] - rectangle[1];
 	dynamic.depth_range[1] = 1.0f;
+	dynamic.stencil_reference = 1;
 	draw.dynamic = &dynamic;
 	draw.topology = XGPU_VULKAN_TOPOLOGY_TRIANGLES;
 	draw.count = 3;
-	xgpu_vulkan_set_target_views(into, NULL, layer, 1);
+	xgpu_vulkan_set_target_views(into, marks, layer, 1);
 	xgpu_vulkan_draw(&draw);
 }
 
@@ -374,8 +426,12 @@ static void pass_draw(int program, struct xgpu_vulkan_image *into, uint32_t laye
 }
 
 /* an intermediate emptied, all of it, so that no edge of another window's
-pass is found: SMAA's passes write only where there is an edge */
-static void intermediate_clear(struct xgpu_vulkan_image *image)
+pass is found: SMAA's passes write only where there is an edge; with the
+edges, the stencil of their marks; with the weights, the marks bound as
+their pass will have them, and kept. The marks' depth (where the device
+has no stencil alone), which nothing reads, cleared with each (so that
+none of it is loaded or kept) */
+static void intermediate_clear(struct xgpu_vulkan_image *image, int marks)
 {
 	static const float transparent[4];
 	int32_t whole[1][4];
@@ -383,9 +439,9 @@ static void intermediate_clear(struct xgpu_vulkan_image *image)
 	whole[0][0] = whole[0][1] = 0;
 	whole[0][2] = (int32_t)post.width;
 	whole[0][3] = (int32_t)post.height;
-	xgpu_vulkan_set_targets(image, NULL, 0);
-	xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS,
-		transparent, 1.0f, 0);
+	xgpu_vulkan_set_targets(image, post.marks, 0);
+	xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS |
+		XGPU_VULKAN_CLEAR_DEPTH | (marks ? XGPU_VULKAN_CLEAR_STENCIL : 0), transparent, 1.0f, 0);
 }
 
 int xgpu_vulkan_post_anti_alias(int smaa, struct xgpu_vulkan_image *target, uint32_t layer, const int32_t corners[4])
@@ -412,6 +468,9 @@ int xgpu_vulkan_post_anti_alias(int smaa, struct xgpu_vulkan_image *target, uint
 	}
 	if (rectangle[2] <= rectangle[0] || rectangle[3] <= rectangle[1])
 		return 1;
+	/* (SMAA's images kept only while SMAA is chosen) */
+	if (!smaa && post.edges)
+		smaa_images_release();
 	if (!images_fit(smaa, description->format, description->width, description->height))
 		return 0;
 
@@ -430,10 +489,10 @@ int xgpu_vulkan_post_anti_alias(int smaa, struct xgpu_vulkan_image *target, uint
 	}
 	else
 	{
-		intermediate_clear(post.edges);
+		intermediate_clear(post.edges, 1);
 		pass_draw(XGPU_VULKAN_POST_SMAA_EDGES, post.edges, 0, rectangle, post.color, NULL, NULL, NULL);
 
-		intermediate_clear(post.weights);
+		intermediate_clear(post.weights, 0);
 		pass_draw(XGPU_VULKAN_POST_SMAA_WEIGHTS, post.weights, 0, rectangle, post.edges, post.area, post.search, NULL);
 
 		pass_draw(XGPU_VULKAN_POST_SMAA_BLEND, target, layer, rectangle, post.color, post.weights, NULL, NULL);
@@ -834,4 +893,94 @@ struct xgpu_vulkan_image *xgpu_vulkan_post_encode(struct xgpu_vulkan_image *imag
 	xgpu_vulkan_set_target_views(post.encoded, NULL, 0, 1);
 	xgpu_vulkan_draw(&draw);
 	return post.encoded;
+}
+
+/* ---------- the loading screen's sharp frame (loading_art.h's "drawn by the GPU")
+
+Its programs draw into BGRA8 images (the loading image, and the frame under
+a caption), the picture's into the still layers' RGBA8 one. Made at the
+start, as the loading screen presents while a map is prepared and may not
+ask for a pipeline. */
+
+static const uint8_t LOADING_FORMATS[3] = { XGPU_VULKAN_FORMAT_BGRA8, XGPU_VULKAN_FORMAT_BGRA8, XGPU_VULKAN_FORMAT_RGBA8 };
+
+static void loading_description(int index, struct xgpu_vulkan_pipeline_description *description)
+{
+	memset(description, 0, sizeof(*description));
+	description->vertex_shader = post.vertex;
+	description->pixel_shader = post.pixel[XGPU_VULKAN_POST_LOADING + index];
+	description->primitive_class = XGPU_VULKAN_CLASS_TRIANGLES;
+	description->color_mask = 15;
+	description->color_format = LOADING_FORMATS[index];
+	description->samples = 1;
+}
+
+int xgpu_vulkan_post_loading_prepare(void)
+{
+	struct xgpu_vulkan_pipeline_description description;
+	int index;
+
+	if (post.loading[0] && post.loading[1] && post.loading[2])
+		return 1;
+	for (index = 0; index < 3; index++)
+	{
+		if (!shaders_make(XGPU_VULKAN_POST_LOADING + index) || !sampler_make())
+			break;
+		loading_description(index, &description);
+		post.loading[index] = xgpu_vulkan_pipeline(&description);
+		if (!post.loading[index])
+			break;
+	}
+	if (index < 3)
+	{
+		host_logf(HOST_LOG_WARN, "vulkan: the loading screen's sharp frame's pipelines cannot be made: "
+			"the processor draws it");
+		return 0;
+	}
+	return 1;
+}
+
+void xgpu_vulkan_post_loading(int program, struct xgpu_vulkan_image *into, const int32_t rectangle[4],
+	struct xgpu_vulkan_image *const images[4], const float uniforms[5][4])
+{
+	struct xgpu_vulkan_pipeline_description description;
+	struct xgpu_vulkan_post_uniforms *block;
+	struct xgpu_vulkan_dynamic_state dynamic;
+	struct xgpu_vulkan_draw draw;
+	int stage, index = program - XGPU_VULKAN_POST_LOADING;
+
+	if (index < 0 || index > 2 || !post.loading[index])
+		return;
+	memset(&draw, 0, sizeof(draw));
+	loading_description(index, &description);
+	draw.pipeline = xgpu_vulkan_pipeline(&description);
+	if (!draw.pipeline)
+		return;
+	for (stage = 0; stage < 4; stage++)
+	{
+		draw.textures[stage].image = images[stage];
+		draw.textures[stage].kind = XGPU_VULKAN_IMAGE_2D;
+		draw.textures[stage].sampler = post.sampler;
+	}
+	block = xgpu_vulkan_upload(UNIFORMS_RANGE, 256, &draw.uniforms);
+	if (!block)
+		return;
+	memset(block, 0, sizeof(*block));
+	memcpy(block->metrics, uniforms[0], sizeof(block->metrics));
+	memcpy(block->bounds, uniforms[1], sizeof(block->bounds));
+	memcpy(block->hdr, uniforms[2], sizeof(block->hdr));
+	memcpy(block->window, uniforms[3], sizeof(block->window));
+	memcpy(block->panini, uniforms[4], sizeof(block->panini));
+	draw.constants = draw.uniforms;
+	memset(&dynamic, 0, sizeof(dynamic));
+	dynamic.viewport[0] = dynamic.scissor[0] = rectangle[0];
+	dynamic.viewport[1] = dynamic.scissor[1] = rectangle[1];
+	dynamic.viewport[2] = dynamic.scissor[2] = rectangle[2] - rectangle[0];
+	dynamic.viewport[3] = dynamic.scissor[3] = rectangle[3] - rectangle[1];
+	dynamic.depth_range[1] = 1.0f;
+	draw.dynamic = &dynamic;
+	draw.topology = XGPU_VULKAN_TOPOLOGY_TRIANGLES;
+	draw.count = 3;
+	xgpu_vulkan_set_target_views(into, NULL, 0, 1);
+	xgpu_vulkan_draw(&draw);
 }

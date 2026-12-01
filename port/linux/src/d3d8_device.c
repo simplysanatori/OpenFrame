@@ -38,12 +38,14 @@ Conventions carried over from the Xbox:
 #include "halo_dynamic_lights.h"
 #include "port_config.h"
 #include "battery_saver.h"
+#include "dynamic_resolution.h"
 #include "menu_pictures.h"
 #include "halo_menus.h"
 #include "report.h"
 #include "bink_import.h"
 #include "halo_linux_source_fixups.h"
 #include "panini_projection.h"
+#include "rt_shadows.h"
 #include "world_ao.h"
 #include "world_cascades.h"
 #include "world_proxies.h"
@@ -95,8 +97,40 @@ static float screen_scale[2] = { 1.0f, 1.0f };
 the scale screen_mode_choose last chose), and how many it was asked for
 (more where the GPU's largest target has too few pixels) */
 static float screen_supersampling = 1.0f, screen_supersampling_asked = 1.0f;
+/* display.render_scale (docs/temporal-aa.md): a window's 3D view drawn at
+its fraction (factor) of the screen's scale, then either upscaled by
+display.temporal_aa's technique (AMD FSR, NVIDIA DLSS, MetalFX) into the
+screen's targets at the display's, where its tone map, panini and HUD are
+drawn (halo_motion_resolve), or, without one, stretched into them after its
+tone map, anti-aliasing and panini, before the HUD (halo_screen_view_end):
+the screen's scale is the 3D view's while it draws (rendering:
+halo_screen_view_begin to the upscale or the stretch), the display's
+(display) otherwise. The HUD and menus are always drawn at the display's. */
+static struct
+{
+	float factor;
+	float display[2];
+	BOOL rendering;
+} temporal = { 1.0f, { 1.0f, 1.0f }, FALSE };
 static long ui_offset;
 #define UI_OFFSET ((long)ui_offset)
+/* display.temporal_aa's technique (port/linux/game/motion_vectors.c: 0
+off, 1 "fsr", 2 "dlss", 3 "metalfx") */
+int motion_vectors_technique(void);
+
+/* whether a window's 3D view is upscaled by the backend: AMD FSR
+(display.temporal_aa "fsr"), NVIDIA DLSS ("dlss") or MetalFX ("metalfx"),
+where the backend has it (Vulkan's; DLSS's where its module and an NVIDIA
+GPU are; MetalFX's Metal's) */
+static BOOL temporal_upscaling(void)
+{
+	int technique = motion_vectors_technique();
+
+	return technique == 1 ? xgpu_backend_capabilities.temporal_upscale :
+		technique == 2 ? xgpu_backend_capabilities.temporal_dlss :
+		technique == 3 ? xgpu_backend_capabilities.temporal_metalfx : FALSE;
+}
+
 /* ---------- anti-aliasing
 
 display.anti_aliasing, off unless it is set: the Xbox drew without any.
@@ -168,23 +202,34 @@ static void anti_aliasing_read(void)
 {
 	/* (read again as the settings change: config_changes) */
 	static unsigned long read_at = (unsigned long)-1;
+	/* (and as display.temporal_aa's FSR comes and goes) */
+	static int read_temporal = -1;
 	unsigned long changes = config_changes();
+	int temporal = temporal_upscaling() != 0;
 	const char *setting;
 	int value;
 
-	if (anti_aliasing_value >= 0 && read_at == changes)
+	if (anti_aliasing_value >= 0 && read_at == changes && read_temporal == temporal)
 		return;
 	read_at = changes;
+	read_temporal = temporal;
 	setting = config_string("display.anti_aliasing");
 	for (value = NUMBER_OF_ANTI_ALIASING_VALUES - 1;
 		value > 0 && strcmp(setting, anti_aliasing_values[value].name);
 		value--)
 	{
 	}
+	/* (display.temporal_aa "fsr" antialiases: no pass, samples or
+	supersampling of this setting's) */
+	if (temporal)
+		value = 0;
 	if (value == anti_aliasing_value)
 		return;
 	anti_aliasing_value = value;
-	if (strcmp(setting, anti_aliasing_values[value].name))
+	if (temporal)
+		platform_log("anti-aliasing: off (display.temporal_aa \"%s\" antialiases)",
+			motion_vectors_technique() == 2 ? "dlss" : motion_vectors_technique() == 3 ? "metalfx" : "fsr");
+	else if (strcmp(setting, anti_aliasing_values[value].name))
 		platform_log("anti-aliasing: \"%s\" is unknown, so off", setting);
 	else
 		platform_log("anti-aliasing: %s", setting);
@@ -248,19 +293,31 @@ static float supersampling_wanted(void)
 
 /* ---------- display.render_scale on a computer
 
-The screen's targets drawn at this fraction of the display's pixels each
-way, 0.25 to 1, which the display blit scales up (on Vulkan sharply:
-xgpu_vulkan.c's present_sharp): a steadier frame rate on a weak graphics
-card, a handheld or a 4K display. The HUD and menus are drawn into the same
-targets, so at it too. 1 (or 0, unset or not a number) draws the display's
-pixels. It multiplies display.supersampling's factor (Settings' RENDER
+Each window's 3D view drawn at this fraction of the display's pixels each
+way, 0.25 to 1 (temporal.factor), then upscaled by display.temporal_aa's
+technique or, off, stretched into the display's targets (on Vulkan sharply,
+as xgpu_vulkan.c's present_sharp scales: halo_screen_view_end): a steadier
+frame rate on a weak graphics card, a handheld or a 4K display. The HUD and
+menus are drawn at the display's pixels whatever it is. 1 (or 0, unset or
+not a number) draws the display's pixels. It multiplies
+display.supersampling's factor (Settings' RENDER
 RESOLUTION sets one or the other: menu_functions.c). Android and iOS draw
-it in their hosts instead (a smaller swapchain or drawable). Read between
-frames (halo_screen_commit). */
+it in their hosts instead (a smaller swapchain or drawable), except where
+display.temporal_aa upscales it: then the host draws the display's pixels
+and the game the render scale (HALO_UPSCALE_RENDER_SCALE). Read between
+frames (halo_screen_commit). display.dynamic_resolution lowers it while the
+GPU cannot keep to the frame rate (render_scale_dynamic: dynamic_resolution.h). */
 
 #define RENDER_SCALE_LEAST 0.25f
 
-static float render_scale_wanted(void)
+#ifdef SUPERSAMPLING
+/* display.dynamic_resolution's scale (dynamic_resolution_update), at most
+the setting's: 1 while it is off */
+static float render_scale_dynamic = 1.0f;
+#endif
+
+/* display.render_scale's fraction, the setting's alone */
+static float render_scale_configured(void)
 {
 #ifdef SUPERSAMPLING
 	static unsigned long read_at = (unsigned long)-1;
@@ -283,9 +340,41 @@ static float render_scale_wanted(void)
 		}
 	}
 	return factor;
+#elif defined(HALO_ANDROID) || defined(HALO_IOS)
+	/* (a phone's host draws the display's pixels where display.temporal_aa
+	upscales, and gives the render scale here, HALO_UPSCALE_RENDER_SCALE:
+	the 3D view drawn at it and upscaled, or, where no upscaler is drawn
+	after all, stretched before the HUD as a computer's is
+	(halo_screen_view_end); otherwise the host draws it, 1) */
+	static float factor = -1.0f;
+
+	if (factor < 0.0f)
+	{
+		const char *value = getenv("HALO_UPSCALE_RENDER_SCALE");
+
+		factor = value ? (float)atof(value) : 1.0f;
+		if (!(factor >= RENDER_SCALE_LEAST && factor <= 1.0f))
+			factor = 1.0f;
+		if (factor < 1.0f)
+			platform_log("render scale: %g, upscaled by the game", factor);
+	}
+	return factor;
 #else
 	return 1.0f;
 #endif
+}
+
+/* the render scale drawn: the setting's, or display.dynamic_resolution's
+where that is lower */
+static float render_scale_wanted(void)
+{
+	float factor = render_scale_configured();
+
+#ifdef SUPERSAMPLING
+	if (render_scale_dynamic < factor)
+		factor = render_scale_dynamic;
+#endif
+	return factor;
 }
 
 /* ---------- the draws' inputs
@@ -320,8 +409,15 @@ struct draw_inputs
 	it (WORLD_AO_SPAN_*: halo_world_ao_span), whatever the setting */
 	int32_t world_span;
 	/* display.soft_particles: the effect's group drawn can be soft
-	(halo_effect_soft), whatever the setting */
+	(halo_effect_soft), whatever the setting: 1, or 2 a first-person
+	weapon's over its own pixels, whose fade is its depth test
+	(xgpu.h's xgpu_effect_untested) */
 	uint32_t soft_group;
+	/* display.temporal_aa: the window's objects drawn into the screen's
+	targets (halo_motion_objects), whatever the setting: in play, their
+	draws into the motion too; a record's playback tells the backend so
+	(journal_motion_span), its variants made as a walk makes them */
+	uint32_t motion_objects;
 	/* the region of its texture each stage samples, as a texture of its own
 	with its border beyond it (d3d8_texture_region: its size and origin, in
 	the texture's coordinates; size 0: the whole texture) */
@@ -408,6 +504,13 @@ void halo_hdr_category(int category)
 	/* (the 3D view's categories: past the clear, before the HUD's) */
 	if (category > 0 && category < 26)
 		inputs.hdr_view = TRUE;
+}
+
+/* (halo_linux_source_fixups.h) the backend's category alone, then the
+game's renderer's again */
+void halo_timing_category(int category)
+{
+	category_send(category >= 0 ? category : inputs.hdr_category);
 }
 
 void halo_hdr_draw_kind(int kind)
@@ -497,7 +600,40 @@ static struct
 	unsigned long rays_owner;
 	/* the draws are a two-sided model shader's cards (halo_world_ao_cards) */
 	BOOL cards;
-} world_ao = { FALSE, FALSE, WORLD_AO_OWNER_NONE, 1.0f, FALSE, FALSE, FALSE, 2.0f, FALSE, FALSE, 0, FALSE };
+	/* the pre-pass begun is the window's own walk of its surfaces, played
+	twice (xgpu_backend_world_ao_walk); once it is ended, whether it is
+	played again (halo_world_ao_prepass_walked) */
+	BOOL walk;
+} world_ao = { FALSE, FALSE, WORLD_AO_OWNER_NONE, 1.0f, FALSE, FALSE, FALSE, 2.0f, FALSE, FALSE, 0, FALSE, FALSE };
+
+/* display.temporal_aa's motion (port/linux/game/motion_vectors.c,
+halo_motion_*): a window's draws jittered (on) by so many of the game's
+units of the screen (x right, y down: the draws' uniforms' viewport offset,
+not the vertex constants' c[-37], so the motion's previous position has it
+too and the difference none), and its objects drawing their motion */
+static struct
+{
+	BOOL on, objects;
+	float jitter[2];
+	/* the upscaler's texture LOD bias, added to the game's for the
+	textures with mip levels that the window's 3D view samples (0 none:
+	draw_lod_bias) */
+	float lod_bias;
+} motion;
+
+/* display.temporal_aa: the upscaler's texture LOD bias at the render
+scale (its fraction of the display's pixels each way), each vendor's: AMD
+FSR's log2 of it less 1 (-1 at the native scale, -1.58 at 0.67), NVIDIA
+DLSS's and Apple MetalFX's log2 of it (0 at the native scale); 0 where the
+window is not upscaled */
+static float temporal_lod_bias(void)
+{
+	float fraction = temporal.factor < 1.0f ? temporal.factor : 1.0f;
+
+	if (!temporal_upscaling() || !(fraction > 0.0f))
+		return 0.0f;
+	return log2f(fraction) - (motion_vectors_technique() == 1 ? 1.0f : 0.0f);
+}
 
 /* the draw takes the world's light where its window is given: one of the
 window's opaque surfaces, not the first-person weapon, not lighting itself
@@ -605,7 +741,7 @@ void halo_world_ao_window(float const field[2][4], float const parameters[2][4],
 	/* (found once a pixel: no more) */
 	if (world_ao.sampled || world_ao.prepass)
 		xgpu_backend_world_ao_prepass(XGPU_WORLD_AO_PREPASS_NONE, 0, NULL);
-	world_ao.sampled = world_ao.prepass = FALSE;
+	world_ao.sampled = world_ao.prepass = world_ao.walk = FALSE;
 	if (count < 0)
 	{
 		xgpu_backend_world_ao_window(NULL);
@@ -844,6 +980,7 @@ static void screen_mode_choose(long *width, float scale[2])
 	*width = 640;
 	scale[0] = scale[1] = 1.0f;
 	screen_supersampling = screen_supersampling_asked = 1.0f;
+	temporal.factor = 1.0f;
 	if (platform_screen_mode(&display_width, &display_height) && display_width > 0 && display_height > 0)
 	{
 		long wanted = (SCREEN_HEIGHT * display_width + display_height / 2) / display_height;
@@ -863,8 +1000,9 @@ static void screen_mode_choose(long *width, float scale[2])
 		display blit scales down (or, below 1, up); not with "original"
 		resolution scaling, which draws the Xbox's 640x480 (and gives no
 		display_width). Each target's pixels are its units times the scale,
-		rounded (render_target_get): 1.5 at 2560x1440 draws 3840x2160, a
-		render scale of 0.5 at 1920x1080 draws 960x540 */
+		rounded (render_target_get): 1.5 at 2560x1440 draws 3840x2160. The
+		render scale is the 3D view's alone (temporal): 0.5 at 1920x1080
+		draws the view at 960x540, the HUD and menus at 1920x1080 */
 		if (xgpu_backend_capabilities.largest_target > 0)
 		{
 			float factor = supersampling_wanted();
@@ -872,7 +1010,7 @@ static void screen_mode_choose(long *width, float scale[2])
 
 			if (factor < panini)
 				factor = panini;
-			factor *= render_scale_wanted();
+			temporal.factor = render_scale_wanted();
 			screen_supersampling_asked = factor;
 			if (*width * scale[0] * factor > (float)xgpu_backend_capabilities.largest_target)
 				factor = (float)xgpu_backend_capabilities.largest_target / (*width * scale[0]);
@@ -905,6 +1043,9 @@ static void screen_mode_log(long width, const float scale[2])
 	else
 		platform_log("screen: %ldx%d drawn at %.0fx%.0f", width, SCREEN_HEIGHT, width * scale[0],
 			SCREEN_HEIGHT * scale[1]);
+	if (temporal.factor < 1.0f)
+		platform_log("screen: the 3D view drawn at %.0fx%.0f, render scale %.3g (the HUD and menus at the display's)",
+			width * scale[0] * temporal.factor, SCREEN_HEIGHT * scale[1] * temporal.factor, temporal.factor);
 }
 
 long halo_screen_width(void)
@@ -1020,6 +1161,9 @@ float halo_model_detail_scale(int level)
 	halo_screen_width();
 	/* (the eyes' scale is their images' own, which nothing supersamples) */
 	display_scale = eyes ? screen_scale[1] : screen_scale[1] / screen_supersampling;
+	/* (display.temporal_aa "fsr": the display's, not the 3D view's) */
+	if (!eyes && temporal.rendering)
+		display_scale /= temporal.factor;
 	return display_scale > 1.0f ? display_scale : 1.0f;
 }
 
@@ -1029,6 +1173,67 @@ float halo_screen_scale(void)
 {
 	halo_screen_width();
 	return screen_scale[0] > screen_scale[1] ? screen_scale[0] : screen_scale[1];
+}
+
+/* ---------- the game's small targets at the display's detail
+
+The game sizes some of its own targets for the Xbox's 640x480 screen: the
+motion sensor's blips are drawn into a 64x64 one and stretched over the
+sensor (rasterizer_xbox_motion_sensor.c), the water's ripples composited
+into a 128x128 one (rasterizer_xbox_water.c). Drawn at more pixels than
+the Xbox's screen has, they stay at that detail, stretched. The rule for
+each is the same: as many pixels a unit as the display has for each of the
+480 lines (its own pixels, not the 3D view's of display.temporal_aa or
+supersampling), a side's pixels a multiple of TARGET_DETAIL_STEP (so that
+three mip levels past the first still halve it exactly), at most
+TARGET_DETAIL_LARGEST pixels a side (memory's guard: 8K's 576 and 1152 are
+within it). 1 at 640x480 and with display.resolution_scaling "original":
+the Xbox's target. */
+#define TARGET_DETAIL_STEP 8
+#define TARGET_DETAIL_LARGEST 2048
+
+float halo_target_detail_scale(int side)
+{
+	float lines;
+	long pixels;
+
+	if (side <= 0)
+		return 1.0f;
+	halo_screen_width();
+	lines = screen_scale[1] / screen_supersampling;
+	if (temporal.rendering)
+		lines /= temporal.factor;
+	if (lines <= 1.0f)
+		return 1.0f;
+	pixels = (long)((float)side * lines / (float)TARGET_DETAIL_STEP + 0.5f) * TARGET_DETAIL_STEP;
+	if (pixels > TARGET_DETAIL_LARGEST)
+		pixels = TARGET_DETAIL_LARGEST;
+	return pixels > side ? (float)pixels / (float)side : 1.0f;
+}
+
+/* the game's targets drawn into from now on, that are not the screen's or a
+shadow map: at the detail of a target `side` units across
+(halo_target_detail_scale), or the Xbox's (0) */
+static int target_detail_side;
+
+void halo_target_detail(int side)
+{
+	target_detail_side = side > 0 ? side : 0;
+}
+
+/* a render target the next draws sample, which the game sized for the
+Xbox's screen in pixels but the port draws at more (the screen's): sampled
+with mip levels made from it, so that a smaller target the game copies it
+into gets the average of each texel's pixels, not a pixel of them (the sun
+glow's 64x64 copy of its square of the screen: rasterizer_xbox_lights.c) */
+static BOOL target_averaged;
+/* (and only a target of up to 4K's pixels: its copy with its levels is the
+backend's to keep) */
+#define TARGET_AVERAGED_LARGEST (3840ull * 2160ull)
+
+void halo_target_averaged(int averaged)
+{
+	target_averaged = averaged != 0;
 }
 
 /* display.shadow_resolution: the size the shadow maps are drawn at.
@@ -1156,6 +1361,9 @@ enum render_target_kind
 	_render_target_screen,
 	/* a shadow map: halo_shadow_map_scale's */
 	_render_target_shadow_map,
+	/* one of the game's small targets at the display's detail
+	(halo_target_detail): halo_target_detail_scale's of its side */
+	_render_target_detail,
 };
 
 /* a render target: the Xbox surface it is, and its description; its
@@ -1199,6 +1407,8 @@ struct render_target_entry
 	/* a screen's target's view: 0 the screen's own, else an extra view's
 	(halo_view_begin), whose targets are its own */
 	int view;
+	/* _render_target_detail's: the side its scale is of */
+	int detail_side;
 };
 
 /* every draw looks up its targets and whether its textures are render
@@ -1213,6 +1423,9 @@ static struct render_target_entry **render_target_bucket(unsigned long data)
 }
 
 static struct render_target_entry *render_targets;
+/* moves as an entry is made or freed (the draws' kept preparations: a
+texture that was not a target may be one now) */
+static unsigned long render_target_serial;
 /* the number the next target gets */
 static xgpu_target next_target_number = 1;
 
@@ -1303,6 +1516,17 @@ struct d3d8_device
 };
 
 static struct d3d8_device device;
+
+/* the draw's share of it: the window's 3D view's draws into the screen's
+targets, which the upscaler reads (not a shadow map's, a mirror's, the HUD's
+or the menus') */
+static float draw_lod_bias(void)
+{
+	return motion.on && device.render_target == &device.back_buffer ? motion.lod_bias : 0.0f;
+}
+
+/* (the states' hash: debug.retained_draws) */
+static void state_hash_forget(void);
 
 /* a map's preparation's journal (below): recording, and what it notes */
 enum
@@ -1809,7 +2033,7 @@ static struct
 	DWORD data, format, size;
 	long screen_width;
 	float scale[2];
-	int view;
+	int view, detail_side;
 	struct render_target_entry *entry;
 } recent_render_targets[RECENT_RENDER_TARGET_COUNT];
 static unsigned long recent_render_target_next;
@@ -1826,6 +2050,7 @@ static struct render_target_entry *render_target_remember(const D3DSurface *surf
 	recent_render_targets[slot].scale[0] = screen_scale[0];
 	recent_render_targets[slot].scale[1] = screen_scale[1];
 	recent_render_targets[slot].view = screen_view;
+	recent_render_targets[slot].detail_side = target_detail_side;
 	recent_render_targets[slot].entry = entry;
 	return entry;
 }
@@ -1862,7 +2087,8 @@ static struct render_target_entry *render_target_get(const D3DSurface *surface)
 		if (recent_render_targets[slot].entry && recent_render_targets[slot].data == surface->Data &&
 			recent_render_targets[slot].format == surface->Format && recent_render_targets[slot].size == surface->Size &&
 			recent_render_targets[slot].screen_width == screen && recent_render_targets[slot].scale[0] == screen_scale[0] &&
-			recent_render_targets[slot].scale[1] == screen_scale[1] && recent_render_targets[slot].view == screen_view)
+			recent_render_targets[slot].scale[1] == screen_scale[1] && recent_render_targets[slot].view == screen_view &&
+			recent_render_targets[slot].detail_side == target_detail_side)
 		{
 			return recent_render_targets[slot].entry;
 		}
@@ -1903,6 +2129,13 @@ static struct render_target_entry *render_target_get(const D3DSurface *surface)
 		scale[1] = scale[0];
 		kind = _render_target_shadow_map;
 	}
+	/* (one of the game's small targets: at the display's detail where the
+	code drawing it asks, square, its texels the game's halved) */
+	else if (!depth && target_detail_side && halo_target_detail_scale(target_detail_side) > 1.0f)
+	{
+		scale[0] = scale[1] = halo_target_detail_scale(target_detail_side);
+		kind = _render_target_detail;
+	}
 	for (entry = *render_target_bucket(surface->Data); entry; entry = entry->next_in_bucket)
 	{
 		if (entry->target.data == surface->Data && entry->target.width == width &&
@@ -1914,6 +2147,7 @@ static struct render_target_entry *render_target_get(const D3DSurface *surface)
 		}
 	}
 	entry = calloc(1, sizeof(*entry));
+	render_target_serial++;
 	entry->target.number = next_target_number++;
 	entry->target.data = surface->Data;
 	entry->target.width = width;
@@ -1923,6 +2157,7 @@ static struct render_target_entry *render_target_get(const D3DSurface *surface)
 	entry->target.scale[1] = scale[1];
 	entry->kind = kind;
 	entry->view = kind == _render_target_screen ? screen_view : 0;
+	entry->detail_side = kind == _render_target_detail ? target_detail_side : 0;
 	entry->target.pixel_width = (unsigned long)(width * scale[0] + 0.5f);
 	entry->target.pixel_height = (unsigned long)(height * scale[1] + 0.5f);
 	entry->target.layers = layers;
@@ -2100,6 +2335,14 @@ static BOOL bind_targets(BOOL *has_depth)
 	samples = anti_aliasing() == _anti_aliasing_msaa ? anti_aliasing_samples : 0;
 	if (samples && !target_multisampled)
 		samples = 0;
+	/* (display.render_scale: the 3D view's targets alone, at its scale; the
+	display's, which its view is stretched into and the HUD drawn into, one
+	sample: halo_screen_view_end) */
+	if (samples && temporal.factor < 1.0f && !temporal.rendering)
+	{
+		samples = 0;
+		target_multisampled = FALSE;
+	}
 	/* (not an extra view's: a few hundred pixels, drawn now and then) */
 	if (screen_view)
 	{
@@ -2325,6 +2568,7 @@ HRESULT WINAPI Direct3D_CreateDevice(UINT adapter, D3DDEVTYPE device_type, void 
 			D3D__TextureState[index][D3DTSS_MINFILTER] = D3DTEXF_POINT;
 			D3D__TextureState[index][D3DTSS_MAXANISOTROPY] = 1;
 		}
+		state_hash_forget();
 		viewport_update_constants();
 
 		if (!config_boolean("debug.null_renderer") && platform_video_initialize(width, height))
@@ -2831,10 +3075,14 @@ unsigned long halo_gpu_settings_taken(void)
 /* takes up the display's shape and resolution, or the window's, if they
 have changed; between frames, since the game's layout and the targets must
 agree for a whole frame. Returns the width the game draws. */
+static void temporal_scale_display(void);
+
 long halo_screen_commit(void)
 {
 	long width;
 	float scale[2];
+	/* (display.temporal_aa "fsr": the 3D view's scale as last chosen) */
+	float temporal_factor = temporal.factor;
 
 	/* (display.battery_saver first: on, it reads the settings below at
 	cheaper values) */
@@ -2890,7 +3138,13 @@ long halo_screen_commit(void)
 		sharp_upscale_send();
 		return screen_width;
 	}
+	/* (the display's scale between frames: a window's 3D view's ends with
+	it) */
+	temporal_scale_display();
 	screen_mode_choose(&width, scale);
+	if (temporal.factor != temporal_factor && width == screen_width && scale[0] == screen_scale[0] &&
+		scale[1] == screen_scale[1])
+		render_targets_evict();
 	if (width != screen_width || scale[0] != screen_scale[0] || scale[1] != screen_scale[1])
 	{
 		screen_mode_log(width, scale);
@@ -2908,6 +3162,52 @@ long halo_screen_commit(void)
 	}
 	sharp_upscale_send();
 	return screen_width;
+}
+
+/* display.dynamic_resolution (dynamic_resolution.h, off by default): at each
+frame presented, the GPU's time on it against the frame rate's target
+(platform_frame_rate_target), and the render scale it calls for, taken up
+between frames (halo_screen_commit: render_scale_wanted); a computer's
+alone, where display.render_scale is the targets' (SUPERSAMPLING) */
+static void dynamic_resolution_update(void)
+{
+#ifdef SUPERSAMPLING
+	static struct dynamic_resolution state;
+	static unsigned long read_at = (unsigned long)-1;
+	static BOOL on;
+	struct xgpu_backend_frame_times times = {0};
+	int known;
+	float budget, scale;
+
+	if (read_at != config_changes())
+	{
+		BOOL value = config_boolean("display.dynamic_resolution") != 0;
+
+		read_at = config_changes();
+		if (value != on)
+		{
+			on = value;
+			dynamic_resolution_reset(&state);
+			platform_log("dynamic resolution: %s", on ? "on" : "off");
+		}
+	}
+	if (!on)
+	{
+		render_scale_dynamic = 1.0f;
+		return;
+	}
+	known = xgpu_backend_frame_times(&times);
+	budget = 1e6f / platform_frame_rate_target();
+	scale = dynamic_resolution_frame(&state, SDL_GetTicksNS() / 1000u, (uint32_t)times.gpu, known, budget,
+		render_scale_configured());
+	if (scale != render_scale_dynamic)
+	{
+		if (state.smoothed_us > 0.0f)
+			platform_log("dynamic resolution: render scale %.2f (GPU %.1f ms a frame, %.1f ms the target's)", scale,
+				state.smoothed_us / 1000.0f, budget / 1000.0f);
+		render_scale_dynamic = scale;
+	}
+#endif
 }
 
 ULONG WINAPI D3DDevice_Release(void)
@@ -3129,19 +3429,155 @@ unsigned long d3d8_visibility_test_number(void)
 	return device.visibility_test_number;
 }
 
+/* ---------- the states' hash (debug.retained_draws)
+
+A sum over the render and texture stage states that a draw's pipeline and
+its textures' description are made from (not the ones read into its
+uniforms and dynamic state alone: the combiners' and the fog's constants,
+the point size, the blend colour, the stencil reference, the depth bias's
+values, the bump environment's), each word's mix of its place and value,
+kept as the setters below change them: a draw's preparation is found again
+by it (retained_draw_find) without reading the tables. A word written past
+the setters (the tables copied back whole) marks it to be summed again.
+debug.retained_draws_verify sums it again for each draw and says where the
+two differ. */
+
+#define RETAINED_STATE_WORDS (D3DRS_MAX + D3DTSS_MAXSTAGES * D3DTSS_MAX)
+
+static struct
+{
+	uint64_t sum;
+	BOOL summed, places_made;
+	/* 1: a uniform's or the dynamic state's alone, not summed */
+	unsigned char unsummed[RETAINED_STATE_WORDS];
+	/* a simple state's place by its push buffer method's (+ 1, 0 none) */
+	unsigned char simple_by_method[1024];
+} state_hash;
+
+static uint64_t state_word_mix(unsigned long place, DWORD value)
+{
+	uint64_t mixed = ((uint64_t)place << 32 | value) + 0x9e3779b97f4a7c15ull;
+
+	mixed = (mixed ^ (mixed >> 30)) * 0xbf58476d1ce4e5b9ull;
+	mixed = (mixed ^ (mixed >> 27)) * 0x94d049bb133111ebull;
+	return mixed ^ (mixed >> 31);
+}
+
+static void state_hash_places(void)
+{
+	unsigned long index;
+	int stage;
+
+	state_hash.places_made = TRUE;
+	for (index = 0; index < 8; index++)
+	{
+		state_hash.unsummed[D3DRS_PSCONSTANT0_0 + index] = 1;
+		state_hash.unsummed[D3DRS_PSCONSTANT1_0 + index] = 1;
+	}
+	state_hash.unsummed[D3DRS_PSFINALCOMBINERCONSTANT0] = 1;
+	state_hash.unsummed[D3DRS_PSFINALCOMBINERCONSTANT1] = 1;
+	state_hash.unsummed[D3DRS_FOGCOLOR] = 1;
+	state_hash.unsummed[D3DRS_FOGSTART] = 1;
+	state_hash.unsummed[D3DRS_FOGEND] = 1;
+	state_hash.unsummed[D3DRS_FOGDENSITY] = 1;
+	state_hash.unsummed[D3DRS_POINTSIZE] = 1;
+	state_hash.unsummed[D3DRS_BLENDCOLOR] = 1;
+	state_hash.unsummed[D3DRS_STENCILREF] = 1;
+	state_hash.unsummed[D3DRS_POLYGONOFFSETZSLOPESCALE] = 1;
+	state_hash.unsummed[D3DRS_POLYGONOFFSETZOFFSET] = 1;
+	for (stage = 0; stage < D3DTSS_MAXSTAGES; stage++)
+	{
+		unsigned long base = D3DRS_MAX + (unsigned long)stage * D3DTSS_MAX;
+
+		state_hash.unsummed[base + D3DTSS_BUMPENVMAT00] = 1;
+		state_hash.unsummed[base + D3DTSS_BUMPENVMAT01] = 1;
+		state_hash.unsummed[base + D3DTSS_BUMPENVMAT10] = 1;
+		state_hash.unsummed[base + D3DTSS_BUMPENVMAT11] = 1;
+		state_hash.unsummed[base + D3DTSS_BUMPENVLSCALE] = 1;
+		state_hash.unsummed[base + D3DTSS_BUMPENVLOFFSET] = 1;
+	}
+	for (index = 0; index < D3DRS_SIMPLE_MAX; index++)
+		state_hash.simple_by_method[(D3DSIMPLERENDERSTATEENCODE[index] >> 2) & 1023] = (unsigned char)(index + 1);
+}
+
+/* the sum as the tables are now */
+static uint64_t state_hash_summed(void)
+{
+	const DWORD *words[2] = { D3D__RenderState, &D3D__TextureState[0][0] };
+	uint64_t sum = 0;
+	unsigned long place;
+
+	if (!state_hash.places_made)
+		state_hash_places();
+	for (place = 0; place < RETAINED_STATE_WORDS; place++)
+	{
+		DWORD value = place < D3DRS_MAX ? words[0][place] : words[1][place - D3DRS_MAX];
+
+		if (!state_hash.unsummed[place])
+			sum += state_word_mix(place, value);
+	}
+	return sum;
+}
+
+/* (the tables written whole) */
+static void state_hash_forget(void)
+{
+	state_hash.summed = FALSE;
+}
+
+static uint64_t state_hash_now(void)
+{
+	if (!state_hash.summed)
+	{
+		state_hash.sum = state_hash_summed();
+		state_hash.summed = TRUE;
+	}
+	return state_hash.sum;
+}
+
+static void state_word_set(DWORD *word, unsigned long place, DWORD value)
+{
+	DWORD old = *word;
+
+	*word = value;
+	if (old == value || !state_hash.summed || state_hash.unsummed[place])
+		return;
+	state_hash.sum += state_word_mix(place, value) - state_word_mix(place, old);
+}
+
+static void render_state_set(unsigned long state, DWORD value)
+{
+	if (state < D3DRS_MAX)
+		state_word_set(&D3D__RenderState[state], state, value);
+}
+
+static void texture_state_set(DWORD stage, unsigned long type, DWORD value)
+{
+	if (stage < D3DTSS_MAXSTAGES && type < D3DTSS_MAX)
+		state_word_set(&D3D__TextureState[stage][type], D3DRS_MAX + stage * D3DTSS_MAX + type, value);
+}
+
 /* ---------- render and texture stage state */
 
 void D3DFASTCALL D3DDevice_SetRenderState_Simple(DWORD method, DWORD value)
 {
-	/* callers also store the value in D3D__RenderState themselves */
-	(void)method;
-	(void)value;
+	/* callers also store the value in D3D__RenderState themselves, after
+	(port: stored here first, so that the states' hash follows it) */
+	unsigned long state;
+
+	if (!state_hash.places_made)
+		state_hash_places();
+	state = state_hash.simple_by_method[(method >> 2) & 1023];
+	if (state && D3DSIMPLERENDERSTATEENCODE[state - 1] == method)
+		render_state_set(state - 1, value);
+	else
+		state_hash_forget();
 }
 
 void D3DFASTCALL D3DDevice_SetRenderState_Deferred(D3DRENDERSTATETYPE state, DWORD value)
 {
 	if ((unsigned long)state < D3DRS_MAX)
-		D3D__RenderState[state] = value;
+		render_state_set(state, value);
 }
 
 void WINAPI D3DDevice_SetRenderState_ZBias(DWORD value);
@@ -3151,7 +3587,7 @@ void WINAPI D3DDevice_SetRenderStateNotInline(D3DRENDERSTATETYPE state, DWORD va
 	if (state == D3DRS_ZBIAS)
 		D3DDevice_SetRenderState_ZBias(value);
 	else if ((unsigned long)state < D3DRS_MAX)
-		D3D__RenderState[state] = value;
+		render_state_set(state, value);
 }
 
 /* As the Xbox's D3D8 does it: a z bias is a polygon offset of -bias depth
@@ -3164,16 +3600,20 @@ void WINAPI D3DDevice_SetRenderState_ZBias(DWORD value)
 	float slope = offset * 0.25f;
 	DWORD enable = value != 0;
 
-	memcpy(&D3D__RenderState[D3DRS_POLYGONOFFSETZSLOPESCALE], &slope, sizeof(slope));
-	memcpy(&D3D__RenderState[D3DRS_POLYGONOFFSETZOFFSET], &offset, sizeof(offset));
-	D3D__RenderState[D3DRS_POINTOFFSETENABLE] = enable;
-	D3D__RenderState[D3DRS_WIREFRAMEOFFSETENABLE] = enable;
-	D3D__RenderState[D3DRS_SOLIDOFFSETENABLE] = enable;
-	D3D__RenderState[D3DRS_ZBIAS] = value;
+	DWORD slope_word, offset_word;
+
+	memcpy(&slope_word, &slope, sizeof(slope));
+	memcpy(&offset_word, &offset, sizeof(offset));
+	render_state_set(D3DRS_POLYGONOFFSETZSLOPESCALE, slope_word);
+	render_state_set(D3DRS_POLYGONOFFSETZOFFSET, offset_word);
+	render_state_set(D3DRS_POINTOFFSETENABLE, enable);
+	render_state_set(D3DRS_WIREFRAMEOFFSETENABLE, enable);
+	render_state_set(D3DRS_SOLIDOFFSETENABLE, enable);
+	render_state_set(D3DRS_ZBIAS, value);
 }
 
 #define COMPLEX_RENDER_STATE(name, state) \
-	void WINAPI D3DDevice_SetRenderState_##name(DWORD value) { D3D__RenderState[state] = value; }
+	void WINAPI D3DDevice_SetRenderState_##name(DWORD value) { render_state_set(state, value); }
 
 COMPLEX_RENDER_STATE(PSTextureModes, D3DRS_PSTEXTUREMODES)
 COMPLEX_RENDER_STATE(VertexBlend, D3DRS_VERTEXBLEND)
@@ -3205,32 +3645,27 @@ COMPLEX_RENDER_STATE(DoNotCullUncompressed, D3DRS_DONOTCULLUNCOMPRESSED)
 
 void D3DFASTCALL D3DDevice_SetTextureState_Deferred(DWORD stage, D3DTEXTURESTAGESTATETYPE type, DWORD value)
 {
-	if (stage < D3DTSS_MAXSTAGES && (unsigned long)type < D3DTSS_MAX)
-		D3D__TextureState[stage][type] = value;
+	texture_state_set(stage, type, value);
 }
 
 void WINAPI D3DDevice_SetTextureState_TexCoordIndex(DWORD stage, DWORD value)
 {
-	if (stage < D3DTSS_MAXSTAGES)
-		D3D__TextureState[stage][D3DTSS_TEXCOORDINDEX] = value;
+	texture_state_set(stage, D3DTSS_TEXCOORDINDEX, value);
 }
 
 void WINAPI D3DDevice_SetTextureState_BorderColor(DWORD stage, DWORD value)
 {
-	if (stage < D3DTSS_MAXSTAGES)
-		D3D__TextureState[stage][D3DTSS_BORDERCOLOR] = value;
+	texture_state_set(stage, D3DTSS_BORDERCOLOR, value);
 }
 
 void WINAPI D3DDevice_SetTextureState_ColorKeyColor(DWORD stage, DWORD value)
 {
-	if (stage < D3DTSS_MAXSTAGES)
-		D3D__TextureState[stage][D3DTSS_COLORKEYCOLOR] = value;
+	texture_state_set(stage, D3DTSS_COLORKEYCOLOR, value);
 }
 
 void WINAPI D3DDevice_SetTextureState_BumpEnv(DWORD stage, D3DTEXTURESTAGESTATETYPE type, DWORD value)
 {
-	if (stage < D3DTSS_MAXSTAGES && (unsigned long)type < D3DTSS_MAX)
-		D3D__TextureState[stage][type] = value;
+	texture_state_set(stage, type, value);
 }
 
 void WINAPI D3DDevice_SetTexture(DWORD stage, D3DBaseTexture *texture)
@@ -3257,24 +3692,30 @@ void WINAPI D3DDevice_SetPalette(DWORD stage, D3DPalette *palette)
 
 void WINAPI D3DDevice_SetPixelShaderProgram(D3DPIXELSHADERDEF *definition)
 {
-	/* the definition's members are the pixel shader render states */
+	/* the definition's members are the pixel shader render states (each
+	through render_state_set, for the states' hash) */
+	unsigned long index;
+
 	if (!definition)
 		return;
-	memcpy(&D3D__RenderState[D3DRS_PSALPHAINPUTS0], definition->PSAlphaInputs, sizeof(definition->PSAlphaInputs));
-	D3D__RenderState[D3DRS_PSFINALCOMBINERINPUTSABCD] = definition->PSFinalCombinerInputsABCD;
-	D3D__RenderState[D3DRS_PSFINALCOMBINERINPUTSEFG] = definition->PSFinalCombinerInputsEFG;
-	memcpy(&D3D__RenderState[D3DRS_PSCONSTANT0_0], definition->PSConstant0, sizeof(definition->PSConstant0));
-	memcpy(&D3D__RenderState[D3DRS_PSCONSTANT1_0], definition->PSConstant1, sizeof(definition->PSConstant1));
-	memcpy(&D3D__RenderState[D3DRS_PSALPHAOUTPUTS0], definition->PSAlphaOutputs, sizeof(definition->PSAlphaOutputs));
-	memcpy(&D3D__RenderState[D3DRS_PSRGBINPUTS0], definition->PSRGBInputs, sizeof(definition->PSRGBInputs));
-	D3D__RenderState[D3DRS_PSCOMPAREMODE] = definition->PSCompareMode;
-	D3D__RenderState[D3DRS_PSFINALCOMBINERCONSTANT0] = definition->PSFinalCombinerConstant0;
-	D3D__RenderState[D3DRS_PSFINALCOMBINERCONSTANT1] = definition->PSFinalCombinerConstant1;
-	memcpy(&D3D__RenderState[D3DRS_PSRGBOUTPUTS0], definition->PSRGBOutputs, sizeof(definition->PSRGBOutputs));
-	D3D__RenderState[D3DRS_PSCOMBINERCOUNT] = definition->PSCombinerCount;
-	D3D__RenderState[D3DRS_PSTEXTUREMODES] = definition->PSTextureModes;
-	D3D__RenderState[D3DRS_PSDOTMAPPING] = definition->PSDotMapping;
-	D3D__RenderState[D3DRS_PSINPUTTEXTURE] = definition->PSInputTexture;
+	for (index = 0; index < 8; index++)
+	{
+		render_state_set(D3DRS_PSALPHAINPUTS0 + index, definition->PSAlphaInputs[index]);
+		render_state_set(D3DRS_PSCONSTANT0_0 + index, definition->PSConstant0[index]);
+		render_state_set(D3DRS_PSCONSTANT1_0 + index, definition->PSConstant1[index]);
+		render_state_set(D3DRS_PSALPHAOUTPUTS0 + index, definition->PSAlphaOutputs[index]);
+		render_state_set(D3DRS_PSRGBINPUTS0 + index, definition->PSRGBInputs[index]);
+		render_state_set(D3DRS_PSRGBOUTPUTS0 + index, definition->PSRGBOutputs[index]);
+	}
+	render_state_set(D3DRS_PSFINALCOMBINERINPUTSABCD, definition->PSFinalCombinerInputsABCD);
+	render_state_set(D3DRS_PSFINALCOMBINERINPUTSEFG, definition->PSFinalCombinerInputsEFG);
+	render_state_set(D3DRS_PSCOMPAREMODE, definition->PSCompareMode);
+	render_state_set(D3DRS_PSFINALCOMBINERCONSTANT0, definition->PSFinalCombinerConstant0);
+	render_state_set(D3DRS_PSFINALCOMBINERCONSTANT1, definition->PSFinalCombinerConstant1);
+	render_state_set(D3DRS_PSCOMBINERCOUNT, definition->PSCombinerCount);
+	render_state_set(D3DRS_PSTEXTUREMODES, definition->PSTextureModes);
+	render_state_set(D3DRS_PSDOTMAPPING, definition->PSDotMapping);
+	render_state_set(D3DRS_PSINPUTTEXTURE, definition->PSInputTexture);
 }
 
 /* ---------- vertex shaders */
@@ -3613,6 +4054,9 @@ static void sampler_describe(int stage, BOOL mipmapped, BOOL hires, BOOL rendere
 		sampler->address[0] = sampler->address[1] = XGPU_ADDRESS_REGION;
 	sampler->address[2] = sampler_address(state[D3DTSS_ADDRESSW]);
 	sampler->lod_bias = hires ? 0.0f : dword_to_float(state[D3DTSS_MIPMAPLODBIAS]);
+	/* (display.temporal_aa: the upscaler's, where it has levels to fetch) */
+	if (!hires && mip != D3DTEXF_NONE)
+		sampler->lod_bias += draw_lod_bias();
 	sampler->first_level = hires ? 0 : state[D3DTSS_MAXMIPLEVEL];
 	sampler->anisotropy = anisotropy;
 	sampler->border_color = state[D3DTSS_BORDERCOLOR];
@@ -3634,12 +4078,17 @@ static BOOL render_target_stale(const struct render_target_entry *entry)
 			return TRUE;
 		if (entry->view && !views[entry->view].width)
 			return TRUE;
-		return entry->target.scale[0] != screen_scale[0] || entry->target.scale[1] != screen_scale[1] ||
+		/* (display.temporal_aa "fsr": the 3D view's scale is found too) */
+		return ((entry->target.scale[0] != screen_scale[0] || entry->target.scale[1] != screen_scale[1]) &&
+				(temporal.factor >= 1.0f || entry->target.scale[0] != screen_scale[0] * temporal.factor ||
+				entry->target.scale[1] != screen_scale[1] * temporal.factor)) ||
 			(!entry->view && entry->target.height == SCREEN_HEIGHT &&
 				entry->target.width != (unsigned long)halo_screen_width()) ||
 			(render_target_screen_colour(entry) && entry->target.format != hdr_back_buffer_format());
 	case _render_target_shadow_map:
 		return entry->target.scale[0] != (float)halo_shadow_map_scale();
+	case _render_target_detail:
+		return entry->target.scale[0] != halo_target_detail_scale(entry->detail_side);
 	default:
 		return FALSE;
 	}
@@ -3654,6 +4103,7 @@ static void render_target_delete(struct render_target_entry *entry)
 	for (link = render_target_bucket(entry->target.data); *link != entry; link = &(*link)->next_in_bucket)
 		;
 	*link = entry->next_in_bucket;
+	render_target_serial++;
 	xgpu_backend_target_delete(entry->target.number);
 	free(entry);
 }
@@ -3827,6 +4277,66 @@ static BOOL alpha_test_always_passes(void)
 	int stage = alpha_test_stage();
 
 	return stage >= 0 && alpha_minimum_passes(stage_alpha_minimum[stage]);
+}
+
+/* ---------- levels that keep an alpha test's coverage
+
+display.alpha_coverage (Enhanced, #1223; xgpu.h): a draw whose alpha test
+reads a texture's alpha alone (alpha_test_stage), as an opaque draw (a
+blend that takes the source's alpha would show its alphas changed), with a
+test some of the texture's texels fail, draws the texture from the copy
+whose levels past the first keep the test's share of texels passing: the
+stage's target (XGPU_TEXTURE_COVERAGE_*), which the backends key their
+copies by. Every other draw of the texture (a blended one, one that tests
+another alpha, the passes after an alpha-tested environment's first, which
+test none) draws it as stored. Read again as the front end takes a change
+up between frames; off (Classic), the stages are as they were. */
+
+static struct
+{
+	BOOL read;
+	unsigned long read_at;
+	BOOL enabled;
+} alpha_coverage;
+
+/* the blend factor takes the source's alpha */
+static BOOL blend_source_alpha(DWORD factor)
+{
+	return factor == D3DBLEND_SRCALPHA || factor == D3DBLEND_INVSRCALPHA || factor == D3DBLEND_SRCALPHASAT;
+}
+
+/* the stage's target: the copy of its texture (a 2D one, of more levels
+than one, sampled as it is) the draw is to draw, 0 the texture as stored */
+static DWORD alpha_coverage_target(int stage)
+{
+	const DWORD *state = D3D__RenderState;
+	int reference = (int)(state[D3DRS_ALPHAREF] & 0xff), pass;
+
+	if (!state[D3DRS_ALPHATESTENABLE])
+		return 0;
+	if (!alpha_coverage.read || alpha_coverage.read_at != halo_gpu_settings_taken())
+	{
+		alpha_coverage.read = TRUE;
+		alpha_coverage.read_at = halo_gpu_settings_taken();
+		alpha_coverage.enabled = config_boolean("display.alpha_coverage") != 0;
+	}
+	if (!alpha_coverage.enabled)
+		return 0;
+	switch (state[D3DRS_ALPHAFUNC])
+	{
+	case D3DCMP_GREATER: pass = reference + 1; break;
+	case D3DCMP_GREATEREQUAL: pass = reference; break;
+	default: return 0;
+	}
+	/* (a test of no alpha at all, a scale leaves as it is; of 255 alone) */
+	if (pass < 2 || pass > 255)
+		return 0;
+	if (state[D3DRS_ALPHABLENDENABLE] && (blend_source_alpha(state[D3DRS_SRCBLEND]) ||
+		blend_source_alpha(state[D3DRS_DESTBLEND])))
+		return 0;
+	if (alpha_test_stage() != stage || alpha_minimum_passes(stage_alpha_minimum[stage]))
+		return 0;
+	return (DWORD)pass << XGPU_TEXTURE_COVERAGE_SHIFT;
 }
 
 /* ---------- the model being drawn
@@ -4013,12 +4523,13 @@ static int cutout_stage(void)
 	return stage;
 }
 
-static void bind_textures(struct nv2a_pixel_shader_key *key, float texture_scale[4][4])
+/* (sources: the stages' as the backend is told them) */
+static void bind_textures(struct nv2a_pixel_shader_key *key, float texture_scale[4][4],
+	struct xgpu_texture_source sources[D3DTSS_MAXSTAGES])
 {
-	struct xgpu_texture_source sources[D3DTSS_MAXSTAGES];
 	int stage;
 
-	memset(sources, 0, sizeof(sources));
+	memset(sources, 0, D3DTSS_MAXSTAGES * sizeof(*sources));
 	for (stage = 0; stage < D3DTSS_MAXSTAGES; stage++)
 		stage_alpha_minimum[stage] = -1;
 	if (preparation.active)
@@ -4034,6 +4545,7 @@ static void bind_textures(struct nv2a_pixel_shader_key *key, float texture_scale
 		struct xgpu_render_target *target;
 		struct xgpu_texture_description description;
 		int kind = XGPU_TEXTURE_KIND_2D;
+		BOOL averaged = FALSE;
 
 		texture_scale[stage][0] = texture_scale[stage][1] = 1.0f;
 		texture_scale[stage][2] = texture_scale[stage][3] = 1.0f;
@@ -4083,27 +4595,50 @@ static void bind_textures(struct nv2a_pixel_shader_key *key, float texture_scale
 				target->layers == 1)
 			{
 				/* the levels the game has rendered, each a target of its own
-				the level's size */
+				the level's size, at the first's pixels a unit (the water's
+				ripples at the display's detail: halo_target_detail) */
 				unsigned long level;
 
 				source->data = texture->Data;
-				source->width = description.width;
-				source->height = description.height;
+				source->width = target->pixel_width;
+				source->height = target->pixel_height;
 				source->levels = description.levels;
 				for (level = 0; level < description.levels && level < XGPU_MIP_LEVELS; level++)
 				{
 					unsigned long width = description.width >> level ? description.width >> level : 1;
 					unsigned long height = description.height >> level ? description.height >> level : 1;
+					unsigned long pixel_width = target->pixel_width >> level ? target->pixel_width >> level : 1;
+					unsigned long pixel_height = target->pixel_height >> level ? target->pixel_height >> level : 1;
 					struct xgpu_render_target *level_target =
 						xgpu_render_target_find(texture->Data + xgpu_texture_level_offset(&description, level));
 
 					if (!level_target || level_target->width != width || level_target->height != height ||
-						level_target->pixel_width != width || level_target->pixel_height != height)
+						level_target->pixel_width != pixel_width || level_target->pixel_height != pixel_height)
 						break;
 					source->level_targets[level] = level_target->number;
 					source->level_written[level] = level_target->written;
 					source->rendered_levels++;
 				}
+			}
+			else if (target_averaged && stage == 0 && !description.linear && !description.cube_map &&
+				target->layers == 1 && (target->pixel_width > target->width || target->pixel_height > target->height) &&
+				(unsigned long long)target->pixel_width * target->pixel_height <= TARGET_AVERAGED_LARGEST)
+			{
+				/* (averaged: its first level the target, the levels past it
+				made from it, as many as halve it past a pixel a unit) */
+				unsigned long levels = 1;
+
+				while ((target->pixel_width >> (levels - 1)) > target->width && levels < XGPU_MIP_LEVELS)
+					levels++;
+				source->data = texture->Data;
+				source->width = target->pixel_width;
+				source->height = target->pixel_height;
+				source->levels = levels;
+				source->level_targets[0] = target->number;
+				source->level_written[0] = target->written;
+				source->rendered_levels = 1;
+				description.levels = levels;
+				averaged = TRUE;
 			}
 			else
 			{
@@ -4130,12 +4665,24 @@ static void bind_textures(struct nv2a_pixel_shader_key *key, float texture_scale
 			}
 		}
 		sampler_describe(stage, description.levels > 1, description.hires, target != NULL, &source->sampler);
+		/* (halo_target_averaged: its levels blended at the copy's size) */
+		if (averaged)
+		{
+			source->sampler.minify = source->sampler.mip = sampler_filter(D3DTEXF_LINEAR);
+			source->sampler.lod_bias = 0.0f;
+			source->sampler.first_level = 0;
+		}
 		/* (alpha_test_always_passes: the game's own texture, sampled as a 2D
 		texture, never past its edge into a border colour) */
 		if (!target && D3D__RenderState[D3DRS_ALPHATESTENABLE] && mode == 0x01 && kind == XGPU_TEXTURE_KIND_2D &&
 			!description.hires && source->sampler.address[0] < XGPU_ADDRESS_BORDER &&
 			source->sampler.address[1] < XGPU_ADDRESS_BORDER)
 			stage_alpha_minimum[stage] = texture_alpha_minimum(texture, stage);
+		/* (display.alpha_coverage: the copy whose levels keep the test's
+		coverage, above; the texture's own, not an MCC map's image) */
+		if (!target && mode == 0x01 && kind == XGPU_TEXTURE_KIND_2D && !description.hires && !description.cube_map &&
+			description.depth <= 1 && description.levels > 1 && texture->Data != XGPU_MCC_TEXTURE_DATA)
+			source->target = alpha_coverage_target(stage);
 		if (inputs.texture_regions[stage][0] > 0.0f)
 			memcpy(texture_scale[stage], inputs.texture_regions[stage], sizeof(texture_scale[stage]));
 		/* (the high-res text's distance fields: text_hires.c) */
@@ -4159,7 +4706,7 @@ static void bind_textures(struct nv2a_pixel_shader_key *key, float texture_scale
 	xgpu_manifest_note_textures(sources);
 	if (preparation.active)
 	{
-		memcpy(preparation.key.textures, sources, sizeof(sources));
+		memcpy(preparation.key.textures, sources, D3DTSS_MAXSTAGES * sizeof(*sources));
 		for (stage = 0; stage < D3DTSS_MAXSTAGES; stage++)
 		{
 			D3DBaseTexture *texture = device.textures[stage];
@@ -4342,7 +4889,7 @@ static void pipeline_state_describe(BOOL has_depth, struct xgpu_pipeline_key *ke
 }
 /* the uniforms of the latest draws, converted from these inputs; the serial
 counts the conversions */
-#define DRAW_UNIFORM_INPUT_COUNT (4 + 4 + 16 + 1 + 16 + 2 + 4 + 1 + 1 + 7 * D3DTSS_MAXSTAGES + 4)
+#define DRAW_UNIFORM_INPUT_COUNT (4 + 4 + 16 + 1 + 16 + 2 + 4 + 1 + 1 + 7 * D3DTSS_MAXSTAGES + 4 + 1)
 
 static DWORD draw_uniform_inputs[DRAW_UNIFORM_INPUT_COUNT];
 static struct xgpu_draw_uniforms draw_uniforms;
@@ -4368,14 +4915,23 @@ static BOOL words_equal(const void *a, const void *b, unsigned long size)
 share it with the draw before them, and so share its uniforms */
 static void draw_uniforms_update(const float texture_scale[4][4])
 {
+	float viewport_offset[4];
 	DWORD inputs[DRAW_UNIFORM_INPUT_COUNT];
 	unsigned long count = 0;
 	float world_object[4];
+	/* (display.temporal_aa: the upscaler's LOD bias, the shaders' on Metal) */
+	float lod_bias = draw_lod_bias();
 	int stage;
 
+	/* (display.temporal_aa: the window's jitter, its draws' pixels moved by
+	it; none without) */
+	viewport_offset[0] = device.viewport_offset[0] - motion.jitter[0];
+	viewport_offset[1] = device.viewport_offset[1] - motion.jitter[1];
+	viewport_offset[2] = device.viewport_offset[2];
+	viewport_offset[3] = device.viewport_offset[3];
 	memcpy(&inputs[count], device.viewport_scale, sizeof(device.viewport_scale));
 	count += 4;
-	memcpy(&inputs[count], device.viewport_offset, sizeof(device.viewport_offset));
+	memcpy(&inputs[count], viewport_offset, sizeof(viewport_offset));
 	count += 4;
 	memcpy(&inputs[count], texture_scale, 16 * sizeof(float));
 	count += 16;
@@ -4414,6 +4970,8 @@ static void draw_uniforms_update(const float texture_scale[4][4])
 		inputs[count++] = state[D3DTSS_BUMPENVLOFFSET];
 		inputs[count++] = state[D3DTSS_MIPMAPLODBIAS];
 	}
+	memcpy(&inputs[count], &lod_bias, sizeof(lod_bias));
+	count++;
 	if (!draw_uniforms_serial || !words_equal(inputs, draw_uniform_inputs, sizeof(inputs)))
 	{
 		struct xgpu_draw_uniforms *converted = &draw_uniforms;
@@ -4421,7 +4979,7 @@ static void draw_uniforms_update(const float texture_scale[4][4])
 		memcpy(draw_uniform_inputs, inputs, sizeof(inputs));
 		draw_uniforms_serial++;
 		memcpy(converted->viewport_scale, device.viewport_scale, sizeof(converted->viewport_scale));
-		memcpy(converted->viewport_offset, device.viewport_offset, sizeof(converted->viewport_offset));
+		memcpy(converted->viewport_offset, viewport_offset, sizeof(converted->viewport_offset));
 		memcpy(converted->texture_scale, texture_scale, sizeof(converted->texture_scale));
 		converted->point_size = D3D__RenderState[D3DRS_POINTSIZE] ?
 			dword_to_float(D3D__RenderState[D3DRS_POINTSIZE]) : 1.0f;
@@ -4449,7 +5007,7 @@ static void draw_uniforms_update(const float texture_scale[4][4])
 			converted->bump_luminance[stage][0] = dword_to_float(state[D3DTSS_BUMPENVLSCALE]);
 			converted->bump_luminance[stage][1] = dword_to_float(state[D3DTSS_BUMPENVLOFFSET]);
 			converted->bump_luminance[stage][2] = converted->bump_luminance[stage][3] = 0.0f;
-			converted->texture_lod_bias[stage] = dword_to_float(state[D3DTSS_MIPMAPLODBIAS]);
+			converted->texture_lod_bias[stage] = dword_to_float(state[D3DTSS_MIPMAPLODBIAS]) + lod_bias;
 		}
 		converted->screen_offset = (float)UI_OFFSET;
 		converted->world_ao[0] = world_object[0];
@@ -4866,6 +5424,56 @@ void halo_dynamic_lights_halos_draw(void)
 	xgpu_backend_dynamic_lights_halos(color->target.number, depth->target.number, color->target.layers, halos);
 }
 
+/* display.shadows "ray_traced" (port/linux/game/rt_shadows.c): a window's
+casters, into its 3D view after its lightmap pass, with the world's
+projection as that pass began (halo_dynamic_lights_environment's) */
+_Static_assert(sizeof(struct rt_shadow_caster) == sizeof(struct xgpu_rt_shadow_caster) &&
+	sizeof(struct xgpu_rt_shadow_caster) == 32 && RT_SHADOWS_CASTERS == XGPU_RT_SHADOWS_CASTERS,
+	"a ray-traced shadow's caster as the stream carries it (rt_shadows.h, xgpu_backend.h)");
+
+void halo_rt_shadows(struct rt_shadow_caster const *casters, int count, float const camera[3])
+{
+	static struct xgpu_rt_shadows shadows;
+	struct xgpu_dynamic_lights_halos const *halos = &dynamic_lights.halos;
+	struct render_target_entry *color, *depth;
+
+	if (!device.gl_ready || !xgpu_backend_capabilities.ray_queries)
+		return;
+#ifdef HALO_VR
+	vr_frame_resume();
+	/* (the eyes' pass, or the flat screen's) */
+	if (vr_gl.pass != HALO_VR_PASS_NONE)
+		return;
+#endif
+	color = render_target_get(device.render_target);
+	depth = render_target_get(device.depth_stencil);
+	if (!color || !depth || !depth->target.depth || color->target.layers > 1)
+		return;
+	if (count < 0)
+		count = 0;
+	if (count > XGPU_RT_SHADOWS_CASTERS)
+		count = XGPU_RT_SHADOWS_CASTERS;
+	shadows.count = count;
+	memcpy(shadows.casters, casters, (size_t)count * sizeof(shadows.casters[0]));
+	memcpy(shadows.projection, halos->projection, sizeof(shadows.projection));
+	memcpy(shadows.viewport_scale, halos->viewport_scale, sizeof(shadows.viewport_scale));
+	memcpy(shadows.viewport_offset, halos->viewport_offset, sizeof(shadows.viewport_offset));
+	shadows.screen_offset = (float)UI_OFFSET;
+	memcpy(shadows.camera, camera, sizeof(shadows.camera));
+	xgpu_backend_rt_shadows(color->target.number, depth->target.number, &shadows);
+}
+
+/* ... its pass's pipeline made as a map is prepared, where the setting is
+on (each of the targets the map's draws go to: the backend's) */
+static void rt_shadows_prepare(void)
+{
+	static struct xgpu_rt_shadows none;
+	const char *setting = config_string("display.shadows");
+
+	if (setting && !strcmp(setting, "ray_traced") && xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_rt_shadows(0, 0, &none);
+}
+
 /* display.per_pixel_lighting: the model lighting programs' draws are lit for
 each pixel (xgpu_spirv.c's model lighting), from shaders of their own; read
 again as the front end takes a change up between frames (as the dynamic
@@ -4894,7 +5502,12 @@ XGPU_SPIRV_EFFECT_SOFT (1) in a draw of no views (the backend samples the
 depth target the draw tests against, in a pass that writes none of it: no
 copy). Only where the backend draws it (xgpu_backend_capabilities.soft_effects);
 off, the key is as it was. Read again as the front end takes a change up
-between frames. */
+between frames. A first-person weapon's effect over the weapon's own
+pixels (2: rasterizer_xbox_transparent_geometry.c's first pass, whose
+stencil accepts only them) is soft against the weapon's depth, both of
+the weapon's projection, and where it is soft its fade is its depth test
+(xgpu.h's xgpu_effect_untested): a flat sprite meets the gun as smoke
+meets a wall, not along a straight line where its plane cuts the gun. */
 static struct
 {
 	BOOL read;
@@ -4904,12 +5517,32 @@ static struct
 
 void halo_effect_soft(int soft)
 {
-	inputs.soft_group = soft != 0;
+	inputs.soft_group = soft == 2 ? 2 : soft != 0;
 }
 
 int halo_soft_effects_drawn(void)
 {
 	return xgpu_backend_capabilities.soft_effects != 0;
+}
+
+int halo_temporal_upscale_drawn(void)
+{
+	return xgpu_backend_capabilities.temporal_upscale != 0;
+}
+
+int halo_temporal_dlss_drawn(void)
+{
+	return xgpu_backend_capabilities.temporal_dlss != 0;
+}
+
+int halo_dlss_gpu(void)
+{
+	return xgpu_backend_capabilities.dlss_gpu != 0;
+}
+
+int halo_temporal_metalfx_drawn(void)
+{
+	return xgpu_backend_capabilities.temporal_metalfx != 0;
 }
 
 /* the pixel key's vr_effect for a draw of these views (XGPU_MULTIVIEW_*)
@@ -4925,6 +5558,29 @@ static unsigned char soft_effect_key(int multiview)
 		soft_effects.enabled = config_boolean("display.soft_particles") != 0;
 	}
 	return soft_effects.enabled ? 1 : 0;
+}
+
+/* display.smooth_lightmaps (#1225, xgpu.h's XGPU_TEXTURE_MODES_LIGHTMAP_CUBIC):
+the structure's lightmap pass's lightmap sampled by the cubic B-spline,
+where its stage filters linearly (the game's debug lightmap_filtering off:
+the nearest texel, as it was). Read again as the front end takes a change
+up between frames */
+static struct
+{
+	BOOL read;
+	unsigned long read_at;
+	BOOL enabled;
+} smooth_lightmaps;
+
+static BOOL smooth_lightmaps_on(void)
+{
+	if (!smooth_lightmaps.read || smooth_lightmaps.read_at != halo_gpu_settings_taken())
+	{
+		smooth_lightmaps.read = TRUE;
+		smooth_lightmaps.read_at = halo_gpu_settings_taken();
+		smooth_lightmaps.enabled = config_boolean("display.smooth_lightmaps") != 0;
+	}
+	return smooth_lightmaps.enabled;
 }
 
 /* the combiner portions whose results nothing after reads cleared (what
@@ -5143,13 +5799,15 @@ static void pipeline_derived(const struct xgpu_draw_derived *derived, struct xgp
 	key->pixel.per_pixel_lighting = derived->per_pixel_lighting;
 	key->pixel.dynamic_lights = derived->dynamic_lights;
 	key->pixel.ambient_occlusion = derived->ambient_occlusion;
+	key->pixel.texture_modes = (key->pixel.texture_modes & ~XGPU_TEXTURE_MODES_LIGHTMAP_CUBIC) |
+		(derived->lightmap_cubic ? XGPU_TEXTURE_MODES_LIGHTMAP_CUBIC : 0);
 }
 
 /* a draw as no setting changes it (key: before xgpu_draw_derive) to the
 manifest's recording, with what the settings derive it from, whatever they
 are now (xgpu_manifest_context) */
 static void manifest_note_basis(const struct vertex_shader_object *program, const struct xgpu_pipeline_key *drawn,
-	unsigned long alpha_test, BOOL alpha_passes, BOOL soft)
+	unsigned long alpha_test, BOOL alpha_passes, unsigned int soft)
 {
 	struct xgpu_manifest_context context;
 	struct xgpu_pipeline_key basis = *drawn;
@@ -5162,7 +5820,9 @@ static void manifest_note_basis(const struct vertex_shader_object *program, cons
 	context.alpha_passes = alpha_passes ? 1 : 0;
 	if (soft)
 		basis.pixel.vr_effect = 0;
-	context.soft = soft ? 1 : 0;
+	/* (2 a first-person weapon's, its depth test as the game set it:
+	xgpu_manifest_derive) */
+	context.soft = (uint8_t)soft;
 	context.lights = (uint8_t)program->lighting.lights;
 	context.world_found = program->lighting.world_found ? 1 : 0;
 	context.multisampled = target_multisampled ? 1 : 0;
@@ -5272,6 +5932,475 @@ static void world_ao_stand_in(struct vertex_shader_object *program, const struct
 /* the draw's description to the backend: its textures, its targets, its
 pipeline (shaders and fixed-function state), its dynamic state and its
 uniforms; FALSE if it is not drawn */
+/* d3d8_draw_state_kept: asked, each prepare_draw counted, and the count
+when a plain indexed draw (not a cut-out's, nor the dynamic lights' parts)
+was last prepared */
+static BOOL draw_state_kept_asked;
+static unsigned long prepare_draw_count;
+static unsigned long plain_prepared_count = ~0UL;
+static BOOL plain_drawing;
+
+void d3d8_draw_state_kept(int kept)
+{
+	draw_state_kept_asked = kept != 0;
+}
+
+/* ---------- the draws' kept preparations (debug.retained_draws, on;
+HALO_RETAINED_DRAWS=0 prepares every draw as before)
+
+Most of a frame's draws are prepared as an earlier draw was: the same
+model's parts for each player, a run of decals, the same shaders object
+after object. A draw's preparation (its textures' description, its pixel
+key and pipeline, made by bind_textures and pipeline_bind) is kept, found
+by what it is made from (retained_context: the states' hash, the program,
+the textures and their headers, the targets, the game's draw inputs and
+the settings' parts it reads), and used again by a later draw with the
+same: its uniforms and dynamic state are made again, from the states that
+change from object to object (draw_uniforms_update), as every draw's are.
+What the backend was told of it is kept with it too: its pipeline's number
+(bound again by it, xgpu_backend_pipeline_numbered, while the numbers have
+not begun again) and its textures as the backend described them (once in
+each frame of the textures' replacements, xgpu_backend_set_textures_kept);
+the draws of a model drawn for each player, part after part, then send
+only what differs from the part before, found without its bytes hashed or
+described again.
+Where it is the preparation of the draw before, with nothing prepared
+between and nothing the backend had forgotten, the backend is not told
+again either (what it would have found the same).
+Kept while what else it was made from is the same (retained_tokens): the
+memory the textures are in, their replacements and images, the settings,
+the render targets made. Not kept: a map's preparation (its records and
+journal), the render manifest's recording, a draw that samples a render
+target (its pixels written since), the VR mode; a pipeline with the world
+ambient occlusion's light is found once its stand-in is told
+(world_ao_stand_in). debug.retained_draws_verify (HALO_RETAINED_DRAWS_VERIFY)
+prepares each found draw anyway and says where the kept one differs. */
+
+#define RETAINED_DRAWS 1024
+
+unsigned long memory_watch_serial(void);
+
+struct retained_context
+{
+	uint64_t state_hash;
+	const struct vertex_shader_object *program, *vertex_shader;
+	const struct xgpu_vertex_program *program_code;
+	unsigned long program_id, packed_mask;
+	uint32_t immediate, lighting_failed, split_failed;
+	const D3DBaseTexture *textures[D3DTSS_MAXSTAGES];
+	DWORD texture_words[D3DTSS_MAXSTAGES][3];
+	const D3DPalette *palettes[D3DTSS_MAXSTAGES];
+	DWORD palette_data[D3DTSS_MAXSTAGES];
+	const D3DSurface *targets[2];
+	DWORD target_words[2][3];
+	int32_t sampled_view, screen_view;
+	struct draw_inputs inputs;
+	uint32_t cutout_depth, lights_unreached, model_unreached, per_pixel, lights_active, world_ao, hud_meter;
+	int32_t hdr_mode, hdr_boost;
+	/* display.temporal_aa's LOD bias (draw_lod_bias: its samplers') */
+	float lod_bias;
+};
+
+struct retained_draw
+{
+	unsigned long generation;
+	struct retained_context context;
+	struct xgpu_texture_source sources[D3DTSS_MAXSTAGES];
+	float texture_scale[4][4];
+	int alpha_minimum[D3DTSS_MAXSTAGES];
+	struct xgpu_pipeline_key key;
+	/* bind_targets' */
+	BOOL has_depth, has_color, hdr_target, deep;
+	int samples;
+	/* what the backend was told: the pipeline's number (0: bound by its
+	key), and the textures as it described them */
+	unsigned long pipeline_number;
+	struct xgpu_backend_textures_kept textures;
+};
+
+/* what else the kept preparations were made from */
+struct retained_tokens
+{
+	unsigned long memory, choices, images, settings, gpu_settings, targets;
+};
+
+static struct
+{
+	BOOL read, enabled, verify;
+	unsigned long read_at;
+	struct retained_draw *draws;
+	/* the preparations kept before it moved are not found */
+	unsigned long generation;
+	struct retained_tokens tokens;
+	/* the draw being prepared: its context and the slot it goes in, kept
+	as it is prepared (keep), and the one found it is checked against
+	(verifying) */
+	struct retained_context context;
+	struct retained_draw *slot, *verifying;
+	BOOL keep;
+	/* the preparation the backend was last told, at that prepare_draw_count
+	and xgpu_backend_sent_serial */
+	struct retained_draw *told;
+	unsigned long told_count, told_sent;
+	/* xgpu_texture_choices_unkept as the draw began to be prepared: a draw
+	whose texture's choice is made again each time is not kept */
+	unsigned long unkept_at;
+	/* counted (logged every 600 frames with either setting) */
+	unsigned long found, found_told, prepared, not_kept, not_kept_moved, not_kept_target, differed, targets_differed,
+		hash_differed, told_differed;
+	/* the times each of retained_tokens' moved (as a draw was found, or
+	as it was prepared) */
+	unsigned long moved[sizeof(struct retained_tokens) / sizeof(unsigned long)];
+	unsigned long logged_frame;
+} retained;
+
+static void retained_read_settings(void)
+{
+	if (retained.read && retained.read_at == config_changes())
+		return;
+	retained.read = TRUE;
+	retained.read_at = config_changes();
+	retained.enabled = config_boolean("debug.retained_draws") != 0;
+	retained.verify = config_boolean("debug.retained_draws_verify") != 0;
+	if ((retained.enabled || retained.verify) && !retained.draws)
+		retained.draws = calloc(RETAINED_DRAWS, sizeof(*retained.draws));
+	if (!retained.draws)
+		retained.enabled = retained.verify = FALSE;
+	retained.generation++;
+	retained.told = NULL;
+}
+
+static void retained_tokens_now(struct retained_tokens *tokens)
+{
+	tokens->memory = memory_watch_serial();
+	tokens->choices = xgpu_texture_choices_serial();
+	tokens->images = xgpu_images_serial();
+	tokens->settings = config_changes();
+	tokens->gpu_settings = halo_gpu_settings_taken();
+	tokens->targets = render_target_serial;
+}
+
+static void retained_tokens_moved(const struct retained_tokens *tokens)
+{
+	const unsigned long *now = (const unsigned long *)tokens, *had = (const unsigned long *)&retained.tokens;
+	unsigned long index;
+
+	for (index = 0; index < sizeof(*tokens) / sizeof(*now); index++)
+		retained.moved[index] += now[index] != had[index];
+}
+
+/* its slot's: of what tells most draws apart (the states, the program, the
+textures, the target, the game's kind of draw), each word its own multiply
+so that they run side by side; the rest is compared in the slot */
+static uint32_t retained_context_hash(const struct retained_context *context)
+{
+	uint64_t hash = context->state_hash ^
+		(uint64_t)(uintptr_t)context->program * 0x9e3779b97f4a7c15ull ^
+		(uint64_t)(uintptr_t)context->textures[0] * 0xc2b2ae3d27d4eb4full ^
+		(uint64_t)(uintptr_t)context->textures[1] * 0x165667b19e3779f9ull ^
+		(uint64_t)(uintptr_t)context->textures[2] * 0x85ebca77c2b2ae63ull ^
+		(uint64_t)(uintptr_t)context->textures[3] * 0x27d4eb2f165667c5ull ^
+		(uint64_t)(uintptr_t)context->targets[0] * 0xff51afd7ed558ccdull ^
+		(uint64_t)(uint32_t)context->inputs.hdr_kind * 0xc4ceb9fe1a85ec53ull;
+
+	hash ^= hash >> 33;
+	hash *= 0xff51afd7ed558ccdull;
+	return (uint32_t)(hash ^ (hash >> 29));
+}
+
+/* the draw's context (retained_context); FALSE if its preparation is not
+kept */
+static BOOL retained_context_make(struct retained_context *context, struct vertex_shader_object *program,
+	BOOL immediate)
+{
+	int stage, index;
+
+#ifdef HALO_VR
+	return FALSE;
+#endif
+	if (preparation.active || journal_recording || xgpu_manifest_recording())
+		return FALSE;
+	memset(context, 0, sizeof(*context));
+	context->state_hash = state_hash_now();
+	if (retained.verify)
+	{
+		uint64_t summed = state_hash_summed();
+
+		if (summed != context->state_hash)
+		{
+			if (retained.hash_differed++ < 8)
+				platform_log("GPU: retained draws: a state was written past its setters (the states' hash differs)");
+			state_hash.sum = context->state_hash = summed;
+		}
+	}
+	context->program = program;
+	context->vertex_shader = device.vertex_shader;
+	context->program_code = program->program;
+	context->program_id = program->id;
+	context->packed_mask = immediate ? 0 : device.vertex_shader->packed_mask;
+	context->immediate = immediate != 0;
+	context->lighting_failed = program->lighting_failed != 0;
+	context->split_failed = program->split_failed != 0;
+	for (stage = 0; stage < D3DTSS_MAXSTAGES; stage++)
+	{
+		const D3DBaseTexture *texture = device.textures[stage];
+		const D3DPalette *palette = device.palettes[stage];
+
+		context->textures[stage] = texture;
+		if (texture)
+		{
+			context->texture_words[stage][0] = texture->Data;
+			context->texture_words[stage][1] = texture->Format;
+			context->texture_words[stage][2] = texture->Size;
+		}
+		context->palettes[stage] = palette;
+		context->palette_data[stage] = palette ? palette->Data : 0;
+	}
+	context->targets[0] = device.render_target;
+	context->targets[1] = device.depth_stencil;
+	for (index = 0; index < 2; index++)
+	{
+		if (context->targets[index])
+		{
+			context->target_words[index][0] = context->targets[index]->Data;
+			context->target_words[index][1] = context->targets[index]->Format;
+			context->target_words[index][2] = context->targets[index]->Size;
+		}
+	}
+	context->sampled_view = sampled_view;
+	context->screen_view = screen_view;
+	context->inputs = inputs;
+	context->cutout_depth = cutout_depth_drawing != 0;
+	context->lights_unreached = lights_unreached_drawing != 0;
+	context->model_unreached = dynamic_lights.model_unreached != 0;
+	context->per_pixel = per_pixel_lighting() != 0;
+	context->lights_active = dynamic_lights_active() != 0;
+	context->world_ao = world_ao_key(XGPU_AMBIENT_OCCLUSION_LIGHT_NONE);
+	context->hud_meter = xgpu_texture_hud_meter() != 0;
+	context->hdr_mode = hdr.mode;
+	context->hdr_boost = hdr.boost;
+	context->lod_bias = draw_lod_bias();
+	return TRUE;
+}
+
+/* the draw prepared from a kept preparation: 1 drawn, 0 not drawn, -1 not
+found (prepare_draw prepares it, and keeps it: retained_draw_keep) */
+static int retained_draw_find(struct vertex_shader_object *program, BOOL immediate)
+{
+	struct retained_tokens tokens;
+	struct retained_draw *draw;
+	struct xgpu_pipeline_key scratch;
+	struct xgpu_dynamic_state dynamic;
+	BOOL has_depth = FALSE, told;
+
+	retained.keep = FALSE;
+	retained.verifying = NULL;
+	retained_read_settings();
+	if (!retained.enabled && !retained.verify)
+		return -1;
+	if (!retained_context_make(&retained.context, program, immediate))
+	{
+		retained.told = NULL;
+		retained.not_kept++;
+		return -1;
+	}
+	retained_tokens_now(&tokens);
+	if (memcmp(&tokens, &retained.tokens, sizeof(tokens)))
+	{
+		retained_tokens_moved(&tokens);
+		retained.tokens = tokens;
+		retained.generation++;
+		retained.told = NULL;
+	}
+	draw = &retained.draws[retained_context_hash(&retained.context) % RETAINED_DRAWS];
+	retained.slot = draw;
+	retained.keep = TRUE;
+	retained.unkept_at = xgpu_texture_choices_unkept();
+	if (draw->generation != retained.generation || memcmp(&draw->context, &retained.context, sizeof(retained.context)))
+	{
+		retained.told = NULL;
+		retained.prepared++;
+		return -1;
+	}
+	if (retained.verify || !retained.enabled)
+	{
+		retained.verifying = draw;
+		retained.told = NULL;
+		return -1;
+	}
+	/* the textures before the targets, as bind_textures */
+	told = retained.told == draw && retained.told_count + 1 == prepare_draw_count &&
+		retained.told_sent == xgpu_backend_sent_serial();
+	if (!told)
+		xgpu_backend_set_textures_kept(draw->sources, &draw->textures, xgpu_texture_replacement_frame());
+	if (!bind_targets(&has_depth))
+	{
+		retained.told = NULL;
+		retained.keep = FALSE;
+		stats.skipped_no_target++;
+		return 0;
+	}
+	if (has_depth != draw->has_depth || target_has_color != draw->has_color || target_samples != draw->samples ||
+		hdr.target != draw->hdr_target || target_deep != draw->deep)
+	{
+		/* (prepared again: the backend told again what differs) */
+		retained.told = NULL;
+		retained.targets_differed++;
+		return -1;
+	}
+	if (device.gl_ready)
+		world_ao_twins();
+	if (told ? !xgpu_backend_pipeline_usable() : !xgpu_backend_pipeline_numbered(draw->pipeline_number, &draw->key))
+	{
+		retained.told = NULL;
+		return -1;
+	}
+	/* (display.ambient_occlusion "world": its stand-in told the first time
+	the pipeline's number is drawn with, as world_ao_stand_in tells it) */
+	if (draw->key.pixel.ambient_occlusion & XGPU_AMBIENT_OCCLUSION_WORLD)
+	{
+		unsigned long number = xgpu_backend_pipeline_number();
+
+		if (world_ao_stand_ins.number[number % WORLD_AO_STAND_INS] != number + 1)
+		{
+			retained.told = NULL;
+			return -1;
+		}
+	}
+	if (immediate)
+		stats.immediate_draws++;
+	else
+		stats.draws++;
+	memcpy(stage_alpha_minimum, draw->alpha_minimum, sizeof(stage_alpha_minimum));
+	/* (the dynamic state: from the states the pipeline is not made from) */
+	memset(&scratch, 0, sizeof(scratch));
+	memset(&dynamic, 0, sizeof(dynamic));
+	scratch.pixel.source_blend = draw->key.pixel.source_blend;
+	pipeline_state_describe(has_depth, &scratch, &dynamic);
+	draw_uniforms_update((const float (*)[4])draw->texture_scale);
+	xgpu_backend_draw_state(&dynamic, &draw_uniforms, draw_uniforms_serial);
+	retained.keep = FALSE;
+	retained.told = draw;
+	retained.told_count = prepare_draw_count;
+	retained.told_sent = xgpu_backend_sent_serial();
+	retained.found++;
+	if (told)
+		retained.found_told++;
+	return 1;
+}
+
+/* the draw just prepared (prepare_draw: ready), kept for the draws after */
+static void retained_draw_keep(const struct xgpu_texture_source *sources, const float texture_scale[4][4],
+	const struct xgpu_pipeline_key *key, BOOL has_depth, struct vertex_shader_object *program)
+{
+	struct retained_tokens tokens;
+	struct retained_draw *draw = retained.slot;
+	int stage;
+
+	if (!retained.keep)
+		return;
+	retained.keep = FALSE;
+	retained.told = NULL;
+	/* (not: what it was made from changed as it was prepared, a choice of a
+	texture's not kept, a program's lighting failed) */
+	retained_tokens_now(&tokens);
+	if (memcmp(&tokens, &retained.tokens, sizeof(tokens)))
+		retained_tokens_moved(&tokens);
+	if (memcmp(&tokens, &retained.tokens, sizeof(tokens)) || xgpu_texture_choices_unkept() != retained.unkept_at ||
+		(program->lighting_failed != 0) !=
+		retained.context.lighting_failed || (program->split_failed != 0) != retained.context.split_failed)
+	{
+		retained.not_kept_moved++;
+		return;
+	}
+	for (stage = 0; stage < D3DTSS_MAXSTAGES; stage++)
+	{
+		if (sources[stage].source == XGPU_SOURCE_TARGET)
+		{
+			retained.not_kept_target++;
+			return;
+		}
+	}
+	if (retained.verifying == draw)
+	{
+		const char *differs = memcmp(draw->sources, sources, sizeof(draw->sources)) ? "textures" :
+			memcmp(draw->texture_scale, texture_scale, sizeof(draw->texture_scale)) ? "texture scale" :
+			memcmp(draw->alpha_minimum, stage_alpha_minimum, sizeof(draw->alpha_minimum)) ? "alpha" :
+			memcmp(&draw->key, key, sizeof(*key)) ? "pipeline key" :
+			draw->has_depth != has_depth || draw->has_color != target_has_color || draw->samples != target_samples ||
+			draw->hdr_target != hdr.target || draw->deep != target_deep ? "targets" : NULL;
+
+		if (differs)
+		{
+			if (retained.differed++ < 16)
+				platform_log("GPU: retained draws: a kept draw's %s differ (vertex shader %lu)", differs, program->id);
+		}
+		else
+			retained.found++;
+		/* (and what the backend was told of it: the number its key has now,
+		in the same round of them; its textures, described in this frame) */
+		if (!differs && ((draw->pipeline_number && draw->pipeline_number >> 16 == xgpu_backend_pipeline_number() >> 16 &&
+			draw->pipeline_number != xgpu_backend_pipeline_number()) ||
+			!xgpu_backend_textures_kept_same(sources, &draw->textures, xgpu_texture_replacement_frame())))
+		{
+			if (retained.told_differed++ < 16)
+				platform_log("GPU: retained draws: what the backend was told of a kept draw differs (vertex shader %lu)",
+					program->id);
+		}
+		if (!differs)
+		{
+			draw->pipeline_number = key->pixel.ambient_occlusion & XGPU_AMBIENT_OCCLUSION_WORLD ? 0 :
+				xgpu_backend_pipeline_number();
+			return;
+		}
+	}
+	draw->generation = retained.generation;
+	draw->context = retained.context;
+	memcpy(draw->sources, sources, sizeof(draw->sources));
+	memcpy(draw->texture_scale, texture_scale, sizeof(draw->texture_scale));
+	memcpy(draw->alpha_minimum, stage_alpha_minimum, sizeof(draw->alpha_minimum));
+	draw->key = *key;
+	draw->has_depth = has_depth;
+	draw->has_color = target_has_color;
+	draw->samples = target_samples;
+	draw->hdr_target = hdr.target;
+	draw->deep = target_deep;
+	/* (the number of the key just bound: pipeline_bind's; a pipeline with
+	the world's light bound by its key, its stand-in told between) */
+	draw->pipeline_number = key->pixel.ambient_occlusion & XGPU_AMBIENT_OCCLUSION_WORLD ? 0 :
+		xgpu_backend_pipeline_number();
+	draw->textures.frame = 0;
+	/* (a pipeline with the world's light: its stand-in's binding between,
+	world_ao_stand_in, the backend told it again) */
+	if (key->pixel.ambient_occlusion & XGPU_AMBIENT_OCCLUSION_WORLD)
+		return;
+	retained.told = draw;
+	retained.told_count = prepare_draw_count;
+	retained.told_sent = xgpu_backend_sent_serial();
+}
+
+/* (each frame) the counts, every 600 frames */
+static void retained_draws_frame(void)
+{
+	if (!retained.enabled && !retained.verify)
+		return;
+	retained.told = NULL;
+	if (device.frame - retained.logged_frame < 600)
+		return;
+	retained.logged_frame = device.frame;
+	platform_log("GPU: retained draws: %lu found (%lu as the draw before's), %lu prepared, not kept: %lu not "
+		"retainable, %lu as what they were made from moved, %lu sampling a target; %lu differed, "
+		"%lu targets differed, %lu hash differed, %lu told differed; moved: memory %lu, choices %lu, images %lu, "
+		"settings %lu, GPU settings %lu, targets %lu", retained.found, retained.found_told, retained.prepared,
+		retained.not_kept, retained.not_kept_moved, retained.not_kept_target, retained.differed, retained.targets_differed,
+		retained.hash_differed, retained.told_differed, retained.moved[0],
+		retained.moved[1], retained.moved[2], retained.moved[3], retained.moved[4], retained.moved[5]);
+	retained.found = retained.found_told = retained.prepared = retained.not_kept = 0;
+	retained.not_kept_moved = retained.not_kept_target = 0;
+	memset(retained.moved, 0, sizeof(retained.moved));
+	retained.targets_differed = 0;
+}
+
 static BOOL prepare_draw(BOOL immediate, unsigned long primitive)
 {
 	struct vertex_shader_object *program = current_program();
@@ -5279,14 +6408,17 @@ static BOOL prepare_draw(BOOL immediate, unsigned long primitive)
 	struct xgpu_pipeline_key pipeline_key, basis;
 	struct xgpu_dynamic_state dynamic;
 	struct xgpu_draw_facts facts;
+	struct xgpu_texture_source sources[D3DTSS_MAXSTAGES];
 	float texture_scale[4][4];
 	BOOL has_depth = FALSE, ready;
 	/* (the draw as no setting changes it: manifest_note_basis) */
 	unsigned long alpha_test_kept;
-	BOOL alpha_passes, soft_basis;
+	BOOL alpha_passes;
+	unsigned int soft_basis;
 	int stage;
 	double traced;
 
+	prepare_draw_count++;
 	preparation.duplicate = FALSE;
 	preparation.sample = preparation.active && preparation.trace &&
 		((preparation.attempts ^ (preparation.attempts >> 6)) & 63) == 0;
@@ -5312,6 +6444,13 @@ static BOOL prepare_draw(BOOL immediate, unsigned long primitive)
 				skip++;
 		}
 	}
+	/* (debug.retained_draws: prepared as an earlier draw was) */
+	{
+		int found = retained_draw_find(program, immediate);
+
+		if (found >= 0)
+			return found != 0;
+	}
 	memset(&key, 0, sizeof(key));
 	key.texture_modes = D3D__RenderState[D3DRS_PSTEXTUREMODES];
 	combiner_state_describe(key.combiner_state, key.texture_modes);
@@ -5320,7 +6459,7 @@ static BOOL prepare_draw(BOOL immediate, unsigned long primitive)
 	can be both sampled and drawn into */
 	preparation_time_add(2, traced);
 	traced = preparation_time();
-	bind_textures(&key, texture_scale);
+	bind_textures(&key, texture_scale, sources);
 	preparation_time_add(0, traced);
 	traced = preparation_time();
 	if (!bind_targets(&has_depth))
@@ -5359,7 +6498,7 @@ static BOOL prepare_draw(BOOL immediate, unsigned long primitive)
 	key.vr_effect = key.multiview == XGPU_MULTIVIEW_EYES ? (unsigned char)vr_gl.effect_depth : 0;
 #endif
 	/* (display.soft_particles: an effect on a flat screen, soft) */
-	soft_basis = !key.vr_effect && inputs.soft_group && key.multiview == XGPU_MULTIVIEW_NONE;
+	soft_basis = !key.vr_effect && key.multiview == XGPU_MULTIVIEW_NONE ? inputs.soft_group : 0;
 	if (!key.vr_effect)
 		key.vr_effect = soft_effect_key(key.multiview);
 	/* the pipeline: the shaders, the fixed-function state, the targets */
@@ -5378,6 +6517,10 @@ static BOOL prepare_draw(BOOL immediate, unsigned long primitive)
 	make of it from (debug.render_manifest) */
 	if (xgpu_manifest_recording())
 		manifest_note_basis(program, &pipeline_key, alpha_test_kept, alpha_passes, soft_basis);
+	/* (display.soft_particles: a first-person weapon's effect over its own
+	pixels, soft, its fade its depth test: soft_effect_key) */
+	if (key.vr_effect == 1 && inputs.soft_group == 2 && xgpu_effect_untested(key.texture_modes, key.sampler_type[0]))
+		pipeline_key.depth_test = 0;
 	/* ...and what the settings make of it as they are now: its targets'
 	samples and format, its alpha test (a sample mask, where the backend
 	has one), its tag (display.hdr: from its blend), and its lighting
@@ -5412,6 +6555,10 @@ static BOOL prepare_draw(BOOL immediate, unsigned long primitive)
 		dynamic_lights_active();
 	facts.environment = inputs.lights_environment;
 	facts.sample_mask = xgpu_backend_capabilities.sample_mask;
+	facts.smooth_lightmaps = inputs.lights_environment && smooth_lightmaps_on();
+	facts.lightmap_stage = ((pipeline_key.pixel.texture_modes >> 10) & 0x1f) == XGPU_TEXTURE_PROJECT2D &&
+		pipeline_key.pixel.sampler_type[2] == _xgpu_sampler_2d &&
+		D3D__TextureState[2][D3DTSS_MAGFILTER] == D3DTEXF_LINEAR;
 	/* (display.ambient_occlusion "world": its light, where its window is
 	given and the draw takes it: world_ao_key) */
 	facts.world = world_ao_key(XGPU_AMBIENT_OCCLUSION_LIGHT_NONE);
@@ -5449,6 +6596,7 @@ static BOOL prepare_draw(BOOL immediate, unsigned long primitive)
 		stats.immediate_draws++;
 	else
 		stats.draws++;
+	retained_draw_keep(sources, (const float (*)[4])texture_scale, &pipeline_key, has_depth, program);
 	xgpu_manifest_note_pipeline(&pipeline_key);
 	preparation_time_add(2, traced);
 	traced = preparation_time();
@@ -5490,6 +6638,7 @@ void halo_gpu_draw_preserved(void (*draw)(void *), void *data)
 	draw(data);
 	memcpy(D3D__RenderState, render_states, sizeof(render_states));
 	memcpy(D3D__TextureState, texture_states, sizeof(texture_states));
+	state_hash_forget();
 	memcpy(device.textures, textures, sizeof(textures));
 	memcpy(device.attributes, attributes, sizeof(attributes));
 	device.vertex_shader = vertex_shader;
@@ -5527,7 +6676,10 @@ void halo_gpu_prepare(int new_map)
 	world_ao.preparing = TRUE;
 	world_ao.twins = FALSE;
 	if (device.gl_ready)
+	{
 		xgpu_backend_prepare();
+		rt_shadows_prepare();
+	}
 }
 
 double halo_thread_cpu_seconds(void)
@@ -6292,7 +7444,9 @@ static void draw_indexed_cutout(D3DPRIMITIVETYPE primitive_type, UINT vertex_cou
 
 	if (stage < 0)
 	{
+		plain_drawing = !inputs.lights_environment;
 		draw_indexed_vertices(primitive_type, vertex_count, index_data);
+		plain_drawing = FALSE;
 		return;
 	}
 	/* (a map's preparation: as one draw too, a model's small in the view, so
@@ -6334,8 +7488,27 @@ static void draw_indexed_vertices(D3DPRIMITIVETYPE primitive_type, UINT vertex_c
 	BOOL mirrored;
 	double traced;
 
-	if (!vertex_count || !index_data || !prepare_draw(FALSE, primitive_type))
+	/* (d3d8_draw_state_kept: as the plain draw prepared last, and nothing
+	prepared since) */
+	BOOL kept = draw_state_kept_asked && plain_drawing && plain_prepared_count == prepare_draw_count &&
+		!preparation.active && !journal_recording && !xgpu_manifest_recording();
+
+#ifdef HALO_VR
+	kept = FALSE;
+#endif
+	if (!vertex_count || !index_data)
 		return;
+	if (!kept)
+	{
+		if (!prepare_draw(FALSE, primitive_type))
+		{
+			plain_prepared_count = ~0UL;
+			return;
+		}
+		plain_prepared_count = plain_drawing ? prepare_draw_count : ~0UL;
+	}
+	else
+		stats.draws++;
 	traced = preparation_time();
 	/* quads are drawn as triangles, from indices made for the draw */
 	mirrored = primitive_type != D3DPT_QUADLIST && xgpu_backend_capabilities.base_vertex &&
@@ -6601,6 +7774,13 @@ void d3d8_clear_viewport_alone(D3DCOLOR color)
 	clear_alone = FALSE;
 }
 
+unsigned long d3d8_target_identity(void *surface)
+{
+	struct render_target_entry *entry = device.gl_ready ? render_target_get((const D3DSurface *)surface) : NULL;
+
+	return entry ? (unsigned long)entry->target.number : 0;
+}
+
 /* ---------- the anti-aliasing passes */
 
 /* display.anti_aliasing's pass over a window's 3D view, before the HUD and
@@ -6658,8 +7838,25 @@ int halo_world_ao_prepass_begin(void)
 		device.depth_stencil != &device.depth_buffer || !(target = render_target_get(&device.back_buffer)))
 		return FALSE;
 	world_ao.prepass = world_ao.sampled = TRUE;
-	xgpu_backend_world_ao_prepass(XGPU_WORLD_AO_PREPASS_BEGIN, target->target.number, NULL);
+	/* (the window's surfaces walked once, played twice; with
+	HALO_WORLD_AO_NO_REPLAY=1, for measuring, walked twice as before) */
+	{
+		static int replay = -1;
+
+		if (replay < 0)
+			replay = getenv("HALO_WORLD_AO_NO_REPLAY") == NULL;
+		world_ao.walk = replay;
+	}
+	if (world_ao.walk)
+		(void)xgpu_backend_world_ao_walk(XGPU_WORLD_AO_PREPASS_BEGIN, target->target.number, NULL);
+	else
+		xgpu_backend_world_ao_prepass(XGPU_WORLD_AO_PREPASS_BEGIN, target->target.number, NULL);
 	return TRUE;
+}
+
+int halo_world_ao_prepass_walked(void)
+{
+	return world_ao.walk;
 }
 
 /* ... done: the occlusion found from it over the window's view (its bounds
@@ -6680,6 +7877,7 @@ void halo_world_ao_prepass_end(short x0, short y0, short x1, short y1, float con
 	if (!target || !world_ao.sampled)
 	{
 		previous_made = 0;
+		world_ao.walk = FALSE;
 		return;
 	}
 	memset(&pass, 0, sizeof(pass));
@@ -6713,7 +7911,259 @@ void halo_world_ao_prepass_end(short x0, short y0, short x1, short y1, float con
 	}
 	previous = pass;
 	previous_made = 1;
-	xgpu_backend_world_ao_prepass(XGPU_WORLD_AO_PREPASS_END, target->target.number, &pass);
+	if (world_ao.walk)
+		world_ao.walk = xgpu_backend_world_ao_walk(XGPU_WORLD_AO_PREPASS_END, target->target.number, &pass) != 0;
+	else
+		xgpu_backend_world_ao_prepass(XGPU_WORLD_AO_PREPASS_END, target->target.number, &pass);
+}
+
+/* ---------- display.temporal_aa's motion (port/linux/game/motion_vectors.c;
+xgpu_stream.h's MOTION) */
+
+/* display.render_scale: the screen's scale the 3D view's (the display's
+times display.render_scale's fraction), its targets of that scale from now
+on; and the display's again */
+static void temporal_scale_render(void)
+{
+	if (temporal.rendering || temporal.factor >= 1.0f)
+		return;
+	temporal.display[0] = screen_scale[0];
+	temporal.display[1] = screen_scale[1];
+	screen_scale[0] *= temporal.factor;
+	screen_scale[1] *= temporal.factor;
+	temporal.rendering = TRUE;
+}
+
+static void temporal_scale_display(void)
+{
+	if (!temporal.rendering)
+		return;
+	screen_scale[0] = temporal.display[0];
+	screen_scale[1] = temporal.display[1];
+	temporal.rendering = FALSE;
+}
+
+/* display.render_scale: a window's 3D view begins (source/render/render.c's
+render_window), drawn at the render scale's targets where it is the screen's
+own (eligible: not a mirror's, a feed's, an extra view's nor the VR mode's
+eyes), before anything of it is drawn, until display.temporal_aa's
+technique upscales it (halo_motion_resolve) or halo_screen_view_end
+stretches it */
+void halo_screen_view_begin(int eligible)
+{
+	temporal_scale_display();
+	if (eligible && device.gl_ready && !screen_view)
+		temporal_scale_render();
+}
+
+/* ... and its window's corners in the game's units, once the view is whole,
+tone mapped, antialiased and through the Panini pass (drawn 0: none drawn,
+its window ended): a view still at the render scale (no technique upscaled
+it) stretched over the window into the screen's back buffer at the
+display's scale (xgpu_stream.h's MOTION _UPSCALE, technique 0: the backend
+scales it as its presentation scales a smaller frame, on Vulkan sharply),
+where the HUD and menus are drawn after it */
+void halo_screen_view_end(int drawn, short x0, short y0, short x1, short y1)
+{
+	struct render_target_entry *source, *destination;
+	struct xgpu_temporal_pass pass;
+	long corners[4];
+	int index;
+
+	if (!temporal.rendering)
+		return;
+	source = drawn && device.gl_ready ? render_target_get(&device.back_buffer) : NULL;
+	temporal_scale_display();
+	if (!source || x1 <= x0 || y1 <= y0 || !(destination = render_target_get(&device.back_buffer)) ||
+		destination == source)
+		return;
+	memset(&pass, 0, sizeof(pass));
+	view_corners(source, x0, y0, x1, y1, corners);
+	for (index = 0; index < 4; index++)
+		pass.corners[index] = (int32_t)corners[index];
+	view_corners(destination, x0, y0, x1, y1, corners);
+	for (index = 0; index < 4; index++)
+		pass.destination[index] = (int32_t)corners[index];
+	pass.technique = 0;
+	pass.hdr = source->target.format == XGPU_FORMAT_RGBA16F;
+	pass.reset = 1;
+	/* (its samples resolved for the stretch to read, where it has them) */
+	if (source->target.samples)
+		render_target_resolve(&source->target);
+	xgpu_backend_temporal(source->target.number, destination->target.number, &pass);
+	destination->target.written = ++render_target_write_serial;
+	destination->last_rendered = device.frame + 1;
+}
+
+int halo_motion_window(int on, float jitter_x, float jitter_y)
+{
+	struct render_target_entry *target;
+
+	motion.on = FALSE;
+	motion.jitter[0] = motion.jitter[1] = 0.0f;
+	motion.lod_bias = 0.0f;
+	/* (the window's 3D view at its own scale from halo_screen_view_begin,
+	until halo_motion_resolve upscales it or halo_screen_view_end stretches
+	it; the screen's back buffer, one sample: not with multisampling) */
+	if (!on || !device.gl_ready || screen_view || anti_aliasing() == _anti_aliasing_msaa ||
+		!(target = render_target_get(&device.back_buffer)) || !(target->target.scale[0] > 0.0f) ||
+		!(target->target.scale[1] > 0.0f))
+	{
+		return FALSE;
+	}
+	motion.on = TRUE;
+	motion.lod_bias = temporal_lod_bias();
+	/* (MetalFX's spatial scaler, where the GPU has no temporal one: an
+	iOS's temporal_metalfx 2; one frame alone, not jittered) */
+	if (motion_vectors_technique() == 3 && xgpu_backend_capabilities.temporal_metalfx == 2)
+		jitter_x = jitter_y = 0.0f;
+	motion.jitter[0] = jitter_x / target->target.scale[0];
+	motion.jitter[1] = jitter_y / target->target.scale[1];
+	return TRUE;
+}
+
+int halo_motion_jitter_phases(void)
+{
+	float fraction = temporal.factor < 1.0f ? temporal.factor : 1.0f;
+	int phases;
+
+	/* (AMD's ffxFsr3GetJitterPhaseCount: 8 times the display's pixels per
+	the render's, squared; NVIDIA's and Apple's guides ask as many) */
+	if (!temporal_upscaling() || !(fraction > 0.0f))
+		return 8;
+	phases = (int)(8.0f / (fraction * fraction));
+	return phases < 8 ? 8 : phases;
+}
+
+void halo_motion_previous_constants(int reg, float const (*values)[4], unsigned long count)
+{
+	long first = reg + XGPU_VERTEX_CONSTANT_BIAS;
+
+	if (!motion.on || first < 0 || first >= XGPU_VERTEX_CONSTANT_COUNT || !count)
+		return;
+	if (first + (long)count > XGPU_VERTEX_CONSTANT_COUNT)
+		count = XGPU_VERTEX_CONSTANT_COUNT - first;
+	/* (the previous frame's registers: past the 192) */
+	xgpu_backend_set_constants(XGPU_STREAM_PREVIOUS_CONSTANTS + (unsigned long)first, values, count);
+}
+
+void halo_motion_objects(int begin)
+{
+	struct render_target_entry *target;
+
+	/* (the span, whatever the setting: the draws' input, journaled) */
+	inputs.motion_objects = begin && device.render_target == &device.back_buffer &&
+		device.depth_stencil == &device.depth_buffer;
+	if (!motion.on || (begin ? motion.objects : !motion.objects))
+		return;
+	motion.objects = FALSE;
+	if (begin && (device.render_target != &device.back_buffer || device.depth_stencil != &device.depth_buffer ||
+		!(target = render_target_get(&device.back_buffer))))
+		return;
+	target = render_target_get(&device.back_buffer);
+	motion.objects = begin != 0;
+	xgpu_backend_motion(begin ? XGPU_MOTION_OBJECTS_BEGIN : XGPU_MOTION_OBJECTS_END, target ? target->target.number : 0,
+		NULL);
+}
+
+/* display.temporal_aa "fsr": the window's colour before its transparent
+draws, for the reactive mask (xgpu_stream.h's MOTION _OPAQUE) */
+void halo_motion_opaque(short x0, short y0, short x1, short y1, int window)
+{
+	struct render_target_entry *target;
+	struct xgpu_motion_pass pass;
+	long corners[4];
+	int index;
+
+	/* (AMD FSR's alone: DLSS has no reactive mask) */
+	if (!motion.on || !temporal_upscaling() || motion_vectors_technique() != 1 ||
+		!(target = render_target_get(&device.back_buffer)))
+		return;
+	memset(&pass, 0, sizeof(pass));
+	view_corners(target, x0, y0, x1, y1, corners);
+	for (index = 0; index < 4; index++)
+		pass.corners[index] = (int32_t)corners[index];
+	pass.motion[0] = (float)window;
+	xgpu_backend_motion(XGPU_MOTION_OPAQUE, target->target.number, &pass);
+}
+
+/* ... and the window's view, resolved, upscaled into the screen's back
+buffer at the display's scale, where its tone map, panini and HUD are drawn
+(xgpu_stream.h's MOTION _UPSCALE): the window (0 to 3), its camera (near
+and far planes, vertical field of view) */
+static void temporal_upscale(struct render_target_entry *source, short x0, short y0, short x1, short y1,
+	int history, int window, float const camera[3])
+{
+	struct render_target_entry *depth = render_target_get(&device.depth_buffer), *destination;
+	struct xgpu_temporal_pass pass;
+	long corners[4];
+	int index;
+
+	memset(&pass, 0, sizeof(pass));
+	view_corners(source, x0, y0, x1, y1, corners);
+	for (index = 0; index < 4; index++)
+		pass.corners[index] = (int32_t)corners[index];
+	pass.jitter[0] = motion.jitter[0] * source->target.scale[0];
+	pass.jitter[1] = motion.jitter[1] * source->target.scale[1];
+	/* (the display's scale from here on: the destination is the back
+	buffer of it) */
+	temporal_scale_display();
+	destination = render_target_get(&device.back_buffer);
+	if (!depth || !destination)
+		return;
+	view_corners(destination, x0, y0, x1, y1, corners);
+	for (index = 0; index < 4; index++)
+		pass.destination[index] = (int32_t)corners[index];
+	pass.window = (uint32_t)(window < 0 ? 0 : window > 3 ? 3 : window);
+	pass.technique = (uint32_t)motion_vectors_technique();
+	pass.hdr = source->target.format == XGPU_FORMAT_RGBA16F;
+	pass.reset = !history;
+	pass.depth = depth->target.number;
+	pass.camera[0] = camera[0];
+	pass.camera[1] = camera[1];
+	pass.camera[2] = camera[2];
+	/* (a world unit is 10 feet) */
+	pass.camera[3] = 3.048f;
+	/* (FSR's RCAS, 0 to 1) */
+	pass.sharpness = (float)config_real("display.temporal_aa_sharpness");
+	pass.sharpness = pass.sharpness > 0.0f ? (pass.sharpness < 1.0f ? pass.sharpness : 1.0f) : 0.0f;
+	xgpu_backend_temporal(source->target.number, destination->target.number, &pass);
+	destination->target.written = ++render_target_write_serial;
+	destination->last_rendered = device.frame + 1;
+}
+
+void halo_motion_resolve(short x0, short y0, short x1, short y1, float const reproject[4][4], int history,
+	int window, float const camera[3])
+{
+	struct render_target_entry *target;
+	struct xgpu_motion_pass pass;
+	long corners[4];
+	float width = (float)(x1 - x0), height = (float)(y1 - y0);
+	int index;
+
+	halo_motion_objects(FALSE);
+	if (!motion.on || !(target = render_target_get(&device.back_buffer)) || !(width > 0.0f) || !(height > 0.0f))
+		return;
+	memset(&pass, 0, sizeof(pass));
+	view_corners(target, x0, y0, x1, y1, corners);
+	for (index = 0; index < 4; index++)
+		pass.corners[index] = (int32_t)corners[index];
+	memcpy(pass.reproject, reproject, sizeof(pass.reproject));
+	/* (the drawn pixels' offset from their clip positions, as normalized
+	coordinates: the screen conversion's half pixel and the jitter, x right,
+	y up) */
+	pass.motion[0] = (0.5f + (float)UI_OFFSET + motion.jitter[0]) * 2.0f / width;
+	pass.motion[1] = -(0.5f + motion.jitter[1]) * 2.0f / height;
+	pass.motion[2] = 1.0f;
+	pass.motion[3] = history ? 1.0f : 0.0f;
+	pass.jitter[0] = motion.jitter[0] * target->target.scale[0];
+	pass.jitter[1] = motion.jitter[1] * target->target.scale[1];
+	pass.jitter[2] = config_boolean("debug.motion_vectors") ? 1.0f : 0.0f;
+	xgpu_backend_motion(XGPU_MOTION_RESOLVE, target->target.number, &pass);
+	/* (display.temporal_aa "fsr": then upscaled, debug.motion_vectors' view
+	of it too) */
+	if (temporal_upscaling())
+		temporal_upscale(target, x0, y0, x1, y1, history, window, camera);
 }
 
 /* display.panini's pass over a window's 3D view (port/linux/game/panini.c),
@@ -7518,10 +8968,18 @@ void WINAPI D3DDevice_Present(CONST RECT *source_rectangle, CONST RECT *destinat
 	}
 	device.frame++;
 	stats.presents++;
+	retained_draws_frame();
 	/* (a light's or a shadow's pass that never said its draws are done
 	clips nothing of the next frame: draw_bounds_state.h) */
 	draw_bounds_state_frame_end(&draw_bounds);
-	report_frame_presented();
+	/* (a frame whose wait woke for a step of the game's clock is counted
+	once its wait has run to the frame's time: sdl_platform.c's
+	platform_frame_wait) */
+	if (!platform_frame_report_held())
+		report_frame_presented();
+	/* (display.dynamic_resolution: the GPU's time weighed, the scale for
+	the next halo_screen_commit) */
+	dynamic_resolution_update();
 	/* (display.hdr: a frame begins with no 3D view drawn) */
 	inputs.hdr_view = FALSE;
 	inputs.hdr_category = -1;
@@ -7684,6 +9142,9 @@ static struct
 	unsigned long unknown;
 	const struct halo_gpu_journal_bitmaps *bitmaps;
 	unsigned char pages[MIRROR_PAGE_SLOTS / 8];
+	/* (played) display.temporal_aa's motion drawn now, and the backend
+	told the objects' span is open (journal_motion_span) */
+	BOOL motion, motion_objects;
 } journal;
 
 /* ---------- geometry by name (#1169)
@@ -7825,6 +9286,84 @@ static BOOL journal_streams_usable(unsigned long first, unsigned long count)
 			return FALSE;
 	}
 	return TRUE;
+}
+
+/* A record's later structure's walk (render_prepared.c's segments) drew
+from its own structure's vertices, which are not loaded as the record plays
+(the stock maps' place holds the structure loaded now; a Custom Edition
+structure's named geometry, or an MCC one's, is not there at all). Its draws
+make the same pipelines from any vertices (a pipeline is made of the
+declaration and the strides, never the vertices' values: a played draw
+draws nothing), so with halo_gpu_journal_elsewhere on, a draw whose
+vertices are not there reads its few from memory a draw played before read
+(journal_elsewhere_note): always memory that is there and readable now. */
+
+static struct
+{
+	BOOL on;
+	/* (a virtual address and its readable bytes) */
+	unsigned long address, bytes;
+} journal_elsewhere;
+
+void halo_gpu_journal_elsewhere(int on)
+{
+	journal_elsewhere.on = on != 0;
+	if (!on)
+		journal_elsewhere.address = journal_elsewhere.bytes = 0;
+}
+
+#define JOURNAL_ELSEWHERE_BYTES 4096UL
+
+/* a played draw's vertices, there and read (first of them): where a draw
+of a structure not loaded can read its own */
+static void journal_elsewhere_note(unsigned long first)
+{
+	const struct vertex_shader_object *declaration = device.vertex_shader;
+	unsigned long index;
+
+	if (journal_elsewhere.bytes >= JOURNAL_ELSEWHERE_BYTES || !declaration)
+		return;
+	for (index = 0; index < declaration->element_count; index++)
+	{
+		unsigned long stream = declaration->elements[index].stream, address;
+
+		if (stream >= 16 || declaration->elements[index].format == XGPU_VERTEX_NONE_FORMAT ||
+			!device.streams[stream].data)
+			continue;
+		address = (unsigned long)PLATFORM_PHYSICAL_TO_VIRTUAL(device.streams[stream].data) +
+			first * device.streams[stream].stride;
+		if (platform_contiguous_readable((const char *)address, JOURNAL_ELSEWHERE_BYTES))
+		{
+			journal_elsewhere.address = address;
+			journal_elsewhere.bytes = JOURNAL_ELSEWHERE_BYTES;
+			return;
+		}
+	}
+}
+
+/* ...and a draw's streams put there (first and count of its vertices
+read), where it is on: TRUE if it can be played so */
+static BOOL journal_elsewhere_place(unsigned long first, unsigned long count)
+{
+	const struct vertex_shader_object *declaration = device.vertex_shader;
+	unsigned long index;
+
+	if (!journal_elsewhere.on || !journal_elsewhere.bytes || !declaration)
+		return FALSE;
+	for (index = 0; index < declaration->element_count; index++)
+	{
+		unsigned long stream = declaration->elements[index].stream, stride;
+
+		if (stream >= 16 || declaration->elements[index].format == XGPU_VERTEX_NONE_FORMAT)
+			continue;
+		stride = device.streams[stream].stride;
+		if ((stride ? stride * count : 64) > journal_elsewhere.bytes)
+			return FALSE;
+		device.streams[stream].data = (DWORD)(PLATFORM_VIRTUAL_TO_PHYSICAL(journal_elsewhere.address) -
+			first * stride);
+		journal_lost_streams &= ~(1u << stream);
+	}
+	return journal_streams_usable(first, count);
 }
 
 /* the textures, surfaces and palettes made, in order, and the vertex shaders
@@ -8351,6 +9890,7 @@ static void journal_settings_blind_of(unsigned long words[3], const struct draw_
 	words[2] = (unsigned long)(of->hdr_view != 0) | (unsigned long)(of->lights_count > 0) << 1 |
 		(unsigned long)(of->lights_environment != 0) << 2 | (unsigned long)of->world_span << 3;
 	words[2] |= (unsigned long)(of->soft_group != 0) << 16;
+	words[2] |= (unsigned long)(of->motion_objects != 0) << 17;
 }
 
 static void journal_settings_blind(unsigned long words[3])
@@ -8447,8 +9987,9 @@ group, the stages' texture regions and the high-res text's atlas as itself;
 10: a bitmap's tag as the record keeps it, halo_gpu_journal_bitmaps' keep;
 11: a view the screen's size played back at the screen's size now,
 JOURNAL_VIEW_SCREEN; 12: the front end's inputs whole, struct draw_inputs;
-13: a stream's memory by its geometry's name and offset, #1169) */
-#define JOURNAL_FORM 13
+13: a stream's memory by its geometry's name and offset, #1169; 14: the
+objects' span for display.temporal_aa, draw_inputs' motion_objects) */
+#define JOURNAL_FORM 14
 
 unsigned int halo_gpu_journal_form(void)
 {
@@ -8484,6 +10025,7 @@ static void journal_restore(const struct journal_state *state)
 
 	memcpy(D3D__RenderState, state->render_state, sizeof(state->render_state));
 	memcpy(D3D__TextureState, state->texture_state, sizeof(state->texture_state));
+	state_hash_forget();
 	for (stage = 0; stage < D3DTSS_MAXSTAGES; stage++)
 	{
 		device.textures[stage] = journal_resolve(&state->textures[stage]);
@@ -8517,6 +10059,19 @@ static void journal_restore(const struct journal_state *state)
 	dynamic_lights.halos.count = (int)state->halos_count;
 }
 
+/* display.temporal_aa on as a record plays (journal.motion): the backend
+told where its draws' objects' span opens and closes (draw_inputs'
+motion_objects, journaled whatever the setting), as a walk's
+halo_motion_objects tells it, so that the preparation makes those draws'
+motion variants, whatever the setting was as the record was made */
+static void journal_motion_span(BOOL objects)
+{
+	if (!journal.motion || objects == journal.motion_objects)
+		return;
+	journal.motion_objects = objects;
+	xgpu_backend_motion(objects ? XGPU_MOTION_OBJECTS_BEGIN : XGPU_MOTION_OBJECTS_END, 0, NULL);
+}
+
 static void journal_play(unsigned long op, const struct journal_state *state)
 {
 	static WORD indices[4];
@@ -8524,11 +10079,14 @@ static void journal_play(unsigned long op, const struct journal_state *state)
 	float z;
 
 	journal_restore(state);
+	journal_motion_span(inputs.motion_objects != 0);
 	switch (op)
 	{
 	/* (a draw whose vertices are not there now: skipped, unknown, #1169) */
 	case JOURNAL_DRAW:
-		if (!journal_streams_usable(state->start, journal_vertices(state->primitive, state->count)))
+		if (journal_streams_usable(state->start, journal_vertices(state->primitive, state->count)))
+			journal_elsewhere_note(state->start);
+		else if (!journal_elsewhere_place(state->start, journal_vertices(state->primitive, state->count)))
 		{
 			journal.unknown++;
 			break;
@@ -8539,7 +10097,9 @@ static void journal_play(unsigned long op, const struct journal_state *state)
 	case JOURNAL_DRAW_INDEXED:
 		device.base_vertex_index = state->base_vertex + state->minimum;
 		/* (its indices all 0: the one vertex at its base) */
-		if (!journal_streams_usable(device.base_vertex_index, 1))
+		if (journal_streams_usable(device.base_vertex_index, 1))
+			journal_elsewhere_note(device.base_vertex_index);
+		else if (!journal_elsewhere_place(device.base_vertex_index, 1))
 		{
 			journal.unknown++;
 			break;
@@ -8740,12 +10300,22 @@ int halo_gpu_journal_replay(const unsigned int *words, unsigned int count, const
 	journal_recording = FALSE;
 	journal.bitmaps = bitmaps;
 	journal.unknown = 0;
+	/* (display.temporal_aa: the objects' motion drawn in play, as
+	halo_motion_window draws it; the technique's own passes then prepared
+	too, as a walk's window's resolve prepares them) */
+	journal.motion = motion_vectors_technique() != 0 && anti_aliasing() != _anti_aliasing_msaa;
+	journal.motion_objects = FALSE;
 	memset(&journal.last, 0, sizeof(journal.last));
 	well_formed = journal_read((const uint32_t *)words, count, &journal.last, PLATFORM_CONTIGUOUS_SIZE,
 		MIRROR_PAGE_SIZE, &reader);
+	journal_motion_span(FALSE);
+	if (journal.motion)
+		xgpu_backend_motion(XGPU_MOTION_RESOLVE, 0, NULL);
+	journal.motion = FALSE;
 
 	memcpy(D3D__RenderState, saved.render_states, sizeof(saved.render_states));
 	memcpy(D3D__TextureState, saved.texture_states, sizeof(saved.texture_states));
+	state_hash_forget();
 	memcpy(device.textures, saved.textures, sizeof(saved.textures));
 	memcpy(device.palettes, saved.palettes, sizeof(saved.palettes));
 	device.render_target = saved.render_target;

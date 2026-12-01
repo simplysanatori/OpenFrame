@@ -165,6 +165,12 @@ and brought down, #671) */
 /* display.soft_particles: the effects soft against the scene's depth, as
 the VR mode's eyes draw them (#1116) */
 #define GRAPHICS_SOFT_PARTICLES "true"
+/* display.alpha_coverage: an alpha-tested texture's levels keep its first's
+coverage (#1223) */
+#define GRAPHICS_ALPHA_COVERAGE "true"
+/* display.smooth_lightmaps: the level's baked light filtered by a cubic
+B-spline in the lightmap pass (#1225) */
+#define GRAPHICS_SMOOTH_LIGHTMAPS "true"
 /* display.astc_textures: "auto" everywhere (iPhones, through Metal; Android
 phones without BC, through Vulkan: seen right on a Pixel 11 Pro's PowerVR) */
 #define ASTC_TEXTURES_DEFAULT "\"auto\""
@@ -235,6 +241,13 @@ static const struct config_setting config_settings[] =
 		"display's pixels, and the HUD is drawn at the scale too; Vulkan scales\n"
 		"up sharply (whole multiples of the pixels, then smoothed), and it\n"
 		"multiplies display.supersampling." },
+	{ "display.dynamic_resolution", _config_boolean, "false", "HALO_DYNAMIC_RESOLUTION", _environment_value,
+		_platform_desktop,
+		"On a computer: lower the render scale, in steps of 0.05 down to 0.5,\n"
+		"while the graphics card cannot keep to the display's refresh rate (or\n"
+		"display.max_fps where that is lower), and raise it again up to\n"
+		"display.render_scale as it can, checked each second. Best with\n"
+		"display.temporal_aa. The game plays the same." },
 	{ "display.window_size", _config_string, "\"\"", "HALO_WINDOW_SIZE", _environment_value, _platform_desktop,
 		"The window's size, \"<width>x<height>\" (\"1920x1080\"), 640x480 or more (it\n"
 		"can be resized). Empty: display.window_scale's." },
@@ -302,6 +315,21 @@ static const struct config_setting config_settings[] =
 		"or \"smaa\" smooth the 3D view once it is drawn (the HUD and menus stay\n"
 		"sharp); \"msaa2x\", \"msaa4x\" or \"msaa8x\" draw with that many samples\n"
 		"a pixel. Each combines with display.supersampling." GRAPHICS_CHOOSES },
+	{ "display.temporal_aa", _config_string, "\"off\"", "HALO_TEMPORAL_AA", _environment_value, _platform_all,
+		"A temporal technique over the 3D view, at any render scale (the native\n"
+		"one too): \"off\"; \"fsr\", AMD FSR 3.1's upscaler (Vulkan: Linux,\n"
+		"Windows, Android), which takes display.anti_aliasing's place and draws\n"
+		"the HUD at the display's resolution; \"dlss\", NVIDIA DLSS (DLAA at\n"
+		"render scale 1), the same way, on Vulkan with an NVIDIA GPU where the\n"
+		"game has its DLSS module (else off); \"metalfx\", Apple MetalFX's\n"
+		"temporal scaler, the same way, on Metal (macOS, iOS; else off). Not in\n"
+		"VR (docs/temporal-aa.md)." },
+	{ "display.temporal_aa_sharpness", _config_real, "0.8", "HALO_TEMPORAL_AA_SHARPNESS", _environment_value,
+		_platform_all,
+		"How much display.temporal_aa \"fsr\" or \"metalfx\" sharpens its\n"
+		"picture, 0.0 to 1.0: AMD FSR's own sharpening (RCAS; MetalFX's output\n"
+		"through the same), which offsets the softness of a render scale below\n"
+		"1. 0.0 none. DLSS ignores it." },
 	{ "display.supersampling", _config_real, "1.0", "HALO_SUPERSAMPLING", _environment_value, _platform_desktop,
 		"Draw the game at this many times the display's resolution each way, 1.0\n"
 		"to 2.0, and scale it down to the display: smoother edges and finer\n"
@@ -446,6 +474,14 @@ static const struct config_setting config_settings[] =
 		_environment_value, _platform_all,
 		"The size the objects' shadows are drawn at, in pixels each way: 128 as\n"
 		"on the Xbox, or 256, 512 or 1024 for smoother edges, as soft." GRAPHICS_CHOOSES },
+	{ "display.shadows", _config_string, "\"classic\"", "HALO_SHADOWS", _environment_value, _platform_all,
+		"The objects' shadows on the level: \"classic\" as the game draws them\n"
+		"(each drawn into a map, blurred and laid over the ground under it), or\n"
+		"\"ray_traced\": each traced by the GPU's ray queries through the\n"
+		"objects' own shapes, in the same direction and darkness, soft at their\n"
+		"edges, with none of the classic shadows' work on the processor; where\n"
+		"the GPU and its Vulkan driver have ray queries (\"classic\" elsewhere,\n"
+		"Metal included). docs/world-ao.md, \"Ray-traced shadows\"." },
 	{ "display.menus", _config_string, "\"pc\"", "HALO_MENUS", _environment_value, _platform_all,
 		"The menus: \"pc\" for the PC version's main menu (port/assets/menus,\n"
 		"and a menus folder here for your own), \"xbox\" for the Xbox's." },
@@ -489,6 +525,20 @@ static const struct config_setting config_settings[] =
 		"stick (or W, A, S, D), the look, the fire trigger and the actions held\n"
 		"(grenade, melee, jump, crouch, reload, action, swap, flashlight). In a\n"
 		"demo's playback, the recorded input. Hide HUD hides it." },
+	{ "display.subtitles", _config_boolean, "false", "HALO_SUBTITLES", _environment_value, _platform_all,
+		"Show the campaign's dialogue (the radio, the cutscenes, the Marines'\n"
+		"conversations) as subtitles at the bottom of the screen while each line\n"
+		"plays, with its speaker where the sound's name gives it. The lines are\n"
+		"read from your own copy of Halo: The Master Chief Collection, installed\n"
+		"with Steam (paths.steam finds another library); without it none are\n"
+		"shown. Nothing of MCC's comes with the game." },
+	{ "display.subtitles_language", _config_string, "\"game\"", "HALO_SUBTITLES_LANGUAGE", _environment_value,
+		_platform_all,
+		"The subtitles' language: \"game\" (game.language's, English for\n"
+		"none) or one of MCC's: \"english\", \"french\", \"german\", \"italian\",\n"
+		"\"spanish\", \"latam_spanish\", \"portuguese\", \"japanese\", \"korean\",\n"
+		"\"chinese\" or \"chinese_simplified\". A line with letters the game's\n"
+		"font cannot draw is shown in English." },
 	{ "display.perf_overlay", _config_string, "\"off\"", "HALO_PERF_OVERLAY", _environment_value, _platform_all,
 		"The performance overlay at the bottom right: \"off\"; \"simple\", the\n"
 		"frame rate averaged over half a second, green at 30 and over (the\n"
@@ -672,6 +722,11 @@ static const struct config_setting config_settings[] =
 		"dialogue), 0.0 to 1.0 (of audio.volume)." },
 	{ "audio.effects_volume", _config_real, "1.0", "HALO_EFFECTS_VOLUME", _environment_value, _platform_all,
 		"The volume of every other sound, 0.0 to 1.0 (of audio.volume)." },
+	{ "audio.background_volume", _config_real, "1.0", "HALO_BACKGROUND_VOLUME", _environment_value,
+		_platform_desktop,
+		"The volume while the game's window is in the background (another window\n"
+		"in front of it, or minimized), 0.0 to 1.0 of what it plays; 0.0 mutes\n"
+		"it. It fades there and back in 10 ms. 1.0 keeps it as it is." },
 	{ "audio.buffer_frames", _config_integer, "0", "HALO_AUDIO_BUFFER_FRAMES", _environment_value,
 		_platform_desktop,
 		"The frames the sound device asks for at a time, at 48 kHz (64 to 8192):\n"
@@ -704,6 +759,12 @@ static const struct config_setting config_settings[] =
 		"right. The menus, music and HUD are not placed. On 5.1 the same, on\n"
 		"the front and back pairs of speakers, as the Xbox's Dolby Digital.\n"
 		"The VR mode keeps vr.hrtf." },
+	{ "audio.hrtf_file", _config_string, "\"\"", "HALO_AUDIO_HRTF_FILE", _environment_value, _platform_all,
+		"A SOFA file of measured head-related impulse responses (AES69,\n"
+		"SimpleFreeFieldHRIR) to hear the world's sounds through, in place of\n"
+		"the Xbox's HRTF: fitted when the game starts into the same nine bands\n"
+		"and one delay a direction, so it costs the same. Empty: the Xbox's.\n"
+		"A file that cannot be read is logged, and the Xbox's used." },
 	{ "audio.resampler", _config_string, "\"xbox\"", "HALO_AUDIO_RESAMPLER", _environment_value, _platform_all,
 		"How sounds are converted to the output's rate: \"xbox\" as the\n"
 		"Xbox did, through its short low pass, which lets a little of the\n"
@@ -1637,6 +1698,13 @@ static const struct config_setting config_settings[] =
 		"Reloading.", _scope_keyboard },
 	{ "controls.zoom", _config_string, "\"Mouse Right, Z\"", "HALO_KEY_ZOOM", _environment_value, _platform_all,
 		"Zooming the scope.", _scope_keyboard },
+	{ "controls.zoom_in", _config_string, "\"\"", "HALO_KEY_ZOOM_IN", _environment_value, _platform_all,
+		"Zooming the scope in a step, as MCC does, to its closest and no further\n"
+		"(Zoom cycles back out). \"Wheel Up\" zooms with the mouse's wheel.\n"
+		"Unbound by default.", _scope_keyboard },
+	{ "controls.zoom_out", _config_string, "\"\"", "HALO_KEY_ZOOM_OUT", _environment_value, _platform_all,
+		"Zooming the scope out a step, as MCC does, to no zoom at all. \"Wheel\n"
+		"Down\" zooms out with the mouse's wheel. Unbound by default.", _scope_keyboard },
 	{ "controls.switch_weapon", _config_string, "\"Wheel, 1\"", "HALO_KEY_SWITCH_WEAPON", _environment_value,
 		_platform_all,
 		"Switching weapons.", _scope_keyboard },
@@ -1733,7 +1801,9 @@ static const struct config_setting config_settings[] =
 		"The steps a second of what a player feels in their hands: their own\n"
 		"movement and aim, projectiles and thrown items: 30 (as the game was\n"
 		"made), 60 or 120, in steps inside the game's 30 ticks a second, which\n"
-		"everything else keeps. For games of this computer alone: the campaign,\n"
+		"everything else keeps. Aim and shots are taken each step, so a moving\n"
+		"target can be hit more often at 60 and 120; a hit's damage is the same.\n"
+		"For games of this computer alone: the campaign,\n"
 		"split screen and games with bots. Network games play at the rate they\n"
 		"agreed on (a Legacy game's 30, a GOAT H1 game's network.sim_rate), and\n"
 		"saved films at 30, whatever this is." },
@@ -1918,6 +1988,19 @@ static const struct config_setting config_settings[] =
 		"drew where they cut into them; false draws them as the Xbox did. Not\n"
 		"your own weapon's effects. Where the renderer draws it (Vulkan's)."
 		GRAPHICS_CHOOSES },
+	{ "display.alpha_coverage", _config_boolean, GRAPHICS_ALPHA_COVERAGE, "HALO_ALPHA_COVERAGE", _environment_value,
+		_platform_all,
+		"Distant fences, grates and leaves keep their density instead of thinning\n"
+		"out and shimmering: the smaller versions of a cut-out texture keep as\n"
+		"many of their texels drawn as the full-size one has, made once as it is\n"
+		"read. false draws them as the Xbox did."
+		GRAPHICS_CHOOSES },
+	{ "display.smooth_lightmaps", _config_boolean, GRAPHICS_SMOOTH_LIGHTMAPS, "HALO_SMOOTH_LIGHTMAPS",
+		_environment_value, _platform_all,
+		"The level's baked lighting filtered smoothly, so that its coarse texels\n"
+		"don't show as stair steps and diamonds on walls and floors at high\n"
+		"resolutions; false filters it as the Xbox did."
+		GRAPHICS_CHOOSES },
 	{ "display.shield_color", _config_string, "\"default\"", "HALO_SHIELD_COLOR", _environment_value, _platform_all,
 		"Your energy shield's color, as this machine draws it: \"default\" (the\n"
 		"shield's own) or a multiplayer armor color: white, black, red, blue,\n"
@@ -2089,6 +2172,12 @@ static const struct config_setting config_settings[] =
 		"Hosting a GOAT H1 game: its tick rate, 30, 60 or 120 (game.sim_rate's\n"
 		"steps), which every machine of it takes as the game starts. A Legacy game\n"
 		"plays at 30." },
+	{ "network.client_budget", _config_integer, "256", "HALO_NET_CLIENT_BUDGET", _environment_value, _platform_all,
+		"Hosting: the most KB a second the game's datagrams send each client\n"
+		"before what that client cannot react to (players and moving objects\n"
+		"far from its players and out of their sight) goes to it less often, at\n"
+		"most four times less (under a second apart). What is near its players\n"
+		"or in their sight is never held back. 0: no budget." },
 	/* OpenFrame: true (OpenH1's is false since build-2188): OpenCE players, and
 	OpenH1 builds of another protocol (as OpenCE players), join OpenFrame's
 	games, for the most players to play with */
@@ -2727,6 +2816,9 @@ static const struct config_setting config_settings[] =
 	{ "debug.network_test_hitch", _config_real, "0.0", "HALO_NETWORK_TEST_HITCH", _environment_value, _platform_all,
 		"As debug.network_test_vehicle seats the player, the frame stops for this\n"
 		"many seconds, as a stall of the renderer or the VR runtime would; 0 never." },
+	{ "debug.network_test_step_cost", _config_real, "0.0", "HALO_NETWORK_TEST_STEP_COST", _environment_value, _platform_all,
+		"A network game's client spends this many milliseconds more on each step\n"
+		"(sub-step at 60 and 120) it runs, as a slower computer would; 0 none." },
 	{ "debug.bsp_switch_test", _config_real, "0.0", "HALO_BSP_SWITCH_TEST", _environment_value, _platform_all,
 		"Every this many seconds of a campaign level the game switches to its next\n"
 		"structure bsp, as a load zone does, puts the player in it and logs the\n"
@@ -2847,6 +2939,13 @@ static const struct config_setting config_settings[] =
 		"machines of twice it), to test the netcode as over the internet; 0 none." },
 	{ "debug.network_loss", _config_real, "0.0", "HALO_NETWORK_LOSS", _environment_value, _platform_all,
 		"Percent of datagrams received that are dropped, for the same; 0 none." },
+	{ "debug.network_forms_before", _config_boolean, "false", "HALO_NETWORK_FORMS_BEFORE",
+		_environment_set_is_true, _platform_all,
+		"Send an OpenH1 game's messages in the forms and at the rates before\n"
+		"they were cut down (the players' states at every sub-step, the tick\n"
+		"states, objects, controls, relayed input and predictions unpacked, the\n"
+		"statistics and inventories every second); to compare the two, and as\n"
+		"a fallback." },
 	{ "debug.network_relay_only", _config_boolean, "false", "HALO_NETWORK_RELAY_ONLY", _environment_set_is_true,
 		_platform_all,
 		"Send internet play's tunnel packets to other players only through a\n"
@@ -3014,6 +3113,21 @@ static const struct config_setting config_settings[] =
 	{ "debug.voice_test", _config_boolean, "false", "HALO_VOICE_TEST", _environment_set_is_true, _platform_all,
 		"Voice chat's automated tests: a tone instead of the microphone, and\n"
 		"each voice heard logged once a second." },
+	{ "debug.network_timing_before", _config_boolean, "false", "HALO_NETWORK_TIMING_BEFORE", _environment_set_is_true,
+		_platform_all,
+		"A network game's machine whose frames nobody sees (a headless host or\n"
+		"client) reads its datagrams before it waits for its next step, not\n"
+		"after (a datagram that came in the wait then ran a step later); a host\n"
+		"sends on what it read just before its step in a datagram of its own;\n"
+		"a host that draws reads its datagrams only at its frames, not while\n"
+		"each waits for the display; and a client's clock takes no account of\n"
+		"its frames: as before, to compare the two, and as a fallback." },
+	{ "debug.network_latency_trace", _config_string, "\"\"", "HALO_NETWORK_LATENCY_TRACE", _environment_value,
+		_platform_all,
+		"A file to write, in a network game, when each of the players' control\n"
+		"changes was sampled, sent, received, read, applied and shown on this\n"
+		"machine (the network tests' latency by hop: tools/net_latency.py joins\n"
+		"the machines' files); empty, none." },
 	{ "debug.latency_log", _config_string, "\"\"", "HALO_LATENCY_LOG", _environment_value, _platform_all,
 		"A file to write a line to for each press of the fire control and each\n"
 		"move from standing of the first player, on the controller and the mouse,\n"
@@ -3085,7 +3199,14 @@ static const struct config_setting config_settings[] =
 		"time the mixing takes." },
 	{ "debug.audio_record", _config_string, "\"\"", "HALO_AUDIO_RECORD", _environment_value, _platform_desktop,
 		"Record the game's sound, as it plays (with or without a device), to\n"
-		"this WAV file (48 kHz, 16-bit stereo), for automated tests; empty none." },
+		"this WAV file (48 kHz), for automated tests; empty none. Written by a\n"
+		"thread of its own, never the mixer's (debug.audio_record_format)." },
+	{ "debug.audio_record_format", _config_string, "\"float\"", "HALO_AUDIO_RECORD_FORMAT", _environment_value,
+		_platform_desktop,
+		"What debug.audio_record writes: \"float\" 32-bit float with every\n"
+		"output channel (5.1's six), the mix before the limiter and the master\n"
+		"stage, nothing over full scale cut; \"stereo16\" 16-bit stereo (the\n"
+		"front pair, on 5.1) as heard, after them, as it was." },
 	{ "debug.dsound_log", _config_string, "\"\"", "HALO_DSOUND_LOG", _environment_value, _platform_desktop,
 		"Log every DirectSound call the game makes, with its time, to this\n"
 		"file, and the sound data of the packets it submits to the same name\n"
@@ -3247,6 +3368,10 @@ static const struct config_setting config_settings[] =
 	{ "debug.world_ao_view", _config_boolean, "false", "HALO_WORLD_AO_VIEW", _environment_value, _platform_all,
 		"With display.ambient_occlusion \"world\", the surfaces it shades drawn as\n"
 		"its occlusion alone, in grey." },
+	{ "debug.motion_vectors", _config_boolean, "false", "HALO_MOTION_VECTORS", _environment_value, _platform_all,
+		"With display.temporal_aa on, each pixel's motion since the frame before\n"
+		"drawn over the 3D view as colour: grey still, red to the right, green\n"
+		"downward, full at 8 pixels a frame." },
 	{ "debug.world_ao_inline", _config_boolean, "false", "HALO_WORLD_AO_INLINE", _environment_value, _platform_all,
 		"With display.ambient_occlusion \"world\", each surface finds its own\n"
 		"occlusion as it draws (as before it was found once a pixel), to compare." },
@@ -3294,6 +3419,17 @@ static const struct config_setting config_settings[] =
 		"structure's shader, an effect, the HUD, a menu widget, text), for the\n"
 		"inspector's replay of a recording (HALO_RENDER_RECORD; port/macos/README.md).\n"
 		"The backends draw nothing for them; off, nothing is sent." },
+	{ "debug.retained_draws", _config_boolean, "true", "HALO_RETAINED_DRAWS", _environment_value, _platform_all,
+		"Keep each draw's preparation (its textures' description and its\n"
+		"pipeline) and use it again for a later draw made from the same states,\n"
+		"program, textures and targets: a model's parts drawn for each player,\n"
+		"a run of decals. The pictures the same. HALO_RETAINED_DRAWS=0 prepares\n"
+		"every draw as before." },
+	{ "debug.retained_draws_verify", _config_boolean, "false", "HALO_RETAINED_DRAWS_VERIFY", _environment_set_is_true,
+		_platform_all,
+		"Prepare each draw debug.retained_draws would find kept anyway, and log\n"
+		"where the kept preparation differs (and a state written past its\n"
+		"setters). For checking debug.retained_draws." },
 	{ "debug.gpu_validation", _config_boolean, "false", "HALO_GPU_VALIDATION", _environment_set_is_true, _platform_all,
 		"Report the graphics API's errors in the log: Vulkan's validation layers\n"
 		"(which must be installed)." },
@@ -4828,6 +4964,8 @@ static const struct
 	{ "display.dynamic_lights", "\"classic\"" },
 	{ "display.ambient_occlusion", "\"off\"" },
 	{ "display.soft_particles", "false" },
+	{ "display.alpha_coverage", "false" },
+	{ "display.smooth_lightmaps", "false" },
 	{ "game.enhanced_animations", "false", 1 },
 	{ "display.menu_fade", "true", 1 },
 };
@@ -5157,6 +5295,8 @@ static const struct
 	{ "display.resolution_scaling", { "native", "original", NULL }, NULL },
 	{ "display.anti_aliasing", { "off", "fxaa", "smaa", "ssaa2x", "msaa2x", "msaa4x", "msaa8x", NULL }, NULL },
 	{ "display.ambient_occlusion", { "off", "world", "ray_traced", NULL }, "off" },
+	{ "display.temporal_aa", { "off", "fsr", "dlss", "metalfx", NULL }, "off" },
+	{ "display.shadows", { "classic", "ray_traced", NULL }, "classic" },
 	{ "display.astc_textures", { "auto", "always", "off", NULL }, NULL },
 	{ "display.picture_position", { "center", "top", "bottom", NULL }, NULL },
 	{ "display.orientation", { "landscape", "portrait", "auto", NULL }, NULL },
@@ -5174,12 +5314,15 @@ static const struct
 	{ "display.player_names", { "all", "allies", "enemies", "none", NULL }, NULL },
 	{ "display.scoreboard_team_layout", { "teams", "score", NULL }, NULL },
 	{ "display.chat_style", { "colors", "white", NULL }, NULL },
+	{ "display.subtitles_language", { "game", "english", "french", "german", "italian", "spanish", "latam_spanish",
+		"portuguese", "japanese", "korean", "chinese", "chinese_simplified", NULL }, "game" },
 	{ "display.shield_glow_intensity", { "default", "light_show", NULL }, NULL },
 	{ "display.shield_color", { "default", "white", "black", "red", "blue", "gray", "yellow", "green", "pink",
 		"purple", "cyan", "cobalt", "orange", "teal", "sage", "brown", "tan", "maroon", "salmon", NULL }, NULL },
 	{ "audio.resampler", { "xbox", "sinc", "linear", NULL }, NULL },
 	{ "audio.spatial", { "auto", "headphones", "speakers", NULL }, "auto" },
 	{ "audio.listening_mode", { "default", "night", NULL }, "default" },
+	{ "debug.audio_record_format", { "float", "stereo16", NULL }, "float" },
 	{ "audio.voice_chat", { "push_to_talk", "open_mic", "off", NULL }, NULL },
 	{ "input.touch_controls", { "auto", "on", "off", NULL }, NULL },
 	{ "input.touch_crouch", { "toggle", "hold", NULL }, NULL },

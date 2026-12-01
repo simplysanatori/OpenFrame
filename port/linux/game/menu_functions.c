@@ -138,6 +138,8 @@ their handlers open opens.
 /* (internet play's server browser: the platform layer's) */
 #include "../src/p2p.h"
 #include "../src/browser_favorites.h"
+#include "../src/dlss_addon.h"
+#include "subtitles.h" /* port: port/linux/game/subtitles.c */
 /* (the server browser's master servers, and Server Setup's publisher key) */
 #include "../src/master_list.h"
 #include "../src/player_link.h" /* port: port/linux/src/player_link.c */
@@ -145,7 +147,6 @@ their handlers open opens.
 #include "../src/report.h"
 #include "benchmark.h" /* port: port/linux/game/benchmark.c */
 #include "../src/game_caches.h" /* port: port/linux/src/game_caches.c */
-#include "../src/map_sources.h" /* port: port/linux/src/map_sources.c */
 #include "text_filter.h"
 /* (the party: party_menu.inc) */
 #include "party.h"
@@ -2873,7 +2874,6 @@ static boolean settings_profile_new(struct widget_instance *widget, struct event
 
 static void settings_weapon_reset(struct widget_instance *screen);
 static void clear_caches_press(void);
-static void add_maps_press(void);
 /* Settings' search, the menu engine's (settings_search_menu.inc) */
 static boolean settings_search_open(struct widget_instance *widget, boolean *widget_deleted);
 static void settings_search_edit(struct widget_instance *widget);
@@ -2997,12 +2997,6 @@ static boolean settings_function(char const *name, struct widget_instance *widge
 		port/linux/src/game_caches.c) */
 		clear_caches_press();
 	}
-	else if (!strcmp(name, "add maps"))
-	{
-		/* (ADD MAPS: asked, then the maps screen asked for at the next
-		start, port/linux/src/map_sources.c) */
-		add_maps_press();
-	}
 	else if (!strcmp(name, "benchmark"))
 	{
 		/* (RUN BENCHMARK: begun from the main menu, at its pacing as this
@@ -3104,6 +3098,38 @@ static boolean settings_condition_term(struct widget_instance *list, char const 
 	/* (the renderer draws display.soft_particles: Vulkan's) */
 	if (!strcmp(name, "soft_effects"))
 		return halo_soft_effects_drawn() != 0;
+	/* (the renderer upscales with display.temporal_aa "fsr": Vulkan's; and
+	it is on, its row on another page than the anti-aliasing it replaces) */
+	if (!strcmp(name, "temporal_upscale"))
+		return halo_temporal_upscale_drawn() != 0;
+	/* (... NVIDIA DLSS too: where its module and an NVIDIA GPU are) */
+	if (!strcmp(name, "temporal_dlss"))
+		return halo_temporal_dlss_drawn() != 0;
+	/* (the DLSS add-on's download offered: an NVIDIA GPU with Vulkan, an
+	add-on this build pins; and the add-on installed: dlss_addon.c) */
+	if (!strcmp(name, "dlss_addon_offer"))
+		return dlss_addon_offered() != 0;
+	if (!strcmp(name, "dlss_addon_installed"))
+		return dlss_addon_installed() != 0;
+	/* (... MetalFX: Metal's) */
+	if (!strcmp(name, "temporal_metalfx"))
+		return halo_temporal_metalfx_drawn() != 0;
+	if (!strcmp(name, "temporal_on"))
+	{
+		char technique[16];
+
+		if (!settings_value("display.temporal_aa", technique, sizeof(technique)))
+			return FALSE;
+		return (halo_temporal_upscale_drawn() && !strcmp(technique, "fsr")) ||
+			(halo_temporal_dlss_drawn() && !strcmp(technique, "dlss")) ||
+			(halo_temporal_metalfx_drawn() && !strcmp(technique, "metalfx"));
+	}
+	/* (the renderer has ray queries: display.shadows "ray_traced") */
+	if (!strcmp(name, "ray_queries"))
+		return halo_world_ao_ray_queries() != 0;
+	/* (MCC's install found, whose subtitles display.subtitles shows) */
+	if (!strcmp(name, "mcc_subtitles"))
+		return subtitles_available();
 	if (!strcmp(name, "gyro"))
 		return halo_gyro_found() == 2;
 	/* (the player's Aim Style Modern, on another page than the rows it
@@ -3506,8 +3532,39 @@ static short settings_text_width(long font, wchar_t const *text)
 	return (short)(MAX(text_bounds.x1, cursor.x0) - bounds.x0);
 }
 
+/* how much of a word (its spaces before it counted) goes on a line of its
+own when it is wider than width alone (a folder's path): up to its last '/'
+or '\' that fits, else its last character that fits (at least one); all of
+it when it fits, or while the font is not known */
+static short settings_word_fit(wchar_t const *text, short word, long font, short width)
+{
+	wchar_t piece[128];
+	short start = 0, end, fit = 0, slash = 0;
+
+	while (start < word && text[start] == ' ')
+		start++;
+	if (font == NONE || word - start < 2 || word - start >= (short)NUMBEROF(piece))
+		return word;
+	memcpy(piece, text + start, (word - start) * sizeof(wchar_t));
+	piece[word - start] = 0;
+	if (settings_text_width(font, piece) <= width)
+		return word;
+	for (end = (short)(start + 1); end <= word; end++)
+	{
+		piece[end - start] = 0;
+		if (settings_text_width(font, piece) > width)
+			break;
+		fit = end;
+		if (text[end - 1] == '/' || text[end - 1] == '\\')
+			slash = end;
+		piece[end - start] = text[end];
+	}
+	return slash > start ? slash : MAX(fit, (short)(start + 1));
+}
+
 /* the words in lines that fit across width in the font (the game's line
-breaks, \r\n), broken at spaces; as they are while the font is not known */
+breaks, \r\n), broken at spaces, and a word wider than a line (a path)
+after a slash; as they are while the font is not known */
 static short settings_text_wrap(wchar_t const *text, wchar_t *wrapped, short size, long font, short width)
 {
 	short length = 0, line_start = 0, lines = 1;
@@ -3521,6 +3578,8 @@ static short settings_text_wrap(wchar_t const *text, wchar_t *wrapped, short siz
 			word++;
 		while (text[word] && text[word] != ' ')
 			word++;
+		/* (the rest of a word too wide for a line: the next word) */
+		word = settings_word_fit(text, word, font, width);
 		if (length + word + 2 >= size)
 			break;
 		memcpy(wrapped + length, text, word * sizeof(wchar_t));
@@ -3903,7 +3962,8 @@ static boolean about_panel(struct widget_instance *row, wchar_t *value, wchar_t 
 	for (length = 0; words[length]; length++)
 	{
 	}
-	snprintf(text, sizeof(text), "|%s. Made from the Xbox game's build 01.01.14.2342.", version);
+	snprintf(text, sizeof(text), "|%s. Made from the Xbox game's build 01.01.14.2342.%s%s", version,
+		dlss_addon_attribution() ? " " : "", dlss_addon_attribution() ? dlss_addon_attribution() : "");
 	discord_widen(text, words + length, (short)(SETTINGS_PANEL_TEXT_LENGTH - length));
 	*help = words;
 	return TRUE;
@@ -4010,99 +4070,6 @@ static void clear_caches_press(void)
 	game_caches_request(!clear_caches.requested);
 	clear_caches.asked = 0;
 	clear_caches_measure();
-	ui_play_audio_feedback_sound(SOUND_FORWARD);
-}
-
-/* ---------- Mods' ADD MAPS: its value the sources of maps the game has
-(port/linux/src/map_sources.c, which first_start.c's screen asks too); the
-first press asks, the second asks for that screen at the next start, as
-CLEAR CACHES does */
-
-static struct
-{
-	/* the first press, 0: none */
-	unsigned long asked;
-	/* whether the sources were read since the page showed, and which the
-	game has; whether the screen is asked for */
-	boolean measured;
-	struct map_sources sources;
-	boolean requested;
-} add_maps;
-
-static boolean add_maps_asked(void)
-{
-	return add_maps.asked && system_milliseconds() - add_maps.asked < CLEAR_CACHES_ASK_MILLISECONDS;
-}
-
-static void add_maps_measure(void)
-{
-	map_sources_read_game(&add_maps.sources);
-	add_maps.requested = map_sources_requested() != 0;
-	add_maps.measured = TRUE;
-}
-
-static void add_maps_show(struct widget_instance *list)
-{
-	char text[ROW_TEXT_LENGTH];
-
-	if (!settings_model_row(list, "add_maps"))
-	{
-		add_maps.measured = FALSE;
-		add_maps.asked = 0;
-		return;
-	}
-	if (!add_maps.measured)
-		add_maps_measure();
-	if (add_maps.requested)
-		snprintf(text, sizeof(text), "AT NEXT START");
-	else if (add_maps_asked())
-		snprintf(text, sizeof(text), "SELECT AGAIN");
-	else
-		map_sources_summary(&add_maps.sources, text, sizeof(text));
-	settings_status_set(list, "add_maps", text);
-}
-
-/* the panel's value (the sources) and words for ADD MAPS (the others':
-FALSE) */
-static boolean add_maps_panel(struct widget_instance *row, wchar_t *value, wchar_t const **help)
-{
-	static wchar_t words[SETTINGS_PANEL_TEXT_LENGTH];
-	char summary[32], text[SETTINGS_PANEL_TEXT_LENGTH];
-	boolean custom_edition;
-
-	if (!settings_row_is(row, "add_maps"))
-		return FALSE;
-	map_sources_summary(&add_maps.sources, summary, sizeof(summary));
-	discord_widen(summary, value, ROW_TEXT_LENGTH);
-	custom_edition = add_maps.sources.present[_map_source_custom_edition] != 0;
-	if (add_maps.requested)
-		snprintf(text, sizeof(text), "The maps screen opens the next time the game starts: quit, then start it "
-			"again.|Select ADD MAPS again to keep it closed.");
-	else if (add_maps_asked())
-		snprintf(text, sizeof(text), "Select ADD MAPS again to open the maps screen the next time the game "
-			"starts.");
-	else
-		snprintf(text, sizeof(text), "Xbox maps: installed. Custom Edition's maps: %s.|Select it twice: the "
-			"maps screen opens at the next start, to %s.", custom_edition ? "added" : "not added",
-			custom_edition ? "copy either again" : "add Custom Edition's from its installer");
-	discord_widen(text, words, SETTINGS_PANEL_TEXT_LENGTH);
-	*help = words;
-	return TRUE;
-}
-
-/* "port settings add maps": the first press asks, the second asks for the
-maps screen at the next start; once asked for, a press takes it back */
-static void add_maps_press(void)
-{
-	if (!add_maps.requested && !add_maps_asked())
-	{
-		add_maps.asked = system_milliseconds() | 1;
-		ui_play_audio_feedback_sound(SOUND_CURSOR);
-		return;
-	}
-	map_sources_request(!add_maps.requested);
-	add_maps.asked = 0;
-	add_maps_measure();
 	ui_play_audio_feedback_sound(SOUND_FORWARD);
 }
 
@@ -4625,8 +4592,6 @@ static void settings_panel_show(struct widget_instance *list, short tab)
 		about_panel(row, value, &help);
 		/* (Profile's CLEAR CACHES: their size, and what a press does) */
 		clear_caches_panel(row, value, &help);
-		/* (Mods' ADD MAPS: the maps' sources, and what a press does) */
-		add_maps_panel(row, value, &help);
 		/* (Button Remapping's: a button being taken, a replacement asked) */
 		if (pad_editor_page(screen_of(list)))
 			pad_editor_panel(row, name, value, &help);
@@ -4913,6 +4878,37 @@ static boolean settings_segment_pick(struct widget_instance *widget)
 	return TRUE;
 }
 
+/* "port setting segment" on the Upscaler row that offers NVIDIA DLSS's
+add-on (tools/port_settings.py's temporal_aa_dlss_get): its NVIDIA DLSS
+(DOWNLOAD) chosen opens the add-on's screen (screens/dlss_addon.xml:
+NVIDIA's license, the download), the row's choice kept as it was; FALSE
+for another row (or the new menus' screen not ready) */
+static boolean dlss_addon_segment(struct widget_instance *widget, struct event_record *event, boolean *deleted)
+{
+	struct pc_menu_setting *setting = widget ? settings_setting_of(widget) : NULL;
+	short before, after;
+	int open_deleted = FALSE;
+
+	if (!setting || strcmp(widget->name, "temporal_aa_dlss_get_spinner") || !dlss_addon_offered() ||
+		!menu_screen_open_ready("dlss_addon"))
+	{
+		return FALSE;
+	}
+	before = widget->parameters.list.selected_index;
+	/* (segments: the one clicked, or the next; a spinner: its choice) */
+	if (!widget->visible)
+		settings_segment_pick(widget);
+	after = widget->parameters.list.selected_index;
+	if (after < 0 || after >= setting->value_count || strcmp(setting->values[after], "dlss"))
+		return TRUE;
+	if (before >= 0 && before < setting->value_count && strcmp(setting->values[before], "dlss"))
+		widget->parameters.list.selected_index = before;
+	platform_log("menus: the NVIDIA DLSS add-on's screen opened from Upscaler");
+	menu_screen_open_named(widget, event, "dlss_addon", &open_deleted);
+	*deleted = open_deleted != 0;
+	return TRUE;
+}
+
 /* "port settings page": each frame of a tab's or a page's list */
 static void settings_page_update(struct widget_instance *list)
 {
@@ -4951,7 +4947,6 @@ static void settings_page_update(struct widget_instance *list)
 	settings_rows_conditions(list);
 	discord_account_show(list);
 	clear_caches_show(list);
-	add_maps_show(list);
 	hdr_display_show(list);
 	pad_editor_update(list);
 	controls_page_update(list);
@@ -5381,7 +5376,7 @@ static boolean coop_player2_choose(short controller)
 bindings each */
 
 #define CONTROL_BINDINGS 2
-#define CONTROL_ROWS 8
+#define CONTROL_ROWS 9
 #define CONTROL_NAME_LENGTH 32
 
 /* (a refused change's help shown this long: control_capture_poll) */
@@ -5433,6 +5428,10 @@ static struct
 	/* (ACTIONS' last row, after CLIP: the HUD hidden, source/interface/
 	hud.c) */
 	{ "controls.hide_hud", L"HIDE HUD", 2, FALSE },
+	/* (WEAPONS' last rows, after SWITCH GRENADE: MCC's steps of the zoom, in
+	and out, beside its cycle, player_control.c) */
+	{ "controls.zoom_in", L"ZOOM IN", 1, FALSE },
+	{ "controls.zoom_out", L"ZOOM OUT", 1, FALSE },
 };
 
 static struct
@@ -5588,6 +5587,16 @@ static boolean control_capture_begin(struct widget_instance *widget)
 	return TRUE;
 }
 
+/* whether a binding is pressed by the input name is: the same input, or the
+wheel either way ("Wheel") for a turn of it one way ("Wheel Up", which a
+capture takes), so that Wheel Up taken for Zoom In comes off Switch
+Weapon's Wheel rather than pressing both */
+static boolean control_binding_taken_by(char const *binding, char const *name)
+{
+	return !_stricmp(binding, name) ||
+		(!_stricmp(binding, "Wheel") && (!_stricmp(name, "Wheel Up") || !_stricmp(name, "Wheel Down")));
+}
+
 /* whether clearing the control's bindings that are name (NULL: the one in
 slot) would take its last key: a game control must keep one */
 static boolean control_left_without_key(short control, short slot, char const *name)
@@ -5603,7 +5612,7 @@ static boolean control_left_without_key(short control, short slot, char const *n
 
 		if (!*binding)
 			continue;
-		if (name ? _stricmp(binding, name) != 0 : other_slot != slot)
+		if (name ? !control_binding_taken_by(binding, name) : other_slot != slot)
 			return FALSE;
 		taken = TRUE;
 	}
@@ -5652,7 +5661,7 @@ static void control_capture_poll(void)
 		{
 			for (other_slot = 0; other_slot < CONTROL_BINDINGS; other_slot++)
 			{
-				if (!_stricmp(controls_screen.bindings[other][other_slot], name))
+				if (control_binding_taken_by(controls_screen.bindings[other][other_slot], name))
 					controls_screen.bindings[other][other_slot][0] = 0;
 			}
 		}
@@ -16782,6 +16791,8 @@ boolean pc_menu_event_function_invoke(
 		}
 		else if (!strcmp(name, "port setting segment"))
 		{
+			if (dlss_addon_segment(widget, event, widget_deleted))
+				return TRUE;
 			return settings_segment_pick(widget);
 		}
         else if (!strcmp(name,"port mcc share closed"))

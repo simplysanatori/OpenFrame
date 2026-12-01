@@ -27,10 +27,10 @@ from harness import skip_without_32_bit_abi  # noqa: E402
 SOURCE = "port/linux/src/dsound_sdl.c"
 CASES = ["reference", "impulse", "sines", "aliases", "silent-voice", "mono", "linear", "cut", "cuts", "adpcm", "doppler", "doppler-step",
          "parameter-ramp", "block-size",
-         "limiter", "night", "obstruction", "room-send", "room-send-images", "quiet-levels", "quiet-levels-3d", "resampler-xbox", "resampler-xbox-images", "channels", "surround", "lfe", "spatial-choice", "hrtf-cues", "hrtf-paths", "hrtf-switch", "stereo-in-world",
+         "limiter", "record", "night", "obstruction", "room-send", "room-send-images", "quiet-levels", "quiet-levels-3d", "resampler-xbox", "resampler-xbox-images", "channels", "surround", "lfe", "spatial-choice", "hrtf-cues", "hrtf-paths", "hrtf-switch", "stereo-in-world",
          "stereo-spread",
          "dry-2d",
-         "master-volume", "buffers", "sound-off",
+         "master-volume", "buffers", "sound-off", "background",
          "hand-off-never-waits", "hand-off-settings"]
 
 # a fault in the mixer, and the case that must catch it
@@ -39,7 +39,9 @@ NEGATIVE_CONTROLS = {
                          "(stream->center + 2 - RESAMPLER_ZERO_CROSSINGS) % RESAMPLER_HISTORY"), "reference"),
     "phase-not-blended": (("for (phase = 0; phase <= RESAMPLER_TABLE_STEPS; phase++)",
                            "for (phase = 0; phase <= RESAMPLER_TABLE_STEPS; phase += 2)"), "impulse"),
-    "no-stretch": (("#define RESAMPLER_MAXIMUM_STRETCH 2", "#define RESAMPLER_MAXIMUM_STRETCH 1"), "aliases"),
+    "no-stretch": (("#define RESAMPLER_MAXIMUM_STRETCH 4", "#define RESAMPLER_MAXIMUM_STRETCH 1"), "aliases"),
+    # narrowed only up to 2 times, as it was: a voice at 3 or 4 times the output rate aliases
+    "stretch-2": (("#define RESAMPLER_MAXIMUM_STRETCH 4", "#define RESAMPLER_MAXIMUM_STRETCH 2"), "aliases"),
     "linear-nearest": (("left_frames[0] + (left_frames[1] - left_frames[0]) * fraction", "left_frames[0]"), "linear"),
     # a voice cut off: stopped dead (as it was), not faded, not cut at the hand-off, or a cut playing over the
     # earlier one read past what is left of it
@@ -79,6 +81,9 @@ NEGATIVE_CONTROLS = {
     # the mix at full level (twice the Xbox's), as it was; or held to full scale before it is halved
     "output-not-halved": (("#define OUTPUT_GAIN 0.5f", "#define OUTPUT_GAIN 1.0f"), "limiter"),
     "limited-before-halved": (("#define LIMITER_CEILING 1.0f", "#define LIMITER_CEILING 0.5f"), "limiter"),
+    # debug.audio_record's float file after the limiter (as the 16-bit one was): nothing over full scale
+    "recorded-after-limiter": (("\trecord(output, frames, FALSE);\n\tlimit(output, frames);",
+                                "\tlimit(output, frames);\n\trecord(output, frames, FALSE);"), "record"),
     # obstruction: the reverb's send left bright (as it was), lowered by its LF ratio, or no muffling at all
     "obstruction-send-bright": (("source->Occlusion.lHFLevel +\n\t\t(source->Obstruction.lHFLevel -", "source->Occlusion.lHFLevel +\n\t\t0 * (source->Obstruction.lHFLevel -"),
                                 "obstruction"),
@@ -222,13 +227,20 @@ NEGATIVE_CONTROLS = {
                        "else if (pthread_mutex_lock(&voices_lock))\n\t\treturn;"), "hand-off-never-waits"),
     # Settings > Audio's SOUND: off cut at once (a click), off not held, on never back; a device opened again at
     # every frame, or not for a game started with the sound off (#510)
-    "sound-cut": (("\tif (gain == target)\n\t{", "\tgain = target;\n\tif (gain == target)\n\t{"), "sound-off"),
-    "sound-off-not-held": (("\t\tif (!on)\n\t\t\tmemset(output, 0, frames * channels * sizeof(float));\n", ""),
+    "sound-cut": (("\tif (gain == target && (target == 0.0f || target == 1.0f))\n\t{",
+                   "\tgain = target;\n\tif (gain == target && (target == 0.0f || target == 1.0f))\n\t{"), "sound-off"),
+    "sound-off-not-held": (("\t\tif (target == 0.0f)\n\t\t\tmemset(output, 0, frames * channels * sizeof(float));\n", ""),
                            "sound-off"),
     "sound-never-back": (("\t\tif (gain < target)", "\t\tif (FALSE)"), "sound-off"),
     "device-every-frame": (("&& !open && read_at != changes;", "&& !open;"), "sound-off"),
     "device-never": (("return started && !paced_mix && on && !open && read_at != changes;", "return FALSE;"),
                      "sound-off"),
+    # audio.background_volume: the focus not heard (the gain 1 in the background, as before #1212), or the gain
+    # jumped to it, not faded
+    "background-ignored": (("\tif (!background)\n\t\treturn 1.0f;", "\treturn 1.0f;"), "background"),
+    "background-not-faded": (("\t\tif (gain < target)\n\t\t\tgain = gain + 1.0f / SOUND_FADE_FRAMES",
+                              "\t\tgain = target;\n\t\tif (gain < target)\n\t\t\tgain = gain + 1.0f / SOUND_FADE_FRAMES"),
+                             "background"),
     "setting-not-taken": (("\tstream->room_hf = settings->room_hf;\n", ""), "hand-off-settings"),
 }
 

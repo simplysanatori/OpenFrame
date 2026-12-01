@@ -46,8 +46,10 @@ options' gamma) first, where the setting is not 1.
 */
 
 #include "xgpu_vulkan.h"
+#include "xgpu_vulkan_dlss.h"
 #include "xgpu_vulkan_loading.h"
 #include "xgpu_vulkan_pacing.h"
+#include "xgpu_vulkan_post.h"
 #include "xgpu_vulkan_post_shaders.h"
 #include "host.h"
 #include "host_load_trace.h"
@@ -947,6 +949,9 @@ noted */
 #define ACQUIRE_STALL_NS 2000000000ull
 /* the upload ring */
 #define RING_SIZE (128u * 1024 * 1024)
+/* (bytes past the ring's end, read by none, so that every range of the
+ring is inside the buffer through the constants' descriptor: draw_set_make) */
+#define RING_TAIL (384u * 16)
 /* images' memory, in blocks of this (larger images have their own) */
 #define BLOCK_SIZE (64u * 1024 * 1024)
 #define SAMPLER_CACHE 1024
@@ -1123,6 +1128,10 @@ order, recorded into a secondary command buffer and put into the main one
 at the submission: work outside a pass, or a pass's draws, whose
 vkCmdBeginRendering is made only then, when what the later pieces do
 with its attachments is known (segments_play) */
+/* an image's aspects that make it a depth/stencil image (D24S8's both, a
+stencil alone's one) */
+#define DEPTH_STENCIL_ASPECTS (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
+
 struct pass_attachment
 {
 	/* NULL: none (or the image destroyed since) */
@@ -1146,6 +1155,10 @@ struct segment
 	that owns it (xgpu_vulkan_pass_owner, as it began; NULL none) */
 	const char *ended_by;
 	const char *owner;
+	/* (debug.pass_times) the game's renderer's category of its draws
+	(xgpu_vulkan_pass_category's, plus one: 0 none): an unowned pass's
+	label; without discards, of its draws since its last timestamp */
+	uint32_t category;
 	/* with aside passes: a pass that continues the chain's pass before it
 	(piece), and a chain's first pass, the last of its pieces (its index
 	plus one; segments_play) */
@@ -1160,6 +1173,9 @@ struct segment
 	/* the targets' first layer and views */
 	uint32_t layer, views;
 	struct pass_attachment color, depth;
+	/* display.temporal_aa's motion (xgpu_vulkan_set_motion_target): the
+	second colour attachment, while the objects of a window draw */
+	struct pass_attachment motion;
 };
 
 /* a frame's visibility tests: its queries, and the slot and area of each */
@@ -1231,6 +1247,9 @@ static struct
 
 	struct xgpu_vulkan_capabilities capabilities;
 	VkFormat depth_format;
+	/* XGPU_VULKAN_FORMAT_S8's: S8_UINT where the device draws into it,
+	else the depth's (depth_format_choose) */
+	VkFormat stencil_format;
 	/* NVIDIA's own driver (its anisotropic filtering: anisotropic_bias) */
 	int nvidia;
 	/* cube maps sampled face by face (VK_EXT_non_seamless_cube_map) */
@@ -1312,10 +1331,22 @@ static struct
 	(loading_art_caption_shown) */
 	struct xgpu_vulkan_image *loading_caption_image;
 	struct loading_art loading_art;
+	/* the sharp frame drawn by the GPU (loading_art.h's "drawn by the GPU",
+	xgpu_vulkan_post_loading): the trail and glint, the table, the still
+	layers, the words, the picture at its own size, the caption's texels,
+	and the frame under a caption; which load's layers, which step's trail
+	and which caption the images hold; and the trail's staging memory */
+	struct xgpu_vulkan_image *loading_dynamic, *loading_table, *loading_still, *loading_words, *loading_source,
+		*loading_caption_texels, *loading_frame;
+	unsigned int loading_still_serial, loading_steps, loading_caption_serial;
+	int loading_table_valid;
+	uint8_t *loading_staging;
 	/* the last loading image held VR's stereo pair (loading_presentation.h) */
 	int loading_stereo_drawn;
 
 	VkPipelineCache pipeline_cache;
+	/* (display.temporal_aa "fsr": the device has what AMD FSR's passes need) */
+	int fsr_features;
 	uint64_t pipeline_count;
 	/* the pipelines made (their compilation finished), and their count
 	when the cache was last written */
@@ -1330,8 +1361,9 @@ static struct
 		VkShaderModule module;
 	} constant_shaders[CONSTANT_SHADERS];
 	uint32_t constant_shader_count;
-	/* the shaders of the clears of some of the colour's channels */
-	VkShaderModule clear_vertex, clear_pixel;
+	/* the shaders of the clears of some of the colour's channels, and of
+	the MSAA resolve in light (resolve_in_light) */
+	VkShaderModule clear_vertex, clear_pixel, resolve_pixel;
 	struct
 	{
 		struct xgpu_vulkan_sampler_description description;
@@ -1342,7 +1374,12 @@ static struct
 	/* the targets bound, and the pass drawing into them */
 	struct xgpu_vulkan_image *color, *depth;
 	uint32_t layer, views;
+	/* display.temporal_aa: the motion's image, the second colour attachment
+	of a pass into motion_of (xgpu_vulkan_set_motion_target; NULL none) */
+	struct xgpu_vulkan_image *motion, *motion_of;
 	int pass_active;
+	/* (the pass has the motion attachment: draws' pipelines with it) */
+	int pass_motion;
 	uint32_t pass_width, pass_height;
 	/* the pass began by a clear of XGPU_VULKAN_CLEAR_ALONE, its colour all
 	cleared to this: the rectangles drawn or cleared again in it since (left,
@@ -1417,9 +1454,15 @@ static struct
 	{
 		uint64_t serial;
 		int used;
+		/* the tag of the frame it ended in (xgpu_vulkan_gpu_time_tag) */
+		uint32_t tag;
 	} gpu_times[GPU_TIME_FRAMES];
 	uint32_t gpu_time_current;
 	int gpu_time_active, gpu_time_armed, gpu_time_failed;
+	/* the tag the interval ending next takes, and who is told each frame's
+	own time (xgpu_vulkan_gpu_time_tag) */
+	uint32_t gpu_time_tag;
+	void (*gpu_frame_listener)(uint32_t tag, uint64_t nanoseconds);
 
 	/* the window: its surface, and what makes it again (NULL: no window) */
 	VkSurfaceKHR surface;
@@ -1532,6 +1575,9 @@ static struct
 	int hdr_gamut;
 	uint32_t window_gamut;
 	struct xgpu_vulkan_image *sharp_image;
+	/* display.render_scale's 3D view scaled up by nearest before its
+	linear stretch into the display's back buffer (xgpu_vulkan_image_stretch) */
+	struct xgpu_vulkan_image *view_sharp_image;
 	void (*display_hdr)(int hdr, float headroom, float white_nits, int white_reported);
 	/* the frame's last pass (the options' encode: HDR's encoding,
 	display.gamma's curve, the dither; NULL: none, or it could not be
@@ -1574,6 +1620,9 @@ static struct
 	(xgpu_vulkan_pass_owner), and the one the direct work outside passes
 	since the last timestamp began under */
 	const char *pass_owner, *direct_outside_owner;
+	/* (debug.pass_times) the category of the draws from now on
+	(xgpu_vulkan_pass_category's, plus one: 0 none) */
+	uint32_t pass_category;
 	/* HALO_VULKAN_ASIDE (on with discards): passes put aside, before the
 	pass they interrupt, which goes on in one rendering ("aside passes",
 	below): the chain's first and last pieces (segment indices plus one;
@@ -2450,7 +2499,7 @@ static struct segment *segment_add(void)
 last pass may discard */
 static int image_discardable(const struct xgpu_vulkan_image *image)
 {
-	return (image->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) || image->description.samples > 1;
+	return (image->aspect & DEPTH_STENCIL_ASPECTS) || image->description.samples > 1;
 }
 
 /* the first use in a frame of an image whose end-of-frame contents may be
@@ -2488,7 +2537,7 @@ static void image_first_use(struct xgpu_vulkan_image *image, int cleared, const 
 
 static struct pass_attachment *segment_attachment(uint32_t segment, int slot)
 {
-	return slot ? &vk.segments[segment].depth : &vk.segments[segment].color;
+	return slot == 2 ? &vk.segments[segment].motion : slot ? &vk.segments[segment].depth : &vk.segments[segment].color;
 }
 
 static void aside_image_read(struct xgpu_vulkan_image *image);
@@ -2653,7 +2702,8 @@ static int aside_continues(const struct segment *segment)
 {
 	const struct segment *last = &vk.segments[vk.chain_last - 1];
 
-	if (segment->color.image != vk.chain_color || segment->depth.image != vk.chain_depth ||
+	if (segment->motion.image || last->motion.image ||
+		segment->color.image != vk.chain_color || segment->depth.image != vk.chain_depth ||
 		segment->color.info.imageView != last->color.info.imageView ||
 		segment->depth.info.imageView != last->depth.info.imageView ||
 		memcmp(&segment->area, &last->area, sizeof(segment->area)) || segment->view_mask != last->view_mask ||
@@ -2712,7 +2762,7 @@ and resolves, the pieces between executed in it */
 static void pass_play(VkCommandBuffer main, uint32_t first, uint32_t last)
 {
 	struct segment *segment = &vk.segments[first], *end = &vk.segments[last];
-	VkRenderingAttachmentInfo color, depth, stencil;
+	VkRenderingAttachmentInfo colors[2], depth, stencil;
 	VkRenderingInfo rendering;
 	uint32_t index;
 
@@ -2725,16 +2775,22 @@ static void pass_play(VkCommandBuffer main, uint32_t first, uint32_t last)
 	rendering.viewMask = segment->view_mask;
 	if (segment->color.info.imageView)
 	{
-		color = segment->color.info;
-		color.storeOp = store_choose(last, &end->color, 0);
+		colors[0] = segment->color.info;
+		colors[0].storeOp = store_choose(last, &end->color, 0);
 		if (end->color.resolve_view)
 		{
-			color.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
-			color.resolveImageView = end->color.resolve_view;
-			color.resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+			colors[0].resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+			colors[0].resolveImageView = end->color.resolve_view;
+			colors[0].resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
 		}
 		rendering.colorAttachmentCount = 1;
-		rendering.pColorAttachments = &color;
+		rendering.pColorAttachments = colors;
+		/* (display.temporal_aa's motion, stored: the resolve reads it) */
+		if (segment->motion.info.imageView)
+		{
+			colors[1] = segment->motion.info;
+			rendering.colorAttachmentCount = 2;
+		}
 	}
 	if (segment->depth.info.imageView)
 	{
@@ -2749,7 +2805,9 @@ static void pass_play(VkCommandBuffer main, uint32_t first, uint32_t last)
 			depth.resolveImageView = stencil.resolveImageView = end->depth.resolve_view;
 			depth.resolveImageLayout = stencil.resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
 		}
-		rendering.pDepthAttachment = &depth;
+		/* (a stencil alone: XGPU_VULKAN_FORMAT_S8) */
+		rendering.pDepthAttachment = !end->depth.image || (end->depth.image->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ?
+			&depth : NULL;
 		rendering.pStencilAttachment = &stencil;
 	}
 	/* (after the transfers its pieces use, where no barrier has put them
@@ -2958,10 +3016,24 @@ void xgpu_vulkan_gpu_time_end(void)
 	/* Outside the multiview rendering scope: one query, not one per view. */
 	vkCmdWriteTimestamp(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk.gpu_time_pool, index * 2 + 1);
 	vk.gpu_times[index].serial = vk.serial;
+	vk.gpu_times[index].tag = vk.gpu_time_tag;
 	vk.gpu_time_active = 0;
 }
 
+void xgpu_vulkan_gpu_time_tag(uint32_t tag, void (*listener)(uint32_t tag, uint64_t nanoseconds))
+{
+	vk.gpu_time_tag = tag;
+	vk.gpu_frame_listener = listener;
+}
+
 int xgpu_vulkan_gpu_time_read(double *milliseconds)
+{
+	uint32_t tag;
+
+	return xgpu_vulkan_gpu_time_read_tagged(milliseconds, &tag);
+}
+
+int xgpu_vulkan_gpu_time_read_tagged(double *milliseconds, uint32_t *tag)
 {
 	uint64_t done, oldest = UINT64_MAX, results[2][2], mask, elapsed;
 	uint32_t index, found = GPU_TIME_FRAMES;
@@ -2996,6 +3068,7 @@ int xgpu_vulkan_gpu_time_read(double *milliseconds)
 	mask = vk.timestamp_bits >= 64 ? UINT64_MAX : (UINT64_C(1) << vk.timestamp_bits) - 1;
 	elapsed = (results[1][0] - results[0][0]) & mask;
 	*milliseconds = (double)elapsed * (double)vk.properties.limits.timestampPeriod * 1e-6;
+	*tag = vk.gpu_times[found].tag;
 	vk.gpu_times[found].used = 0;
 	return 1;
 }
@@ -3181,8 +3254,8 @@ on a line of its own ("vulkan: pass groups: ..."), which the performance
 overlay reads from the host's recent lines (port/linux/game/perf_overlay.c,
 debug.timings). Labels only: what is drawn is the same. */
 
-#define PASS_TIMES_MAXIMUM 512
-#define PASS_TIMES_LABELS 48
+#define PASS_TIMES_MAXIMUM 1024
+#define PASS_TIMES_LABELS 64
 #define PASS_TIMES_LABEL 96
 
 static struct
@@ -3204,12 +3277,17 @@ static struct
 	uint32_t draws_before, frames_before;
 } pass_times;
 
-/* an owner's label (xgpu_vulkan_pass_owner's names are capitals), not one
-that says what a pass draws into ("1920x1080 colour...", "aside ...",
-"outside passes") */
+/* an owner's label (xgpu_vulkan_pass_owner's names are capitals and
+spaces alone), not one that says what a pass draws into ("1920x1080
+colour...", "aside ...", "outside passes") nor a category's, which carries
+its size ("MODELS 1280x800": pass_times_label) */
 static int pass_times_owned(const char *label)
 {
-	return label[0] >= 'A' && label[0] <= 'Z';
+	const char *at = label;
+
+	while ((*at >= 'A' && *at <= 'Z') || *at == ' ')
+		at++;
+	return at != label && !*at;
 }
 
 void xgpu_vulkan_pass_owner(const char *owner)
@@ -3217,6 +3295,22 @@ void xgpu_vulkan_pass_owner(const char *owner)
 	/* (kept only while the passes are timed) */
 	if (host_pass_times)
 		vk.pass_owner = owner;
+}
+
+void xgpu_vulkan_pass_category(uint32_t category)
+{
+	uint32_t value = category < 255u ? category + 1 : 0;
+
+	if (value == vk.pass_category)
+		return;
+	/* (without discards: the pass's draws so far timed as theirs, the
+	pass going on under the new one) */
+	if (host_pass_times && !vk.deferred && vk.pass_active && !vk.direct_pass.owner)
+	{
+		pass_times_mark(vk.slot->main, pass_times_label(&vk.direct_pass, 0));
+		vk.direct_pass.category = value;
+	}
+	vk.pass_category = value;
 }
 
 /* the summary's sums by owner, the rest as OTHER, the most first, and the
@@ -3363,7 +3457,22 @@ static void pass_times_mark(VkCommandBuffer main, const char *label)
 	pass_times.used++;
 }
 
-/* a pass's label: the setting that owns it, else what it draws into */
+/* the game's renderer's categories (rasterizer.h's _rasterizer_profile_*,
+then the port's own: halo_linux_source_fixups.h's HALO_TIMING_*), as
+debug.pass_times labels the passes' draws by them */
+static const char *const pass_times_categories[] =
+{
+	"CLEAR", "SKY", "MODELS", "LIGHTMAPS", "SHADOWS", "DIFFUSE LIGHTS", "LIGHT DECALS", "ALPHA-TESTED DECALS",
+	"TEXTURES", "PRIMARY DECALS", "SECONDARY DECALS", "SPECULAR LIGHTS", "SPECULAR LIGHTMAPS", "REFLECTION MASKS",
+	"MIRRORS", "REFLECTIONS", "TRANSPARENTS", "FOG", "SCREEN FOG", "WATER", "WATER DECALS", "DETAIL OBJECTS",
+	"QUEUED TRANSPARENTS", "FLARE OCCLUSION", "FLARE QUERIES", "LENS FLARES", "SCREEN EFFECT", "HUD",
+	"SCREEN FLASH",
+	/* (the port's) */
+	"SHADOW BLUR",
+};
+
+/* a pass's label: the setting that owns it, else the category of its draws
+and what it draws into ("MODELS 1280x800"), else what it draws into */
 static const char *pass_times_label(const struct segment *segment, int aside)
 {
 	static char label[PASS_TIMES_LABEL];
@@ -3371,6 +3480,18 @@ static const char *pass_times_label(const struct segment *segment, int aside)
 
 	if (segment->owner)
 		return segment->owner;
+	if (segment->category)
+	{
+		uint32_t category = segment->category - 1;
+
+		if (category < sizeof(pass_times_categories) / sizeof(pass_times_categories[0]))
+			snprintf(label, sizeof(label), "%s %ux%u", pass_times_categories[category],
+				segment->area.extent.width, segment->area.extent.height);
+		else
+			snprintf(label, sizeof(label), "CATEGORY %u %ux%u", category, segment->area.extent.width,
+				segment->area.extent.height);
+		return label;
+	}
 	snprintf(label, sizeof(label), "%s%ux%u%s%s%s, ended by %s", aside ? "aside " : "", segment->area.extent.width,
 		segment->area.extent.height, segment->color.image ? " colour" : "", segment->depth.image ? " depth" : "",
 		image && image->description.samples > 1 ? " msaa" : "", segment->ended_by ? segment->ended_by : "?");
@@ -3426,15 +3547,29 @@ static void pass_times_collect(void)
 	pass_times.serial = 0;
 	if (pass_times.frames >= 30)
 	{
-		char line[2048];
-		int length = 0;
+		/* (a log line holds 1023 bytes: the sums go on in lines of their
+		own, "vulkan: pass times, more") */
+		char line[1024] = "";
+		int length = 0, first = 1;
 		double total = 0.0;
 
 		for (sum = 0; sum < pass_times.sum_count; sum++)
 			total += pass_times.sums[sum].milliseconds;
 		/* (the largest first) */
-		for (index = 0; index < pass_times.sum_count && length < (int)sizeof(line) - 96; index++)
+		for (index = 0; index < pass_times.sum_count; index++)
 		{
+			if (length > (int)sizeof(line) - 2 * PASS_TIMES_LABEL - 96)
+			{
+				if (first)
+					host_logf(HOST_LOG_INFO, "vulkan: pass times, %.3f ms a frame of %.0f frames%s",
+						total / pass_times.frames, pass_times.frames, line);
+				else
+					host_logf(HOST_LOG_INFO, "vulkan: pass times, more%s", line);
+				first = 0;
+				length = 0;
+				line[0] = 0;
+			}
+
 			uint32_t largest = index;
 
 			for (sum = index + 1; sum < pass_times.sum_count; sum++)
@@ -3455,8 +3590,11 @@ static void pass_times_collect(void)
 				total > 0.0 ? 100.0 * pass_times.sums[index].milliseconds / total : 0.0,
 				pass_times.sums[index].count / pass_times.frames);
 		}
-		host_logf(HOST_LOG_INFO, "vulkan: pass times, %.3f ms a frame of %.0f frames%s", total / pass_times.frames,
-			pass_times.frames, line);
+		if (first)
+			host_logf(HOST_LOG_INFO, "vulkan: pass times, %.3f ms a frame of %.0f frames%s", total / pass_times.frames,
+				pass_times.frames, line);
+		else if (length)
+			host_logf(HOST_LOG_INFO, "vulkan: pass times, more%s", line);
 		pass_times_groups_log();
 		pass_times.sum_count = 0;
 		pass_times.frames = 0.0;
@@ -4089,6 +4227,7 @@ static VkFormat vulkan_format(uint8_t format)
 	{
 	case XGPU_VULKAN_FORMAT_BGRA8: return VK_FORMAT_B8G8R8A8_UNORM;
 	case XGPU_VULKAN_FORMAT_D24S8: return vk.depth_format;
+	case XGPU_VULKAN_FORMAT_S8: return vk.stencil_format;
 	case XGPU_VULKAN_FORMAT_DXT1: return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
 	case XGPU_VULKAN_FORMAT_DXT3: return VK_FORMAT_BC2_UNORM_BLOCK;
 	case XGPU_VULKAN_FORMAT_DXT5: return VK_FORMAT_BC3_UNORM_BLOCK;
@@ -4209,7 +4348,7 @@ static void transient_clear(struct xgpu_vulkan_image *image, uint32_t layers)
 	VkPipelineStageFlags stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
 		VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
 	VkAccessFlags writes = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-	int depth = (image->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+	int depth = (image->aspect & DEPTH_STENCIL_ASPECTS) != 0;
 	VkImageMemoryBarrier transition;
 	VkRenderingAttachmentInfo attachment;
 	VkRenderingInfo rendering;
@@ -4244,7 +4383,7 @@ static void transient_clear(struct xgpu_vulkan_image *image, uint32_t layers)
 	rendering.layerCount = layers;
 	if (depth)
 	{
-		rendering.pDepthAttachment = &attachment;
+		rendering.pDepthAttachment = image->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? &attachment : NULL;
 		rendering.pStencilAttachment = &attachment;
 	}
 	else
@@ -4266,6 +4405,9 @@ static void transient_clear(struct xgpu_vulkan_image *image, uint32_t layers)
 	garbage_add(&item);
 }
 
+static void resolve_light_prepare(const struct xgpu_vulkan_image *multisampled);
+static int resolve_in_light(struct xgpu_vulkan_image *multisampled);
+
 struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_image_description *description)
 {
 	struct xgpu_vulkan_image *image = calloc(1, sizeof(*image));
@@ -4283,6 +4425,10 @@ struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_imag
 	image->format = vulkan_format(description->format);
 	image->aspect = description->format == XGPU_VULKAN_FORMAT_D24S8 ?
 		VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+	/* (a stencil alone, or the depth's format's where the device has none) */
+	if (description->format == XGPU_VULKAN_FORMAT_S8)
+		image->aspect = image->format == VK_FORMAT_S8_UINT ? VK_IMAGE_ASPECT_STENCIL_BIT :
+			VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
 	info.imageType = description->type == XGPU_VULKAN_IMAGE_3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
@@ -4307,7 +4453,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_imag
 	if (description->samples <= 1)
 		info.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
 	if (description->usage & XGPU_VULKAN_USAGE_TARGET)
-		info.usage |= image->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT :
+		info.usage |= image->aspect & DEPTH_STENCIL_ASPECTS ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT :
 			VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 	if ((description->usage & XGPU_VULKAN_USAGE_INPUT) && vk.capabilities.color_read)
 		info.usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
@@ -4359,6 +4505,11 @@ struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_imag
 
 		image->sampled = view_make(image, type, 0, layers, 1);
 	}
+	else
+	{
+		/* (a multisampled colour's resolve in light, #1227) */
+		resolve_light_prepare(image);
+	}
 	if (image->transient)
 	{
 		transient_clear(image, layers);
@@ -4383,7 +4534,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_imag
 		transition.subresourceRange.layerCount = VK_REMAINING_ARRAY_LAYERS;
 		vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL,
 			1, &transition);
-		if (image->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)
+		if (image->aspect & DEPTH_STENCIL_ASPECTS)
 		{
 			VkClearDepthStencilValue clear = { 1.0f, 0 };
 
@@ -4411,13 +4562,15 @@ void xgpu_vulkan_image_destroy(struct xgpu_vulkan_image *image)
 
 	if (!image)
 		return;
-	if (vk.color == image || vk.depth == image)
+	if (vk.color == image || vk.depth == image || vk.motion == image || vk.motion_of == image)
 	{
 		pass_end();
 		if (vk.color == image)
 			vk.color = NULL;
 		if (vk.depth == image)
 			vk.depth = NULL;
+		if (vk.motion == image || vk.motion_of == image)
+			vk.motion = vk.motion_of = NULL;
 	}
 	if (image == vk.chain_color || image == vk.chain_depth)
 		aside_break();
@@ -4729,6 +4882,59 @@ void xgpu_vulkan_image_copy_rectangle(struct xgpu_vulkan_image *source, uint32_t
 	image_transfer_done(commands, destination, source);
 }
 
+/* display.temporal_aa "fsr"'s work (xgpu_vulkan_fsr.c): compute passes,
+copies and a blit outside the passes, between barriers as wide as the
+replay's (inspect_after): what came before done, what comes after waiting.
+Its transfers take no numbers (the next frame's first barrier is the wide
+one) */
+VkCommandBuffer xgpu_vulkan_outside_begin(struct xgpu_vulkan_image *const *read, uint32_t read_count,
+	struct xgpu_vulkan_image *const *written, uint32_t written_count)
+{
+	VkCommandBuffer commands = main_commands();
+	uint32_t index;
+
+	for (index = 0; index < read_count + written_count; index++)
+	{
+		struct xgpu_vulkan_image *image = index < read_count ? read[index] : written[index - read_count];
+
+		if (!image)
+			continue;
+		image->used = vk.serial;
+		image_use(image);
+		if (index >= read_count)
+			image_written(image);
+	}
+	vk.transfer_unnumbered = 1;
+	barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+		VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+	return commands;
+}
+
+void xgpu_vulkan_outside_end(VkCommandBuffer commands)
+{
+	barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+		VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+	/* (the draws after it bind their state again: the compute pipelines
+	took the bind point's descriptor sets' place in the command buffer) */
+	vk.bound_pipeline = VK_NULL_HANDLE;
+	memset(&vk.bound, 0, sizeof(vk.bound));
+}
+
+VkImage xgpu_vulkan_image_handle(const struct xgpu_vulkan_image *image)
+{
+	return image ? image->image : VK_NULL_HANDLE;
+}
+
+VkImageView xgpu_vulkan_image_view(const struct xgpu_vulkan_image *image)
+{
+	return image ? image->sampled : VK_NULL_HANDLE;
+}
+
+VkFormat xgpu_vulkan_image_format(const struct xgpu_vulkan_image *image)
+{
+	return image ? image->format : VK_FORMAT_UNDEFINED;
+}
+
 /* OpenXR guarantees this layout after xrWaitSwapchainImage and requires
 it again at release. The copy preserves encoded colour bytes, as GL does
 with FRAMEBUFFER_SRGB disabled, including for the runtime's sRGB images. */
@@ -4844,19 +5050,23 @@ void xgpu_vulkan_image_resolve(struct xgpu_vulkan_image *multisampled, struct xg
 {
 	VkCommandBuffer commands;
 
+	/* (samples not drawn since they were last resolved into this image,
+	which nothing has written since: the same pixels again, not resolved,
+	as the samples may since have been discarded at a frame's end; the
+	stream resolves a target bound but not drawn into) */
+	if (vk.deferred && multisampled->resolved_into == image->number &&
+		multisampled->resolved_writes == multisampled->writes && multisampled->resolved_into_writes == image->writes)
+	{
+		vk.statistics.resolves_skipped++;
+		return;
+	}
+	/* (a colour's samples first each made the mean of the pixel's light,
+	in the pass, so that the resolves below, which average codes, average
+	equal samples, #1227) */
+	if (!(image->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && resolve_in_light(multisampled))
+		vk.statistics.resolves_in_light++;
 	if (vk.deferred)
 	{
-		/* (samples not drawn since they were last resolved into this
-		image, which nothing has written since: the same pixels again,
-		not resolved, as the samples may since have been discarded at a
-		frame's end; the stream resolves a target bound but not drawn
-		into) */
-		if (multisampled->resolved_into == image->number && multisampled->resolved_writes == multisampled->writes &&
-			multisampled->resolved_into_writes == image->writes)
-		{
-			vk.statistics.resolves_skipped++;
-			return;
-		}
 		image->writes++;
 		multisampled->resolved_into = image->number;
 		multisampled->resolved_writes = multisampled->writes;
@@ -5778,13 +5988,13 @@ static VkPipeline pipeline_build(const struct xgpu_vulkan_pipeline_description *
 	VkPipelineRasterizationStateCreateInfo raster;
 	VkPipelineMultisampleStateCreateInfo multisample;
 	VkPipelineDepthStencilStateCreateInfo depth_stencil;
-	VkPipelineColorBlendAttachmentState blend_attachment;
+	VkPipelineColorBlendAttachmentState blend_attachments[2];
 	VkPipelineColorBlendStateCreateInfo blend;
 	VkPipelineDynamicStateCreateInfo dynamic;
 	VkPipelineRenderingCreateInfo rendering;
 	VkGraphicsPipelineCreateInfo info;
-	VkFormat color_format = vulkan_format(description->color_format);
-	VkFormat depth_format = description->depth_format ? vk.depth_format : VK_FORMAT_UNDEFINED;
+	VkFormat color_formats[2] = { vulkan_format(description->color_format), vulkan_format(description->motion_format) };
+	VkFormat depth_format = description->depth_format ? vulkan_format(description->depth_format) : VK_FORMAT_UNDEFINED;
 	static const VkDynamicState dynamic_states[] =
 	{
 		VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
@@ -5882,18 +6092,28 @@ static VkPipeline pipeline_build(const struct xgpu_vulkan_pipeline_description *
 	depth_stencil.minDepthBounds = 0.0f;
 	depth_stencil.maxDepthBounds = 1.0f;
 
-	memset(&blend_attachment, 0, sizeof(blend_attachment));
+	memset(&blend_attachments[0], 0, sizeof(blend_attachments[0]));
 	/* (display.hdr: a pixel shader that reads the pixel it draws over
 	blends with it itself) */
-	blend_attachment.blendEnable = description->blend && !description->color_read ? VK_TRUE : VK_FALSE;
-	blend_attachment.srcColorBlendFactor = blend_attachment.srcAlphaBlendFactor = blend_factor(description->blend_source);
-	blend_attachment.dstColorBlendFactor = blend_attachment.dstAlphaBlendFactor = blend_factor(description->blend_destination);
-	blend_attachment.colorBlendOp = blend_attachment.alphaBlendOp = blend_op(description->blend_operation);
-	blend_attachment.colorWriteMask = description->color_store ? 0 : description->color_mask & 15;
+	blend_attachments[0].blendEnable = description->blend && !description->color_read ? VK_TRUE : VK_FALSE;
+	blend_attachments[0].srcColorBlendFactor = blend_attachments[0].srcAlphaBlendFactor =
+		blend_factor(description->blend_source);
+	blend_attachments[0].dstColorBlendFactor = blend_attachments[0].dstAlphaBlendFactor =
+		blend_factor(description->blend_destination);
+	blend_attachments[0].colorBlendOp = blend_attachments[0].alphaBlendOp = blend_op(description->blend_operation);
+	blend_attachments[0].colorWriteMask = description->color_store ? 0 : description->color_mask & 15;
 	memset(&blend, 0, sizeof(blend));
 	blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-	blend.attachmentCount = color_format != VK_FORMAT_UNDEFINED ? 1 : 0;
-	blend.pAttachments = &blend_attachment;
+	blend.attachmentCount = color_formats[0] != VK_FORMAT_UNDEFINED ? 1 : 0;
+	blend.pAttachments = blend_attachments;
+	/* (display.temporal_aa: the motion, written through its own mask, never
+	blended) */
+	if (color_formats[0] != VK_FORMAT_UNDEFINED && description->motion_format)
+	{
+		memset(&blend_attachments[1], 0, sizeof(blend_attachments[1]));
+		blend_attachments[1].colorWriteMask = description->motion_mask & 15;
+		blend.attachmentCount = 2;
+	}
 	if (description->color_read && vk.capabilities.raster_order)
 		blend.flags = VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT;
 
@@ -5905,9 +6125,10 @@ static VkPipeline pipeline_build(const struct xgpu_vulkan_pipeline_description *
 	memset(&rendering, 0, sizeof(rendering));
 	rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
 	rendering.viewMask = description->view_mask;
-	rendering.colorAttachmentCount = color_format != VK_FORMAT_UNDEFINED ? 1 : 0;
-	rendering.pColorAttachmentFormats = &color_format;
-	rendering.depthAttachmentFormat = depth_format;
+	rendering.colorAttachmentCount = blend.attachmentCount;
+	rendering.pColorAttachmentFormats = color_formats;
+	/* (a stencil alone: XGPU_VULKAN_FORMAT_S8) */
+	rendering.depthAttachmentFormat = depth_format == VK_FORMAT_S8_UINT ? VK_FORMAT_UNDEFINED : depth_format;
 	rendering.stencilAttachmentFormat = depth_format;
 
 	memset(&info, 0, sizeof(info));
@@ -6066,11 +6287,12 @@ static void pass_segment_begin(const VkRenderingInfo *rendering)
 	struct segment *segment = segment_add();
 	uint32_t index = vk.segment_count - 1;
 	VkCommandBufferInheritanceRenderingInfo inheritance;
-	VkFormat color_format = VK_FORMAT_UNDEFINED;
+	VkFormat color_formats[2] = { VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED };
 	struct xgpu_vulkan_image *sized = vk.color ? vk.color : vk.depth;
 
 	segment->pass = 1;
 	segment->owner = vk.pass_owner;
+	segment->category = vk.pass_category;
 	segment->area = rendering->renderArea;
 	segment->view_mask = rendering->viewMask;
 	segment->layer = vk.layer;
@@ -6086,11 +6308,20 @@ static void pass_segment_begin(const VkRenderingInfo *rendering)
 
 		segment->color.image = vk.color;
 		segment->color.info = *color;
-		color_format = vk.color->format;
+		color_formats[0] = vk.color->format;
 		inheritance.colorAttachmentCount = 1;
-		inheritance.pColorAttachmentFormats = &color_format;
+		inheritance.pColorAttachmentFormats = color_formats;
 		attachment_use(index, 0, vk.color, 1,
 			color->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR && attachment_whole(vk.color, &rendering->renderArea));
+		/* (display.temporal_aa's motion, loaded and stored) */
+		if (rendering->colorAttachmentCount > 1)
+		{
+			segment->motion.image = vk.motion;
+			segment->motion.info = rendering->pColorAttachments[1];
+			color_formats[1] = vk.motion->format;
+			inheritance.colorAttachmentCount = 2;
+			attachment_use(index, 2, vk.motion, 1, 0);
+		}
 	}
 	if (rendering->pDepthAttachment)
 	{
@@ -6241,7 +6472,7 @@ static void pass_clear_end(void)
 /* the pass drawing into the bound targets, begun */
 static int pass_begin(uint32_t clear_parts, const float clear_color[4], float clear_depth, uint32_t clear_stencil)
 {
-	VkRenderingAttachmentInfo color, depth, stencil;
+	VkRenderingAttachmentInfo colors[2], depth, stencil;
 	VkRenderingInfo rendering;
 	struct xgpu_vulkan_image *size_of = vk.color ? vk.color : vk.depth;
 
@@ -6258,19 +6489,35 @@ static int pass_begin(uint32_t clear_parts, const float clear_color[4], float cl
 	rendering.viewMask = vk.views > 1 ? (1u << vk.views) - 1 : 0;
 	if (vk.color)
 	{
-		memset(&color, 0, sizeof(color));
-		color.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-		color.imageView = attachment_view(vk.color, vk.layer, vk.views);
-		color.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-		if (!color.imageView)
+		memset(&colors[0], 0, sizeof(colors[0]));
+		colors[0].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+		colors[0].imageView = attachment_view(vk.color, vk.layer, vk.views);
+		colors[0].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+		if (!colors[0].imageView)
 			return 0;
-		color.loadOp = (clear_parts & XGPU_VULKAN_CLEAR_COLOR) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+		colors[0].loadOp = (clear_parts & XGPU_VULKAN_CLEAR_COLOR) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
 		if (clear_parts & XGPU_VULKAN_CLEAR_COLOR)
-			memcpy(color.clearValue.color.float32, clear_color, sizeof(color.clearValue.color.float32));
-		color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+			memcpy(colors[0].clearValue.color.float32, clear_color, sizeof(colors[0].clearValue.color.float32));
+		colors[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 		rendering.colorAttachmentCount = 1;
-		rendering.pColorAttachments = &color;
+		rendering.pColorAttachments = colors;
 		vk.color->used = vk.serial;
+		/* (display.temporal_aa: the motion, the second attachment, where the
+		colour is the image it was set with: xgpu_vulkan_set_motion_target) */
+		if (xgpu_vulkan_motion_bound())
+		{
+			memset(&colors[1], 0, sizeof(colors[1]));
+			colors[1].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+			colors[1].imageView = attachment_view(vk.motion, 0, 1);
+			colors[1].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+			colors[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+			colors[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+			if (colors[1].imageView)
+			{
+				rendering.colorAttachmentCount = 2;
+				vk.motion->used = vk.serial;
+			}
+		}
 		if (vk.depth && (vk.depth->description.width < rendering.renderArea.extent.width ||
 			vk.depth->description.height < rendering.renderArea.extent.height))
 		{
@@ -6298,14 +6545,15 @@ static int pass_begin(uint32_t clear_parts, const float clear_color[4], float cl
 			depth.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
 		stencil = depth;
 		stencil.loadOp = (clear_parts & XGPU_VULKAN_CLEAR_STENCIL) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-		rendering.pDepthAttachment = &depth;
+		/* (a stencil alone: XGPU_VULKAN_FORMAT_S8) */
+		rendering.pDepthAttachment = vk.depth->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? &depth : NULL;
 		rendering.pStencilAttachment = &stencil;
 		vk.depth->used = vk.serial;
 	}
 	if (vk.color)
 	{
-		vk.statistics.attachment_clears += color.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
-		vk.statistics.attachment_loads += color.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
+		vk.statistics.attachment_clears += colors[0].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
+		vk.statistics.attachment_loads += colors[0].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
 	}
 	if (vk.depth)
 	{
@@ -6324,6 +6572,7 @@ static int pass_begin(uint32_t clear_parts, const float clear_color[4], float cl
 		memset(&vk.direct_pass, 0, sizeof(vk.direct_pass));
 		vk.direct_pass.pass = 1;
 		vk.direct_pass.owner = vk.pass_owner;
+		vk.direct_pass.category = vk.pass_category;
 		vk.direct_pass.area = rendering.renderArea;
 		vk.direct_pass.color.image = rendering.colorAttachmentCount ? vk.color : NULL;
 		vk.direct_pass.depth.image = rendering.pDepthAttachment ? vk.depth : NULL;
@@ -6338,6 +6587,7 @@ static int pass_begin(uint32_t clear_parts, const float clear_color[4], float cl
 	vk.vertex_barrier_unused = 0;
 	if (vk.test_active)
 		test_query_begin();
+	vk.pass_motion = rendering.colorAttachmentCount > 1;
 	return 1;
 }
 
@@ -6384,6 +6634,7 @@ static void pass_end_body(void)
 		timing_mark(vk.slot->main, &vk.direct_pass, 0, 0);
 	}
 	vk.pass_active = 0;
+	vk.pass_motion = 0;
 	vk.pass_reads_depth = 0;
 }
 
@@ -6408,6 +6659,24 @@ void xgpu_vulkan_set_target_views(struct xgpu_vulkan_image *color, struct xgpu_v
 	vk.depth = depth;
 	vk.layer = layer;
 	vk.views = views;
+}
+
+void xgpu_vulkan_set_motion_target(struct xgpu_vulkan_image *motion, struct xgpu_vulkan_image *color)
+{
+	if (motion == vk.motion && color == vk.motion_of)
+		return;
+	if (vk.pass_active && (vk.pass_motion || (motion && vk.color == color)))
+		pass_end();
+	vk.motion = motion;
+	vk.motion_of = motion ? color : NULL;
+}
+
+/* the targets bound now draw the motion too (pass_begin's test) */
+int xgpu_vulkan_motion_bound(void)
+{
+	return vk.motion && vk.color && vk.color == vk.motion_of && vk.views == 1 && !vk.layer &&
+		vk.motion->description.width == vk.color->description.width &&
+		vk.motion->description.height == vk.color->description.height;
 }
 
 void xgpu_vulkan_set_targets(struct xgpu_vulkan_image *color, struct xgpu_vulkan_image *depth, uint32_t layer)
@@ -6442,9 +6711,12 @@ static int clear_description(uint32_t channels, struct xgpu_vulkan_pipeline_desc
 	description->primitive_class = XGPU_VULKAN_CLASS_TRIANGLES;
 	description->color_mask = (uint8_t)(channels & XGPU_VULKAN_CLEAR_CHANNELS);
 	description->color_format = vk.color->description.format;
-	description->depth_format = vk.depth ? XGPU_VULKAN_FORMAT_D24S8 : XGPU_VULKAN_FORMAT_NONE;
+	description->depth_format = vk.depth ? vk.depth->description.format : XGPU_VULKAN_FORMAT_NONE;
 	description->samples = vk.color->description.samples > 1 ? vk.color->description.samples : 1;
 	description->view_mask = vk.views > 1 ? (uint8_t)((1u << vk.views) - 1) : 0;
+	/* (display.temporal_aa: in a pass with the motion, which it leaves) */
+	if (xgpu_vulkan_motion_bound())
+		description->motion_format = vk.motion->description.format;
 	return 1;
 }
 
@@ -6566,8 +6838,8 @@ void xgpu_vulkan_clear(const int32_t (*rectangles)[4], uint32_t count, uint32_t 
 	}
 	if ((parts & (XGPU_VULKAN_CLEAR_DEPTH | XGPU_VULKAN_CLEAR_STENCIL)) && vk.depth)
 	{
-		attachments[attachment_count].aspectMask = ((parts & XGPU_VULKAN_CLEAR_DEPTH) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
-			((parts & XGPU_VULKAN_CLEAR_STENCIL) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+		attachments[attachment_count].aspectMask = (((parts & XGPU_VULKAN_CLEAR_DEPTH) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
+			((parts & XGPU_VULKAN_CLEAR_STENCIL) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0)) & vk.depth->aspect;
 		attachments[attachment_count].colorAttachment = 0;
 		attachments[attachment_count].clearValue.depthStencil.depth = depth;
 		attachments[attachment_count].clearValue.depthStencil.stencil = stencil & 0xff;
@@ -6641,6 +6913,122 @@ void xgpu_vulkan_clear(const int32_t (*rectangles)[4], uint32_t count, uint32_t 
 			test_query_begin();
 	}
 	free(rects);
+}
+
+/* ---------- MSAA's resolve in light (#1227)
+
+The hardware's resolves (a pass's, vkCmdResolveImage) average a pixel's
+samples as they are stored: the frame's codes (sRGB's curve), which makes
+an edge half covered by a bright detail darker than half its light (a
+sample of white and one of black, 50% of the code, about 22% of the
+light). Before a multisampled colour is resolved, a draw in a pass over it
+reads each pixel's samples where it draws (the core's local reads, as
+display.hdr's tone map reads them), makes each linear, and writes their
+mean, encoded again, to all of them (the RESOLVE_LIGHT program,
+tools/vulkan_post_shaders.py): the resolve after it, in its pass or not,
+of equal samples, is that mean. The draw is in the pass that drew the
+samples where it is still open, so that they are read where they are and
+may still be discarded after the resolve, and a transient image's too.
+Where the device has no local reads (Android's, and any without
+VK_KHR_dynamic_rendering_local_read), the resolve averages the codes as
+before. Depth and stencil keep their first sample. */
+
+/* its pipeline, into a multisampled colour of its format and samples, with
+a depth attachment beside it or none and the motion's format (none 0),
+every channel written, reading the samples it draws over; 0 if there is
+none (no local reads, or no input, depth, a layered image, one sample) */
+static int resolve_light_description(const struct xgpu_vulkan_image *multisampled, int depth, uint8_t motion_format,
+	struct xgpu_vulkan_pipeline_description *description)
+{
+	const struct xgpu_vulkan_image_description *about = &multisampled->description;
+
+	if (!vk.capabilities.color_read || about->samples <= 1 || (multisampled->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ||
+		!(about->usage & XGPU_VULKAN_USAGE_INPUT) || (about->type == XGPU_VULKAN_IMAGE_2D_ARRAY && about->depth_or_layers > 1))
+		return 0;
+	if (!vk.clear_vertex)
+		vk.clear_vertex = xgpu_vulkan_shader(xgpu_vulkan_post_vertex.words, xgpu_vulkan_post_vertex.count);
+	if (!vk.resolve_pixel)
+		vk.resolve_pixel = xgpu_vulkan_shader(xgpu_vulkan_post_programs[XGPU_VULKAN_POST_RESOLVE_LIGHT].words,
+			xgpu_vulkan_post_programs[XGPU_VULKAN_POST_RESOLVE_LIGHT].count);
+	if (!vk.clear_vertex || !vk.resolve_pixel)
+		return 0;
+	memset(description, 0, sizeof(*description));
+	description->vertex_shader = vk.clear_vertex;
+	description->pixel_shader = vk.resolve_pixel;
+	description->primitive_class = XGPU_VULKAN_CLASS_TRIANGLES;
+	description->color_mask = XGPU_VULKAN_CLEAR_CHANNELS;
+	description->color_format = about->format;
+	description->depth_format = depth ? XGPU_VULKAN_FORMAT_D24S8 : XGPU_VULKAN_FORMAT_NONE;
+	description->samples = about->samples;
+	description->color_read = 1;
+	description->motion_format = motion_format;
+	return 1;
+}
+
+/* the pipelines of a multisampled colour's resolve in light, queued as it
+is made (with the depth beside it and alone), so that no frame waits for
+them */
+static void resolve_light_prepare(const struct xgpu_vulkan_image *multisampled)
+{
+	struct xgpu_vulkan_pipeline_description description;
+	int depth;
+
+	for (depth = 0; depth < 2; depth++)
+	{
+		if (resolve_light_description(multisampled, depth, 0, &description))
+			(void)xgpu_vulkan_pipeline_prepare(&description);
+	}
+}
+
+/* a multisampled colour's samples made the mean of each pixel's light,
+in the pass drawing into it where it is bound (its depth and motion
+beside it), else in one of its own; the targets bound before are bound
+after. 0 if it was not drawn (none of its pipeline) */
+static int resolve_in_light(struct xgpu_vulkan_image *multisampled)
+{
+	struct xgpu_vulkan_image *color = vk.color, *depth = vk.depth;
+	uint32_t layer = vk.layer, views = vk.views;
+	int bound = vk.color == multisampled && !vk.layer && vk.views == 1;
+	struct xgpu_vulkan_pipeline_description description;
+	struct xgpu_vulkan_dynamic_state dynamic;
+	struct xgpu_vulkan_draw draw;
+	float *uniforms;
+	int counting, index;
+
+	if (!resolve_light_description(multisampled, bound && vk.depth,
+		bound && xgpu_vulkan_motion_bound() ? vk.motion->description.format : 0, &description))
+		return 0;
+	/* (the pipeline and its uniforms first, as uploading may submit the
+	recording, and end a pass) */
+	memset(&draw, 0, sizeof(draw));
+	draw.pipeline = xgpu_vulkan_pipeline(&description);
+	uniforms = draw.pipeline ? xgpu_vulkan_upload(CLEAR_UNIFORMS_RANGE, 256, &draw.uniforms) : NULL;
+	if (!uniforms)
+		return 0;
+	/* (its metrics' x the samples) */
+	memset(uniforms, 0, 8 * sizeof(float));
+	uniforms[0] = (float)multisampled->description.samples;
+	draw.constants = draw.uniforms;
+	for (index = 0; index < 4; index++)
+		draw.textures[index].kind = XGPU_VULKAN_IMAGE_2D;
+	memset(&dynamic, 0, sizeof(dynamic));
+	dynamic.viewport[2] = dynamic.scissor[2] = (int32_t)multisampled->description.width;
+	dynamic.viewport[3] = dynamic.scissor[3] = (int32_t)multisampled->description.height;
+	dynamic.depth_range[1] = 1.0f;
+	draw.dynamic = &dynamic;
+	draw.topology = XGPU_VULKAN_TOPOLOGY_TRIANGLES;
+	draw.count = 3;
+	draw.reads_color = 1;
+	if (!bound)
+		xgpu_vulkan_set_target_views(multisampled, NULL, 0, 1);
+	/* (counted by no visibility test) */
+	counting = vk.test_query_open;
+	test_query_end();
+	xgpu_vulkan_draw(&draw);
+	if (counting && vk.pass_active)
+		test_query_begin();
+	xgpu_vulkan_set_target_views(color, depth, layer, views);
+	return 1;
 }
 
 /* ---------- draws */
@@ -6760,8 +7148,10 @@ static VkDescriptorSet input_set(void)
 	write.pImageInfo = &image;
 	vkUpdateDescriptorSets(vk.device, 1, &write, 0, NULL);
 	/* (the interlocked draws': the same view as a storage image,
-	XGPU_SPIRV_BINDING_STORE) */
-	if (vk.capabilities.pixel_interlock)
+	XGPU_SPIRV_BINDING_STORE, of the half floats' targets, which alone are
+	storage images: xgpu_vulkan_image_create; another's, a multisampled
+	colour's resolve in light, reads its input alone) */
+	if (vk.capabilities.pixel_interlock && vk.color->format == VK_FORMAT_R16G16B16A16_SFLOAT)
 	{
 		write.dstBinding = XGPU_VULKAN_BINDING_STORE;
 		write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
@@ -8919,6 +9309,97 @@ static VkFilter present_sharp(VkCommandBuffer commands, struct xgpu_vulkan_image
 	return VK_FILTER_LINEAR;
 }
 
+void xgpu_vulkan_image_stretch(struct xgpu_vulkan_image *source, const int32_t from[4],
+	struct xgpu_vulkan_image *destination, const int32_t to[4])
+{
+	struct xgpu_vulkan_image_description description;
+	VkCommandBuffer commands;
+	VkImageBlit blit, nearest;
+	VkFilter filter = VK_FILTER_LINEAR;
+	uint32_t factors[2], width, height;
+	int plan = SHARP_LINEAR;
+
+	if (!source || !destination || source == destination || source->transient || destination->transient ||
+		(source->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) || source->description.samples > 1 ||
+		destination->description.samples > 1 || from[0] < 0 || from[1] < 0 || to[0] < 0 || to[1] < 0 ||
+		from[2] <= from[0] || from[3] <= from[1] || to[2] <= to[0] || to[3] <= to[1] ||
+		from[2] > (int32_t)source->description.width || from[3] > (int32_t)source->description.height ||
+		to[2] > (int32_t)destination->description.width || to[3] > (int32_t)destination->description.height)
+		return;
+	vk.aside_allowed = 1;
+	commands = main_commands();
+	memset(&blit, 0, sizeof(blit));
+	blit.srcSubresource.aspectMask = blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	blit.srcSubresource.layerCount = blit.dstSubresource.layerCount = 1;
+	blit.srcOffsets[0].x = from[0];
+	blit.srcOffsets[0].y = from[1];
+	blit.srcOffsets[1].x = from[2];
+	blit.srcOffsets[1].y = from[3];
+	blit.srcOffsets[1].z = 1;
+	blit.dstOffsets[0].x = to[0];
+	blit.dstOffsets[0].y = to[1];
+	blit.dstOffsets[1].x = to[2];
+	blit.dstOffsets[1].y = to[3];
+	blit.dstOffsets[1].z = 1;
+	source->used = destination->used = vk.serial;
+	image_use(source);
+	image_use(destination);
+	image_written(destination);
+	/* (sharply where the options allow it, as present_sharp scales a
+	frame: nearest by whole multiples, then linear) */
+	if (vk.sharp_upscale)
+		plan = sharp_plan((uint32_t)(from[2] - from[0]), (uint32_t)(from[3] - from[1]), (uint32_t)(to[2] - to[0]),
+			(uint32_t)(to[3] - to[1]), factors);
+	if (plan == SHARP_NEAREST)
+		filter = VK_FILTER_NEAREST;
+	else if (plan == SHARP_PRESCALED)
+	{
+		width = (uint32_t)(from[2] - from[0]) * factors[0];
+		height = (uint32_t)(from[3] - from[1]) * factors[1];
+		if (vk.view_sharp_image && (vk.view_sharp_image->description.format != source->description.format ||
+			vk.view_sharp_image->description.width < width || vk.view_sharp_image->description.height < height))
+		{
+			xgpu_vulkan_image_destroy(vk.view_sharp_image);
+			vk.view_sharp_image = NULL;
+		}
+		if (!vk.view_sharp_image)
+		{
+			memset(&description, 0, sizeof(description));
+			description.type = XGPU_VULKAN_IMAGE_2D;
+			description.format = source->description.format;
+			description.width = width;
+			description.height = height;
+			description.depth_or_layers = 1;
+			description.levels = 1;
+			vk.view_sharp_image = xgpu_vulkan_image_create(&description);
+		}
+		if (vk.view_sharp_image)
+		{
+			nearest = blit;
+			nearest.dstOffsets[0].x = nearest.dstOffsets[0].y = 0;
+			nearest.dstOffsets[1].x = (int32_t)width;
+			nearest.dstOffsets[1].y = (int32_t)height;
+			vk.view_sharp_image->used = vk.serial;
+			image_use(vk.view_sharp_image);
+			image_written(vk.view_sharp_image);
+			vkCmdBlitImage(commands, source->image, VK_IMAGE_LAYOUT_GENERAL, vk.view_sharp_image->image,
+				VK_IMAGE_LAYOUT_GENERAL, 1, &nearest, VK_FILTER_NEAREST);
+			barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+				VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+			blit.srcOffsets[0].x = blit.srcOffsets[0].y = 0;
+			blit.srcOffsets[1].x = (int32_t)width;
+			blit.srcOffsets[1].y = (int32_t)height;
+			vkCmdBlitImage(commands, vk.view_sharp_image->image, VK_IMAGE_LAYOUT_GENERAL, destination->image,
+				VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_LINEAR);
+			image_transfer_done(commands, destination, source);
+			return;
+		}
+	}
+	vkCmdBlitImage(commands, source->image, VK_IMAGE_LAYOUT_GENERAL, destination->image, VK_IMAGE_LAYOUT_GENERAL, 1,
+		&blit, filter);
+	image_transfer_done(commands, destination, source);
+}
+
 /* the levels a channel of the SDR swapchain's format is dithered to: 255
 for 8 bits, 1023 for 10; 0 for any other (an sRGB format, which the blit
 encodes, or fewer bits: not dithered) */
@@ -8938,15 +9419,13 @@ static float swapchain_levels(void)
 	}
 }
 
-/* the frame is shown smaller than it is (supersampling) by other than 1
-or 2 each way: the last pass scales it down by its area (#1117), where a
-linear blit would skip texels */
+/* the frame is shown smaller than it is (supersampling) either way: the
+last pass scales it down by its area (#1117), where a linear blit would
+skip texels, and in light (#1224), where a blit, 2's too, would average the
+codes */
 static int present_area_scaled(const struct xgpu_vulkan_image *image, uint32_t width, uint32_t height)
 {
-	uint32_t frame_width = image->description.width, frame_height = image->description.height;
-
-	return (frame_width > width || frame_height > height) &&
-		!((frame_width <= width || frame_width == 2 * width) && (frame_height <= height || frame_height == 2 * height));
+	return image->description.width > width || image->description.height > height;
 }
 
 /* The frame's last pass for the swapchain (#1108), at the picture's size
@@ -8958,7 +9437,7 @@ half floats of display.hdr "on" over an SDR display, display.output_depth's
 RGBA16), and dithered then;
 an 8-bit frame at gamma 1 is the swapchain's codes already, which a dither
 could only add noise to: blitted as before, byte for byte, unless it is
-scaled down by other than 1 or 2 (present_area_scaled). The pass scales
+scaled down (present_area_scaled). The pass scales
 the frame as present_sharp's blits would (its factors), so the dither's
 pattern is drawn at the swapchain's own pixels. */
 static int present_output(const struct xgpu_vulkan_image *image, uint32_t width, uint32_t height,
@@ -9275,6 +9754,12 @@ void xgpu_vulkan_loading_art(void *context, const uint8_t *rgba)
 	loading_art_set(&vk.loading_art, rgba);
 }
 
+void xgpu_vulkan_loading_art_source(void *context, const uint8_t *rgba)
+{
+	(void)context;
+	loading_art_source(&vk.loading_art, rgba);
+}
+
 void xgpu_vulkan_loading_scene(void *context, const void *data, uint32_t bytes)
 {
 	(void)context;
@@ -9415,6 +9900,264 @@ static void loading_caption_draw(const uint8_t *pixels, uint32_t x, uint32_t y, 
 	image_transfer_done(commands, vk.loading_image, vk.loading_caption_image);
 }
 
+/* ---------- the loading screen's sharp frame drawn by the GPU */
+
+/* an image of the loading screen's of a size and format: kept, or made
+again (*made then 1); 0 without it */
+static int loading_image_fit(struct xgpu_vulkan_image **image, uint32_t width, uint32_t height, uint8_t format,
+	uint8_t usage, int *made)
+{
+	struct xgpu_vulkan_image_description description;
+
+	if (*image && (*image)->description.width == width && (*image)->description.height == height &&
+		(*image)->description.format == format)
+		return 1;
+	xgpu_vulkan_image_destroy(*image);
+	memset(&description, 0, sizeof(description));
+	description.type = XGPU_VULKAN_IMAGE_2D;
+	description.format = format;
+	description.usage = usage;
+	description.width = width;
+	description.height = height;
+	description.depth_or_layers = description.levels = 1;
+	*image = xgpu_vulkan_image_create(&description);
+	if (made)
+		*made = 1;
+	return *image != NULL;
+}
+
+static void loading_gpu_images_free(void)
+{
+	xgpu_vulkan_image_destroy(vk.loading_dynamic);
+	xgpu_vulkan_image_destroy(vk.loading_table);
+	xgpu_vulkan_image_destroy(vk.loading_still);
+	xgpu_vulkan_image_destroy(vk.loading_words);
+	xgpu_vulkan_image_destroy(vk.loading_source);
+	xgpu_vulkan_image_destroy(vk.loading_caption_texels);
+	xgpu_vulkan_image_destroy(vk.loading_frame);
+	vk.loading_dynamic = vk.loading_table = vk.loading_still = vk.loading_words = vk.loading_source = NULL;
+	vk.loading_caption_texels = vk.loading_frame = NULL;
+	vk.loading_still_serial = vk.loading_steps = vk.loading_caption_serial = 0;
+	vk.loading_table_valid = 0;
+	free(vk.loading_staging);
+	vk.loading_staging = NULL;
+}
+
+int xgpu_vulkan_loading_check(const uint8_t **pixels, uint32_t *width, uint32_t *height)
+{
+	const struct loading_art_hd *hd = &vk.loading_art.hd;
+
+	if (!hd->check || !loading_art_hd_gpu_drawn(&vk.loading_art) || !hd->output)
+		return 0;
+	*pixels = hd->output;
+	*width = hd->width;
+	*height = hd->height;
+	return 1;
+}
+
+/* a blit of an image's whole into a rectangle of another, filtered */
+static void loading_blit(struct xgpu_vulkan_image *from, struct xgpu_vulkan_image *into, uint32_t x, uint32_t y,
+	uint32_t width, uint32_t height)
+{
+	VkCommandBuffer commands;
+	VkImageBlit blit;
+
+	pass_end();
+	commands = main_commands();
+	memset(&blit, 0, sizeof(blit));
+	blit.srcSubresource.aspectMask = blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	blit.srcSubresource.layerCount = blit.dstSubresource.layerCount = 1;
+	blit.srcOffsets[1].x = (int32_t)from->description.width;
+	blit.srcOffsets[1].y = (int32_t)from->description.height;
+	blit.srcOffsets[1].z = 1;
+	blit.dstOffsets[0].x = (int32_t)x;
+	blit.dstOffsets[0].y = (int32_t)y;
+	blit.dstOffsets[1].x = (int32_t)(x + width);
+	blit.dstOffsets[1].y = (int32_t)(y + height);
+	blit.dstOffsets[1].z = 1;
+	from->used = into->used = vk.serial;
+	image_use(from);
+	image_use(into);
+	image_written(into);
+	vkCmdBlitImage(commands, from->image, VK_IMAGE_LAYOUT_GENERAL, into->image, VK_IMAGE_LAYOUT_GENERAL, 1, &blit,
+		VK_FILTER_LINEAR);
+	image_transfer_done(commands, into, from);
+}
+
+/* The sharp frame (the last render left it to the GPU) drawn into the
+loading image, width by height: its textures brought up to date (the
+table once, the still layers once a load, the trail at each step), the
+frame drawn (into the image where it is the frame's size and has no
+caption, else into a frame of its own, scaled into the image as the
+processor's frame is), the caption over it at the image's pixels. 0 if it
+cannot be. */
+static int loading_gpu_draw(uint32_t width, uint32_t height)
+{
+	struct loading_art *art = &vk.loading_art;
+	struct loading_art_hd *hd = &art->hd;
+	struct xgpu_vulkan_image *images[4], *target;
+	float uniforms[5][4];
+	int32_t rectangle[4];
+	uint32_t frame_width = hd->width, frame_height = hd->height, fit_width, fit_height, x, y;
+	int made = 0, framed;
+
+	if (!loading_image_fit(&vk.loading_table, LOADING_ART_GPU_TABLE_WIDTH, LOADING_ART_GPU_TABLE_HEIGHT,
+		XGPU_VULKAN_FORMAT_RGBA8, XGPU_VULKAN_USAGE_SAMPLED, &made))
+		return 0;
+	if (made || !vk.loading_table_valid)
+	{
+		static uint8_t table[LOADING_ART_GPU_TABLE_WIDTH * LOADING_ART_GPU_TABLE_HEIGHT * 4];
+
+		loading_art_hd_table(art, table);
+		pass_end();
+		xgpu_vulkan_image_upload(vk.loading_table, 0, 0, 0, 0, 0, LOADING_ART_GPU_TABLE_WIDTH,
+			LOADING_ART_GPU_TABLE_HEIGHT, 1, table, LOADING_ART_GPU_TABLE_WIDTH * 4, 0);
+		vk.loading_table_valid = 1;
+	}
+	/* (the still layers: the scene's packed, or the picture resampled) */
+	made = 0;
+	if (!loading_image_fit(&vk.loading_still, frame_width, frame_height, XGPU_VULKAN_FORMAT_RGBA8,
+		XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET, &made))
+		return 0;
+	if (made)
+		vk.loading_still_serial = 0;
+	if (vk.loading_still_serial != hd->serial)
+	{
+		unsigned int left, top, right, bottom;
+		const uint8_t *words = loading_art_hd_words(art, &left, &top, &right, &bottom);
+
+		if (hd->packed_ready)
+		{
+			pass_end();
+			xgpu_vulkan_image_upload(vk.loading_still, 0, 0, 0, 0, 0, frame_width, frame_height, 1, hd->packed,
+				frame_width * 4, 0);
+			loading_art_hd_packed_done(art);
+		}
+		else if (hd->picture)
+		{
+			const uint8_t *picture = art->source ? art->source : art->picture;
+			uint32_t picture_width = art->source ? LOADING_ART_SOURCE_WIDTH : LOADING_ART_WIDTH;
+			uint32_t picture_height = art->source ? LOADING_ART_SOURCE_HEIGHT : LOADING_ART_HEIGHT;
+			float picture_uniforms[5][4];
+
+			if (!loading_image_fit(&vk.loading_source, picture_width, picture_height, XGPU_VULKAN_FORMAT_RGBA8,
+				XGPU_VULKAN_USAGE_SAMPLED, NULL))
+				return 0;
+			pass_end();
+			xgpu_vulkan_image_upload(vk.loading_source, 0, 0, 0, 0, 0, picture_width, picture_height, 1, picture,
+				picture_width * 4, 0);
+			memset(picture_uniforms, 0, sizeof(picture_uniforms));
+			loading_art_hd_picture_uniforms(art, picture_width, picture_height, picture_uniforms);
+			images[0] = vk.loading_source;
+			images[1] = images[2] = images[3] = NULL;
+			rectangle[0] = rectangle[1] = 0;
+			rectangle[2] = (int32_t)frame_width;
+			rectangle[3] = (int32_t)frame_height;
+			xgpu_vulkan_post_loading(XGPU_VULKAN_POST_LOADING_PICTURE, vk.loading_still, rectangle, images,
+				picture_uniforms);
+			pass_end();
+		}
+		else
+			return 0;
+		if (words)
+		{
+			if (!loading_image_fit(&vk.loading_words, right - left, bottom - top, XGPU_VULKAN_FORMAT_RGBA8,
+				XGPU_VULKAN_USAGE_SAMPLED, NULL))
+				return 0;
+			pass_end();
+			xgpu_vulkan_image_upload(vk.loading_words, 0, 0, 0, 0, 0, right - left, bottom - top, 1, words,
+				(right - left) * 4, 0);
+		}
+		vk.loading_still_serial = hd->serial;
+	}
+	/* (the trail and glint, at each step) */
+	made = 0;
+	if (!loading_image_fit(&vk.loading_dynamic, art->width, LOADING_ART_GPU_DYNAMIC_ROWS, XGPU_VULKAN_FORMAT_RGBA8,
+		XGPU_VULKAN_USAGE_SAMPLED, &made))
+		return 0;
+	if (made || vk.loading_steps != hd->steps)
+	{
+		if (!vk.loading_staging)
+			vk.loading_staging = malloc((size_t)LOADING_ART_FRAME_MAXIMUM_WIDTH * LOADING_ART_GPU_DYNAMIC_ROWS * 4);
+		if (!vk.loading_staging)
+			return 0;
+		loading_art_hd_dynamic(art, vk.loading_staging);
+		pass_end();
+		xgpu_vulkan_image_upload(vk.loading_dynamic, 0, 0, 0, 0, 0, art->width, LOADING_ART_GPU_DYNAMIC_ROWS, 1,
+			vk.loading_staging, art->width * 4, 0);
+		vk.loading_steps = hd->steps;
+	}
+	/* (the frame: into the image, or a frame of its own) */
+	framed = art->caption || width != frame_width || height != frame_height;
+	target = vk.loading_image;
+	if (framed)
+	{
+		if (!loading_image_fit(&vk.loading_frame, frame_width, frame_height, XGPU_VULKAN_FORMAT_BGRA8,
+			XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET, NULL))
+			return 0;
+		target = vk.loading_frame;
+	}
+	loading_art_hd_uniforms(art, uniforms);
+	images[0] = vk.loading_dynamic;
+	images[1] = vk.loading_still;
+	images[2] = vk.loading_table;
+	images[3] = vk.loading_words ? vk.loading_words : vk.loading_table;
+	rectangle[0] = rectangle[1] = 0;
+	rectangle[2] = (int32_t)frame_width;
+	rectangle[3] = (int32_t)frame_height;
+	pass_end();
+	xgpu_vulkan_post_loading(XGPU_VULKAN_POST_LOADING, target, rectangle, images, uniforms);
+	pass_end();
+	if (!framed)
+		return 1;
+	/* (scaled into the image, filling it as the processor's frame does) */
+	fit_width = width;
+	fit_height = (uint32_t)((uint64_t)width * frame_height / frame_width);
+	if (fit_height > height)
+	{
+		fit_height = height;
+		fit_width = (uint32_t)((uint64_t)height * frame_width / frame_height);
+	}
+	fit_width = fit_width ? fit_width : 1;
+	fit_height = fit_height ? fit_height : 1;
+	x = (width - fit_width) / 2;
+	y = (height - fit_height) / 2;
+	loading_blit(vk.loading_frame, vk.loading_image, x, y, fit_width, fit_height);
+	/* (the caption over it, at the image's pixels) */
+	{
+		unsigned int left, top, tile_width, tile_height, serial = 0;
+		const uint8_t *tile = loading_art_caption_gpu(art, fit_width, fit_height, &left, &top, &tile_width,
+			&tile_height, &serial, uniforms);
+
+		if (!tile)
+			return 1;
+		made = 0;
+		if (!loading_image_fit(&vk.loading_caption_texels, tile_width, tile_height, XGPU_VULKAN_FORMAT_RGBA8,
+			XGPU_VULKAN_USAGE_SAMPLED, &made))
+			return 1;
+		if (made || serial != vk.loading_caption_serial)
+		{
+			pass_end();
+			xgpu_vulkan_image_upload(vk.loading_caption_texels, 0, 0, 0, 0, 0, tile_width, tile_height, 1, tile,
+				tile_width * 4, 0);
+			vk.loading_caption_serial = serial;
+		}
+		uniforms[4][0] = (float)x;
+		uniforms[4][1] = (float)y;
+		images[0] = vk.loading_dynamic;
+		images[1] = vk.loading_frame;
+		images[2] = vk.loading_table;
+		images[3] = vk.loading_caption_texels;
+		rectangle[0] = (int32_t)(x + left);
+		rectangle[1] = (int32_t)(y + top);
+		rectangle[2] = (int32_t)(x + left + tile_width);
+		rectangle[3] = (int32_t)(y + top + tile_height);
+		xgpu_vulkan_post_loading(XGPU_VULKAN_POST_LOADING_CAPTION, vk.loading_image, rectangle, images, uniforms);
+		pass_end();
+	}
+	return 1;
+}
+
 struct xgpu_vulkan_image *xgpu_vulkan_loading_draw(const struct loading_presentation_frame *frame,
 	uint32_t width, uint32_t height, uint32_t format)
 {
@@ -9428,7 +10171,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_loading_draw(const struct loading_presenta
 	int32_t rectangle[1][4];
 	const uint8_t *pixels;
 	uint32_t art_width, art_height;
-	int stereo;
+	int stereo, gpu;
 
 	vk.loading_stereo_drawn = 0;
 	if (!frame || !frame->active)
@@ -9459,19 +10202,26 @@ struct xgpu_vulkan_image *xgpu_vulkan_loading_draw(const struct loading_presenta
 			return NULL;
 	}
 	pixels = loading_art_render(&vk.loading_art, frame);
+	/* (the sharp frame the GPU's: drawn below, with no picture uploaded) */
+	gpu = pixels && loading_art_hd_gpu_drawn(&vk.loading_art);
+	if (gpu)
+	{
+		xgpu_vulkan_image_destroy(vk.loading_art_image);
+		vk.loading_art_image = NULL;
+	}
 	/* (the picture's size: the sharp frame's, or the 480 rows') */
 	art_width = loading_art_output_width(&vk.loading_art);
 	art_height = loading_art_output_height(&vk.loading_art);
 	/* (VR's stereo pair side by side, where the image holds them) */
 	stereo = pixels && loading_art_stereo_drawn(&vk.loading_art) &&
 		width >= 2 * LOADING_PRESENTATION_VR_EYE_WIDTH && height >= LOADING_PRESENTATION_VR_EYE_HEIGHT;
-	if (pixels && vk.loading_art_image && (vk.loading_art_image->description.width < art_width ||
+	if (!gpu && pixels && vk.loading_art_image && (vk.loading_art_image->description.width < art_width ||
 		vk.loading_art_image->description.height < art_height))
 	{
 		xgpu_vulkan_image_destroy(vk.loading_art_image);
 		vk.loading_art_image = NULL;
 	}
-	if (pixels && !vk.loading_art_image)
+	if (pixels && !gpu && !vk.loading_art_image)
 	{
 		memset(&description, 0, sizeof(description));
 		description.type = XGPU_VULKAN_IMAGE_2D;
@@ -9487,7 +10237,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_loading_draw(const struct loading_presenta
 		description.depth_or_layers = description.levels = 1;
 		vk.loading_art_image = xgpu_vulkan_image_create(&description);
 	}
-	if (!vk.loading_art_image)
+	if (!vk.loading_art_image && !gpu)
 		pixels = NULL;
 	/* A loading pass must not contribute samples or advance the game's
 	visibility frame. Ending and restoring the target also restores the
@@ -9500,7 +10250,17 @@ struct xgpu_vulkan_image *xgpu_vulkan_loading_draw(const struct loading_presenta
 	rectangle[0][3] = (int32_t)height;
 	xgpu_vulkan_clear(rectangle, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS,
 		pixels ? black : background, 0.0f, 0);
-	if (pixels)
+	if (gpu && !loading_gpu_draw(width, height))
+	{
+		/* (it cannot be: the processor draws it from the next frame on) */
+		host_logf(HOST_LOG_WARN, "vulkan: the loading screen's sharp frame cannot be drawn on the GPU: "
+			"the processor draws it");
+		loading_gpu_images_free();
+		loading_art_gpu(&vk.loading_art, 0);
+	}
+	else if (gpu)
+		;
+	else if (pixels)
 	{
 		VkCommandBuffer commands;
 		VkImageBlit blit;
@@ -9703,12 +10463,17 @@ void xgpu_vulkan_frame_end(struct xgpu_vulkan_image *image, int present_window)
 	if (vk.frame_timing)
 	{
 		double milliseconds, now = seconds_now();
+		uint32_t tag;
 
-		while (xgpu_vulkan_gpu_time_read(&milliseconds))
+		/* (each frame's own, under its tag: two at once where one was read
+		late, none where none was done) */
+		while (xgpu_vulkan_gpu_time_read_tagged(&milliseconds, &tag))
 		{
 			vk.statistics.gpu_milliseconds += milliseconds;
 			vk.statistics.gpu_frames++;
 			vk.gpu_nanoseconds += (uint64_t)(milliseconds * 1e6);
+			if (tag && vk.gpu_frame_listener)
+				vk.gpu_frame_listener(tag, (uint64_t)(milliseconds * 1e6));
 		}
 		if (vk.frame_ended > 0.0)
 		{
@@ -9841,6 +10606,10 @@ static int instance_make(const struct xgpu_vulkan_options *options)
 		extensions[extension_count++] = VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME;
 		vk.colorspaces = 1;
 	}
+	/* (display.temporal_aa "dlss": the instance's extensions NVIDIA's NGX
+	asks for, where its module is beside the game: xgpu_vulkan_dlss.c) */
+	if (!options->create_instance && xgpu_vulkan_dlss_load())
+		extension_count = xgpu_vulkan_dlss_instance_extensions(extensions, extension_count, 32, has_instance_extension);
 	memset(&application, 0, sizeof(application));
 	application.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
 	application.pApplicationName = "OpenH1";
@@ -9940,6 +10709,9 @@ static int depth_format_choose(void)
 			vk.properties.deviceName);
 		return 0;
 	}
+	/* (SMAA's marks: a stencil alone, a quarter of D24S8's memory or less) */
+	vk.stencil_format = format_has(VK_FORMAT_S8_UINT, 0, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) ?
+		VK_FORMAT_S8_UINT : vk.depth_format;
 	return 1;
 }
 
@@ -10063,9 +10835,12 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	VkDriverId driver = driver_id();
 	VkDeviceQueueCreateInfo queue;
 	VkDeviceCreateInfo info;
-	const char *extensions[20];
+	const char *extensions[40];
 	uint32_t extension_count = 0;
 	float priority = 1.0f;
+	/* (display.temporal_aa "dlss": NVIDIA's NGX on an NVIDIA GPU, its
+	module loaded: xgpu_vulkan_dlss.c) */
+	int dlss = vk.properties.vendorID == 0x10de && xgpu_vulkan_dlss_load();
 	/* (HALO_VULKAN_NO_CUSTOM_BORDER_COLORS: as a device without them, whose
 	shaders draw the border colours, Metal's way: to test that path) */
 	int custom_border = device_has_extension(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME) &&
@@ -10212,6 +10987,11 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	features.features.textureCompressionASTC_LDR = available.features.textureCompressionASTC_LDR;
 	features.features.fragmentStoresAndAtomics = available.features.fragmentStoresAndAtomics;
 	features.features.shaderImageGatherExtended = VK_FALSE;
+	/* (display.temporal_aa "fsr": AMD FSR's compute passes' storage images,
+	of the extended formats, written and read without a format) */
+	features.features.shaderStorageImageExtendedFormats = available.features.shaderStorageImageExtendedFormats;
+	features.features.shaderStorageImageReadWithoutFormat = available.features.shaderStorageImageReadWithoutFormat;
+	features.features.shaderStorageImageWriteWithoutFormat = available.features.shaderStorageImageWriteWithoutFormat;
 	timeline.timelineSemaphore = VK_TRUE;
 	query_reset.hostQueryReset = VK_TRUE;
 	rendering.dynamicRendering = VK_TRUE;
@@ -10346,6 +11126,21 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		extensions[extension_count++] = VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME;
 		vk.capabilities.ray_queries = 1;
 	}
+	/* (display.temporal_aa "dlss": the device's extensions NGX asks for, and
+	buffer addresses, which it uses; nothing of it without its module) */
+	if (dlss)
+	{
+		extension_count = xgpu_vulkan_dlss_device_extensions(vk.instance, vk.physical, vkGetInstanceProcAddr, extensions,
+			extension_count, 40, device_has_extension);
+		if (!vk.capabilities.ray_queries && available12.bufferDeviceAddress)
+		{
+			memset(&addresses, 0, sizeof(addresses));
+			addresses.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+			addresses.bufferDeviceAddress = VK_TRUE;
+			*chain = &addresses;
+			chain = &addresses.pNext;
+		}
+	}
 
 	memset(&queue, 0, sizeof(queue));
 	queue.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -10409,6 +11204,22 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
 		VK_FORMAT_FEATURE_TRANSFER_DST_BIT);
 	vk.capabilities.fragment_stores = available.features.fragmentStoresAndAtomics;
+	/* (display.temporal_aa "fsr": its images' formats written as storage
+	images, the depth's sampled, the colour's blitted; xgpu_vulkan_fsr.c) */
+	vk.fsr_features = available.features.shaderStorageImageExtendedFormats &&
+		available.features.shaderStorageImageReadWithoutFormat &&
+		available.features.shaderStorageImageWriteWithoutFormat &&
+		format_has(VK_FORMAT_R8_UNORM, 0, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
+		format_has(VK_FORMAT_R16_SFLOAT, 0, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
+		format_has(VK_FORMAT_R16G16_SFLOAT, 0, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
+		format_has(VK_FORMAT_R16G16B16A16_SFLOAT, 0, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
+			VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT) &&
+		format_has(VK_FORMAT_R8G8B8A8_UNORM, 0, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
+		format_has(VK_FORMAT_R32_SFLOAT, 0, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
+		format_has(VK_FORMAT_R32G32B32A32_SFLOAT, 0, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
+		format_has(VK_FORMAT_R32_UINT, 0, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
+			VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT) &&
+		format_has(VK_FORMAT_B8G8R8A8_UNORM, 0, VK_FORMAT_FEATURE_BLIT_DST_BIT);
 	vk.capabilities.deep_sdr = format_has(VK_FORMAT_R16G16B16A16_UNORM, 0, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
 		VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
 		VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT |
@@ -10691,7 +11502,9 @@ static int draw_set_make(void)
 	vk.lights_block->named_by_set = vk.samples->named_by_set = 1;
 	memset(buffers, 0, sizeof(buffers));
 	buffers[0].buffer = vk.ring;
-	buffers[0].range = 192 * 16;
+	/* (the 192 registers, and with display.temporal_aa's motion the previous
+	frame's after them, which only its draws' shaders read: 384) */
+	buffers[0].range = 384 * 16;
 	buffers[1].buffer = vk.ring;
 	/* (the uniforms' size: xgpu_spirv.h's struct xgpu_spirv_uniforms, at
 	most) */
@@ -11100,7 +11913,9 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 		if (vk.surface_create)
 			vkCreateSemaphore(vk.device, &semaphore, NULL, &vk.acquired[index]);
 	}
-	if (!buffer_make(RING_SIZE, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+	/* (past its end, the constants' range's tail: a range of 192 registers
+	at the ring's end is read through the descriptor's 384: draw_set_make) */
+	if (!buffer_make(RING_SIZE + RING_TAIL, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
 		VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1, &vk.ring, &vk.ring_memory,
 		(void **)&vk.ring_mapped))
 		return 0;
@@ -11117,10 +11932,63 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 	if (!layouts_make() || !stand_ins_make() || !draw_set_make())
 		return 0;
 	pipeline_cache_make(options->cache_path);
+	/* (display.temporal_aa "fsr": AMD FSR 3.1's upscaler, where the device
+	writes and reads its storage images: xgpu_vulkan_fsr.c) */
+	vk.capabilities.temporal_fsr = 0;
+	if (vk.fsr_features && !getenv("HALO_VULKAN_NO_FSR"))
+	{
+		struct xgpu_vulkan_fsr_device device;
+
+		memset(&device, 0, sizeof(device));
+		device.device = vk.device;
+		device.get_device_proc_addr = vkGetDeviceProcAddr;
+		device.memory = vk.memory_properties;
+		device.cache = vk.pipeline_cache;
+		vk.capabilities.temporal_fsr = xgpu_vulkan_fsr_create(&device);
+	}
+	/* (display.temporal_aa "dlss": NVIDIA DLSS through NGX, where its module
+	is and the GPU is NVIDIA's: xgpu_vulkan_dlss.c) */
+	vk.capabilities.temporal_dlss = 0;
+#if !defined(__ANDROID__) && !defined(__APPLE__)
+	/* (where the DLSS add-on could run, the game offers it: none with
+	HALO_VULKAN_NO_DLSS) */
+	vk.capabilities.dlss_gpu = vk.properties.vendorID == 0x10de && !getenv("HALO_VULKAN_NO_DLSS");
+#endif
+	if (vk.properties.vendorID == 0x10de && xgpu_vulkan_dlss_load())
+	{
+		struct xgpu_vulkan_dlss_device device;
+		char folder[1024];
+		char *slash;
+
+		snprintf(folder, sizeof(folder), "%s", options->cache_path ? options->cache_path : ".");
+		slash = strrchr(folder, '/');
+		if (slash)
+			*slash = 0;
+		memset(&device, 0, sizeof(device));
+		device.instance = vk.instance;
+		device.physical = vk.physical;
+		device.device = vk.device;
+		device.get_instance_proc_addr = vkGetInstanceProcAddr;
+		device.get_device_proc_addr = vkGetDeviceProcAddr;
+		device.memory = vk.memory_properties;
+		device.data_folder = folder;
+		vk.capabilities.temporal_dlss = xgpu_vulkan_dlss_create(&device);
+		host_logf(HOST_LOG_INFO, "vulkan: display.temporal_aa \"dlss\": NVIDIA DLSS %s",
+			vk.capabilities.temporal_dlss ? "available" : "not available");
+	}
 	/* (the frame's last pass's pipelines made now, as the loading screen's
 	presentation may draw it while a map is prepared) */
 	if (vk.encode && (!options->encode_prepare || !options->encode_prepare()))
 		vk.encode = NULL;
+	/* (and the loading screen's sharp frame's, which it then draws on the
+	GPU) */
+	if (vk.surface && options->loading_prepare && options->loading_prepare())
+	{
+		const char *check = getenv("HALO_LOADING_GPU_CHECK");
+
+		loading_art_gpu(&vk.loading_art, 1);
+		vk.loading_art.hd.check = check && *check && *check != '0';
+	}
 	if (vk.surface && options->rotation_prepare && options->rotate)
 	{
 		VkSurfaceCapabilitiesKHR capabilities;
@@ -11153,6 +12021,7 @@ void xgpu_vulkan_shutdown(void)
 	vk.loading_art_image = NULL;
 	xgpu_vulkan_image_destroy(vk.loading_caption_image);
 	vk.loading_caption_image = NULL;
+	loading_gpu_images_free();
 	/* (the loading screen's sharp frame and its threads) */
 	loading_art_hd_free(&vk.loading_art);
 	if (vk.recording)
@@ -11176,6 +12045,8 @@ void xgpu_vulkan_initialize_undo(void)
 		vkDeviceWaitIdle(vk.device);
 		xgpu_vulkan_pacing_stop();
 		xgpu_vulkan_rt_destroy();
+		xgpu_vulkan_fsr_destroy();
+		xgpu_vulkan_dlss_destroy();
 		if (vkDestroyDevice)
 			vkDestroyDevice(vk.device, NULL);
 	}

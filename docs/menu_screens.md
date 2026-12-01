@@ -281,6 +281,7 @@ item uses the next of its `<hint>`s. The bindings are listed in
 | `{lobby.red}`, `{lobby.blue}`, `{lobby.red.count}`, `{lobby.blue.count}`, `{lobby.red.tone}`, `{lobby.blue.tone}` | The lanes: RED and BLUE in a team game, each its count (`2 PLAYERS`) and tone (0, 1); in a game without teams PLAYERS alone (blue's none), `3 OF 16` at blue's right (an offline game's `3 PLAYERS`), tone 2 |
 | `{lobby.gametype}`, `{lobby.map}`, `{lobby.limits}`, `{lobby.kind}`, `{lobby.kind.tone}`, `{lobby.tick}`, `{lobby.opence}`, `{lobby.after}` | The next game: its gametype, map (a co-op game's level and difficulty), limits (`50 kills · 10 min`), GOAT H1 or LEGACY and its pill's tone, its tick rate (`120 TICK`), OPENCE CAN JOIN (the host's, while OpenCE's players may join), the game after it (a host's playlist's) |
 | `{lobby.bots}`, `{lobby.skill}`, `{lobby.teams}`, `{lobby.bots.shown}`, `{lobby.bots.locked}`, `{lobby.bots.count.locked}` | The host's bots: BOTS' choice (`ADD 3`), SKILL, TEAMS; (for `if`s and `dim`s) whether the host has them (any game but co-op), whether the gametype is one they do not play, and BOTS' a matchmaking game's too |
+| `{lobby.hijack}`, `{lobby.hijack.shown}` | The host's VEHICLE HIJACKING, `ON` or `OFF`; (for `if`s) whether this machine hosts a GOAT H1 game (co-op too; never a Legacy one) |
 | `{lobby.status}`, `{lobby.start}`, `{lobby.waiting}` | How the game is (the countdown, the invite copied, how another controller joins...); START GAME's words (or `STARTING IN 3`); a player's (`Waiting for the host`) |
 | `{lobby.chat}` | (for `if`s) the lobby has its text chat now: the host's LOBBY TEXT CHAT on, as it told this machine, and `display.text_chat` |
 | `{lobby.host}`, `{lobby.settings}`, `{lobby.controls}`, `{lobby.team.change}`, `{lobby.invite}`, `{lobby.add}` | (for `if`s) START GAME's (the host's), GAME SETTINGS', HOST CONTROLS' (a network game's host's, a dedicated server's admin's), CHANGE TEAM's, the invite link's (INVITE FRIENDS'), ADD PLAYER's |
@@ -349,6 +350,7 @@ sounds and the fades are the game's.
 | `add player done`, `add player back` | Add Player's: those joining, all ready, brought into the game (DONE, a player's START) and back; or let go of (BACK, B) and back |
 | `lobby chat` | A line of the lobby's chat begun: on the keyboard typed (Enter sends it, Esc lets it go); on a controller and a touchscreen with the on-screen keyboard |
 | `lobby bots left`, `lobby bots right`, `lobby skill left`, `lobby skill right`, `lobby teams left`, `lobby teams right` | The host's bots' choices stepped: BOTS to the choice before or after (at its ends no further), SKILL and TEAMS round, written to `config.toml` as the generated lobby's spinners write them |
+| `lobby hijack left`, `lobby hijack right` | The host's VEHICLE HIJACKING turned over, as Host Controls' row does: the rule and the game's record at once (its clients told) and `game.vehicle_hijack` written to `config.toml` |
 | `lobby card` | The row's player's card shown in the panel (theirs again: closed) |
 | `lobby card friend`, `lobby card mute`, `lobby card kick` | The card's ADD FRIEND (a friend request to their code: `network_party_slot_add_friend`), MUTE or UNMUTE (their machine's voice, lines and pings on this machine: `network_voice_mute_machine`), KICK (Host Controls' kick, and the card closed) |
 | `lobby friends` | INVITE FRIENDS: the panel of the friends to invite and the invite link (again: closed) |
@@ -762,6 +764,32 @@ window, the GPU, the processor and the file written); a run that stopped
 has no rows, and the table's words for none (`benchmark.failure`) say why.
 CLOSE (B) goes back to the main menu. The classic menus have no results
 screen: the results are in `benchmarks/` and the log.
+
+## The DLSS add-on
+
+`screens/dlss_addon.xml` (its stand-in `screens/dlss_addon`) is NVIDIA DLSS's add-on (docs/temporal-aa.md, "The
+add-on"), which Frame Rate & Sync's Upscaler row's GET DLSS (on an NVIDIA GPU while it is not installed:
+menu_functions.c's `dlss_addon_segment`) and Mods' NVIDIA DLSS ADD-ON › open. The table is NVIDIA's license, the
+row source `dlss.license` (fetched as the screen opens; left and right page it: `dlss page up`, `dlss page down`);
+the panel says what the add-on is doing (`dlss.heading`, `dlss.status`, NVIDIA's attribution `dlss.credit`), with
+ACCEPT (`dlss accept`, X) while the license is shown and REMOVE (`dlss remove`, Y) while it is installed
+(`dlss.can_accept`, `dlss.can_remove`). B goes back; a download goes on meanwhile. Its words and states are
+port/linux/src/dlss_addon.c's.
+
+## Game Data
+
+`screens/game_data.xml` (its stand-in `screens/game_data`) is Settings' GAME DATA, which Mods' GAME DATA › opens
+(#1216; the main menu's). The table is the sources of the game's maps, the row source `data.sources`: XBOX MAPS,
+CUSTOM EDITION MAPS and MCC CONTENT, each its state (`INSTALLED`, `COPYING 34%`, `12 MAPS`). The panel is the chosen
+row's (`data.heading`, `data.status`, `data.from`, `data.folder`), with OPEN FOLDER (`data open folder`, Y: the
+source's folder on the desktop) and ADD (`data add`, A on a row or the panel; its words `data.add`, none while a copy runs):
+Custom Edition's installer, looked for as the first start looks (`game_data_scan.c`) as the page opens, has its
+maps copied into custom_maps in a thread (`map_import.c`), the progress on the page; once they are there COPY AGAIN
+writes every map again, which repairs a damaged one. The map lists see what was added at once
+(`custom_edition_maps_look_again`, `mcc_maps_rescan`, from `menu_screen_frame`), with no restart. The Xbox maps
+are in use while the game runs, so their COPY AGAIN asks for the maps screen at the next start
+(`map_sources_request`); MCC's LOOK AGAIN finds the packages put in mcc_maps since. Its words and states are
+port/linux/src/game_data_page.c's.
 
 ## The pause menu
 

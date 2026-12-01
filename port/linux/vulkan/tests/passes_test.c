@@ -49,6 +49,57 @@ void host_render_stream_display_paced(int paced)
 	(void)paced;
 }
 
+/* display.temporal_aa "fsr" (xgpu_vulkan_fsr.c): not made over the fake
+device */
+int xgpu_vulkan_fsr_create(const struct xgpu_vulkan_fsr_device *device)
+{
+	(void)device;
+	return 0;
+}
+
+void xgpu_vulkan_fsr_destroy(void)
+{
+}
+
+/* display.temporal_aa "dlss" (xgpu_vulkan_dlss.c): its module never loaded
+over the fake device */
+int xgpu_vulkan_dlss_load(void)
+{
+	return 0;
+}
+
+uint32_t xgpu_vulkan_dlss_instance_extensions(const char **names, uint32_t count, uint32_t capacity,
+	int (*available)(const char *name))
+{
+	(void)names;
+	(void)capacity;
+	(void)available;
+	return count;
+}
+
+uint32_t xgpu_vulkan_dlss_device_extensions(VkInstance instance, VkPhysicalDevice physical,
+	PFN_vkGetInstanceProcAddr get_instance_proc_addr, const char **names, uint32_t count, uint32_t capacity,
+	int (*available)(const char *name))
+{
+	(void)instance;
+	(void)physical;
+	(void)get_instance_proc_addr;
+	(void)names;
+	(void)capacity;
+	(void)available;
+	return count;
+}
+
+int xgpu_vulkan_dlss_create(const struct xgpu_vulkan_dlss_device *device)
+{
+	(void)device;
+	return 0;
+}
+
+void xgpu_vulkan_dlss_destroy(void)
+{
+}
+
 void host_render_stream_frames_ahead(int frames)
 {
 	(void)frames;
@@ -103,7 +154,7 @@ static VkClearAttachment cleared[2];
 static VkClearRect cleared_rect;
 static VkImageViewCreateInfo last_view;
 static VkDescriptorImageInfo written_images[4];
-static VkFormatFeatureFlags depth24_features, depth32_features;
+static VkFormatFeatureFlags depth24_features, depth32_features, stencil8_features;
 static unsigned int capability_errors;
 static unsigned int ended_queries;
 static unsigned int barriers, copies, bound_vertices;
@@ -234,6 +285,8 @@ static void VKAPI_CALL fake_format_properties(VkPhysicalDevice physical, VkForma
 		properties->optimalTilingFeatures = depth24_features;
 	else if (format == VK_FORMAT_D32_SFLOAT_S8_UINT)
 		properties->optimalTilingFeatures = depth32_features;
+	else if (format == VK_FORMAT_S8_UINT)
+		properties->optimalTilingFeatures = stencil8_features;
 	else
 		assert(0);
 }
@@ -259,6 +312,12 @@ static void capabilities_test(void)
 	depth24_features = attachment | sampled;
 	depth32_features = 0;
 	assert(depth_format_choose() && vk.depth_format == VK_FORMAT_D24_UNORM_S8_UINT);
+	/* (SMAA's marks: a stencil alone where the device draws into one, else
+	the depth's format) */
+	assert(vk.stencil_format == VK_FORMAT_D24_UNORM_S8_UINT);
+	stencil8_features = attachment;
+	assert(depth_format_choose() && vk.stencil_format == VK_FORMAT_S8_UINT);
+	stencil8_features = 0;
 	capability_errors = 0;
 	depth24_features = attachment;
 	depth32_features = sampled;
@@ -871,6 +930,10 @@ static char post_events[64];
 static VkImageCopy post_copied;
 static VkImageView post_attachments[4];
 static VkRenderingAttachmentInfo post_began[4];
+/* each pass's depth and stencil attachments (SMAA's marks: none, a null
+view) and each pipeline's stencil test */
+static VkRenderingAttachmentInfo post_began_depth[4], post_began_stencil[4];
+static VkPipelineDepthStencilStateCreateInfo post_stencils[4];
 static uint32_t post_begins, post_draws, post_updates, post_masks[4], post_pipelines;
 static VkSampleCountFlagBits post_pipeline_samples[4];
 static VkDescriptorImageInfo post_sampled[4][4];
@@ -922,12 +985,27 @@ static void VKAPI_CALL post_barrier(VkCommandBuffer command, VkPipelineStageFlag
 static void VKAPI_CALL post_begin(VkCommandBuffer command, const VkRenderingInfo *info)
 {
 	(void)command;
-	assert(post_begins < 4 && info->colorAttachmentCount == 1 && !info->pDepthAttachment && !info->viewMask);
+	assert(post_begins < 4 && info->colorAttachmentCount == 1 && !info->viewMask);
 	post_began[post_begins] = info->pColorAttachments[0];
+	memset(&post_began_depth[post_begins], 0, sizeof(post_began_depth[post_begins]));
+	memset(&post_began_stencil[post_begins], 0, sizeof(post_began_stencil[post_begins]));
+	if (info->pDepthAttachment)
+		post_began_depth[post_begins] = *info->pDepthAttachment;
+	if (info->pStencilAttachment)
+		post_began_stencil[post_begins] = *info->pStencilAttachment;
 	post_attachments[post_begins] = info->pColorAttachments[0].imageView;
 	post_begins++;
 	post_event('B');
 	post_event(info->pColorAttachments[0].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? 'c' : 'l');
+}
+
+static uint32_t post_stencil_reference;
+
+static void VKAPI_CALL post_stencil(VkCommandBuffer command, VkStencilFaceFlags faces, uint32_t reference)
+{
+	(void)command;
+	assert(faces == VK_STENCIL_FACE_FRONT_AND_BACK);
+	post_stencil_reference = reference;
 }
 
 static void VKAPI_CALL post_end(VkCommandBuffer command)
@@ -942,17 +1020,22 @@ static VkResult VKAPI_CALL post_pipeline(VkDevice device, VkPipelineCache cache,
 	const VkPipelineRenderingCreateInfo *rendering = info->pNext;
 
 	(void)device; (void)cache; (void)allocator;
-	/* one triangle from the vertex's index, into BGRA8 alone, nothing
-	culled, tested or blended */
+	/* one triangle from the vertex's index, into BGRA8, nothing culled,
+	depth tested or blended; SMAA's edges and weights with the stencil of
+	their marks */
 	assert(count == 1 && post_pipelines < 4);
 	assert(!info->pVertexInputState->vertexBindingDescriptionCount &&
 		!info->pVertexInputState->vertexAttributeDescriptionCount);
 	assert(info->pInputAssemblyState->topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
 	assert(info->pRasterizationState->cullMode == VK_CULL_MODE_NONE);
-	assert(!info->pDepthStencilState->depthTestEnable && !info->pDepthStencilState->stencilTestEnable);
+	assert(!info->pDepthStencilState->depthTestEnable && !info->pDepthStencilState->depthWriteEnable);
 	assert(!info->pColorBlendState->pAttachments[0].blendEnable);
 	assert(rendering->colorAttachmentCount == 1 && rendering->pColorAttachmentFormats[0] == VK_FORMAT_B8G8R8A8_UNORM);
-	assert(rendering->depthAttachmentFormat == VK_FORMAT_UNDEFINED && !rendering->viewMask);
+	assert(!rendering->viewMask);
+	assert(rendering->depthAttachmentFormat == VK_FORMAT_UNDEFINED);
+	assert(rendering->stencilAttachmentFormat ==
+		(info->pDepthStencilState->stencilTestEnable ? VK_FORMAT_S8_UINT : VK_FORMAT_UNDEFINED));
+	post_stencils[post_pipelines] = *info->pDepthStencilState;
 	post_pipeline_samples[post_pipelines] = info->pMultisampleState->rasterizationSamples;
 	post_masks[post_pipelines] = info->pColorBlendState->pAttachments[0].colorWriteMask;
 	*pipeline = (VkPipeline)(uintptr_t)(200 + post_pipelines++);
@@ -1042,6 +1125,8 @@ static void post_reset(void)
 	vkCmdPipelineBarrier = post_barrier;
 	vkCmdBeginRendering = post_begin;
 	vkCmdEndRendering = post_end;
+	vkCmdSetStencilReference = post_stencil;
+	post_stencil_reference = 0;
 	vkUpdateDescriptorSets = post_update;
 	vkCmdSetViewport = post_viewport;
 	vkCmdSetScissor = post_scissor;
@@ -1060,20 +1145,24 @@ rectangle, its uniforms the target's size and FXAA's bounds the
 rectangle's outermost texel centres */
 static void post_test(void)
 {
-	static struct xgpu_vulkan_image target, color, edges, weights, area, search;
+	static struct xgpu_vulkan_image target, color, edges, weights, area, search, marks;
 	static const int32_t corners[4] = { 8, 4, 40, 44 };
 	static const int32_t beyond[4] = { -4, 4, 70, 44 }, empty[4] = { 70, 4, 80, 44 };
-	struct xgpu_vulkan_image *images[6];
+	struct xgpu_vulkan_image *images[7];
 	const struct xgpu_vulkan_post_uniforms *uniforms;
 	uint32_t index;
 
 	post_reset();
+	vk.depth_format = VK_FORMAT_D24_UNORM_S8_UINT;
+	vk.stencil_format = VK_FORMAT_S8_UINT;
 	post_image(&target, 1, XGPU_VULKAN_FORMAT_BGRA8, 64, 48);
 	post_image(&color, 2, XGPU_VULKAN_FORMAT_BGRA8, 64, 48);
 	post_image(&edges, 3, XGPU_VULKAN_FORMAT_BGRA8, 64, 48);
 	post_image(&weights, 4, XGPU_VULKAN_FORMAT_BGRA8, 64, 48);
 	post_image(&area, 5, XGPU_VULKAN_FORMAT_RGBA8, 160, 560);
 	post_image(&search, 6, XGPU_VULKAN_FORMAT_RGBA8, 64, 16);
+	post_image(&marks, 7, XGPU_VULKAN_FORMAT_S8, 64, 48);
+	marks.aspect = VK_IMAGE_ASPECT_STENCIL_BIT;
 	memset(&post, 0, sizeof(post));
 	post.vertex = (VkShaderModule)(uintptr_t)1;
 	for (index = 0; index < XGPU_VULKAN_POST_PROGRAM_COUNT; index++)
@@ -1084,6 +1173,7 @@ static void post_test(void)
 	post.color = &color;
 	post.edges = &edges;
 	post.weights = &weights;
+	post.marks = &marks;
 	post.width = 64;
 	post.height = 48;
 	post.format = XGPU_VULKAN_FORMAT_BGRA8;
@@ -1114,6 +1204,24 @@ static void post_test(void)
 	}
 	assert(post_attachments[0] == edges.attachments[0] && post_attachments[1] == weights.attachments[0]);
 	assert(post_attachments[2] == target.attachments[0]);
+	/* the edges mark their pixels in the stencil, emptied as their pass
+	begins (always passing, replacing it with the reference, 1); the
+	weights run where it is marked (equal to it), and keep it; a stencil
+	alone (no depth attachment); the blend, over every pixel, with none */
+	assert(post_began_stencil[0].imageView && !post_began_depth[0].imageView);
+	assert(post_began_stencil[1].imageView == post_began_stencil[0].imageView);
+	assert(post_began_stencil[0].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+		post_began_stencil[0].clearValue.depthStencil.stencil == 0);
+	assert(post_began_stencil[0].storeOp == VK_ATTACHMENT_STORE_OP_STORE);
+	assert(post_began_stencil[1].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);
+	assert(!post_began_depth[2].imageView && !post_began_stencil[2].imageView);
+	assert(post_stencils[0].stencilTestEnable && post_stencils[0].front.compareOp == VK_COMPARE_OP_ALWAYS);
+	assert(post_stencils[0].front.passOp == VK_STENCIL_OP_REPLACE && post_stencils[0].front.writeMask == 0xff);
+	assert(post_stencils[1].stencilTestEnable && post_stencils[1].front.compareOp == VK_COMPARE_OP_EQUAL);
+	assert(post_stencils[1].front.compareMask == 0xff && !post_stencils[1].front.writeMask);
+	assert(post_stencils[1].front.passOp == VK_STENCIL_OP_KEEP && post_stencils[1].front.failOp == VK_STENCIL_OP_KEEP);
+	assert(!post_stencils[2].stencilTestEnable);
+	assert(post_stencil_reference == 1);
 	/* edges from the copy; weights from the edges, the area and search
 	textures; the blend from the copy and the weights */
 	assert(post_updates == 3);
@@ -1134,8 +1242,10 @@ static void post_test(void)
 	}
 	assert(vk.color == &target);
 
-	/* FXAA in a layered target's second layer, beyond its corners */
+	/* FXAA in a layered target's second layer, beyond its corners (SMAA's
+	images let go first: none here to destroy) */
 	post_reset();
+	post.edges = post.weights = post.marks = NULL;
 	free(target.attachments);
 	target.attachments = NULL;
 	target.attachment_count = 0;
@@ -1165,7 +1275,8 @@ static void post_test(void)
 	images[3] = &weights;
 	images[4] = &area;
 	images[5] = &search;
-	for (index = 0; index < 6; index++)
+	images[6] = &marks;
+	for (index = 0; index < 7; index++)
 	{
 		free(images[index]->attachments);
 		images[index]->attachments = NULL;
@@ -2631,11 +2742,12 @@ static void deep_window_test(void)
 	reset();
 }
 
-/* #1117: an 8-bit frame at gamma 1 shown smaller than it is by 1.5
-(supersampling: 1920x1080 in a 1280x720 window) is drawn by the last pass,
-which scales it down by its area at the window's pixels, then copied 1:1;
-at 1 and exactly 2 (the negative controls) it is blitted as before, the
-2x blit linear, untouched by any pass */
+/* #1117, #1224: an 8-bit frame at gamma 1 shown smaller than it is by 1.5
+or exactly 2 (supersampling: 1920x1080 or 2560x1440 in a 1280x720 window)
+is drawn by the last pass, which scales it down by its area, in light, at
+the window's pixels, then copied 1:1 (a 2x linear blit would average the
+codes); at 1 (the negative control) it is blitted as before, untouched by
+any pass */
 static void area_window_test(void)
 {
 	static const uint32_t sizes[3][2] = { { 1920, 1080 }, { 2560, 1440 }, { 1280, 720 } };
@@ -2647,7 +2759,7 @@ static void area_window_test(void)
 		window_frame.description.width = sizes[which][0];
 		window_frame.description.height = sizes[which][1];
 		assert(window_present_frame() && window_made.imageFormat == VK_FORMAT_B8G8R8A8_UNORM);
-		if (!which)
+		if (which < 2)
 		{
 			assert(hdr_encodes == 1 && hdr_encoded_format == XGPU_VULKAN_FORMAT_BGRA8);
 			assert(hdr_encoded_output.width == 1280 && hdr_encoded_output.height == 720);
@@ -3721,6 +3833,61 @@ static void aside_draw(struct xgpu_vulkan_image *color, struct xgpu_vulkan_image
 		(depth ? XGPU_VULKAN_CLEAR_DEPTH | XGPU_VULKAN_CLEAR_STENCIL : 0), grey, 0.5f, 1);
 }
 
+/* #1227: a multisampled colour resolved in light: before the hardware's
+resolve, a draw in the pass that drew the samples (no new rendering, before
+its end) reads them as its input and writes all of them, every channel,
+into its 4 samples of its format, the samples its metrics' x; the targets
+bound before stay bound. The negative control: a device with no local
+reads resolves as before, drawing nothing. */
+static void resolve_light_test(void)
+{
+	static struct xgpu_vulkan_image samples, resolved;
+	const float *uniforms;
+	const char *drawn;
+	int reads;
+
+	for (reads = 1; reads >= 0; reads--)
+	{
+		hdr_reset();
+		vk.capabilities.color_read = (uint8_t)reads;
+		post_image(&samples, 1, XGPU_VULKAN_FORMAT_BGRA8, 64, 48);
+		samples.sampled = VK_NULL_HANDLE;
+		samples.description.samples = 4;
+		samples.description.usage = XGPU_VULKAN_USAGE_TARGET | XGPU_VULKAN_USAGE_INPUT;
+		post_image(&resolved, 2, XGPU_VULKAN_FORMAT_BGRA8, 64, 48);
+		vk.clear_vertex = (VkShaderModule)(uintptr_t)61;
+		vk.resolve_pixel = (VkShaderModule)(uintptr_t)63;
+		vkCmdResolveImage = discards_resolve;
+		discards_resolves = 0;
+		xgpu_vulkan_set_target_views(&samples, NULL, 0, 1);
+		hdr_triangle(0);
+		memset(hdr_events, 0, sizeof(hdr_events));
+		xgpu_vulkan_image_resolve(&samples, &resolved);
+		assert(discards_resolves == 1 && vk.color == &samples && !vk.depth);
+		if (!reads)
+		{
+			assert(!vk.statistics.resolves_in_light && !strchr(hdr_events, 'D') && !strchr(hdr_events, 'I'));
+			break;
+		}
+		drawn = strchr(hdr_events, 'D');
+		assert(vk.statistics.resolves_in_light == 1 && drawn && strchr(hdr_events, 'E') > drawn);
+		assert(!strchr(hdr_events, 'B') && strstr(hdr_events, "URI"));
+		assert(hdr_samples == VK_SAMPLE_COUNT_4_BIT && hdr_color_format == VK_FORMAT_B8G8R8A8_UNORM &&
+			hdr_depth_format == VK_FORMAT_UNDEFINED);
+		assert(!hdr_blend_attachment.blendEnable && hdr_blend_attachment.colorWriteMask == 15);
+		assert(hdr_write_image.imageView == samples.attachments[0]);
+		uniforms = (const float *)(post_ring + vk.bound.offsets[1]);
+		assert(uniforms[0] == 4.0f);
+	}
+	free(samples.attachments);
+	free(resolved.attachments);
+	memset(&samples, 0, sizeof(samples));
+	memset(&resolved, 0, sizeof(resolved));
+	recording.descriptor_pools = NULL;
+	recording.descriptor_pool_count = 0;
+	reset();
+}
+
 /* the view cleared, a pass of the aside target, the view drawn again (with
 work outside passes between, if asked for): the view's three secondary
 command buffers */
@@ -4226,6 +4393,7 @@ int main(void)
 	hdr_post_test();
 	half_test();
 	discards_test();
+	resolve_light_test();
 	aside_test();
 	transfers_test();
 	reset();

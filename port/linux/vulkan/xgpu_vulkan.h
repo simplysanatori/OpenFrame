@@ -149,6 +149,10 @@ swapchain takes where the surface has it (0: the swap interval's choice) */
 	build's). */
 	void (*display_hdr)(int hdr, float headroom, float white_nits, int white_reported);
 	int (*encode_prepare)(void);
+	/* the loading screen's sharp frame drawn by the GPU (port/linux/src/
+	loading_art.h): its pipelines made at the start (1 if they are;
+	xgpu_vulkan_post_loading_prepare). NULL: the processor draws it. */
+	int (*loading_prepare)(void);
 	struct xgpu_vulkan_image *(*encode)(struct xgpu_vulkan_image *image, const struct xgpu_hdr_frame *frame,
 		uint8_t format, const struct xgpu_vulkan_output *output);
 	/* a frame smaller than the window (display.render_scale on a computer,
@@ -236,6 +240,16 @@ struct xgpu_vulkan_capabilities
 	/* display.output_depth: RGBA16 (unsigned normalized) targets drawn
 	into, blended, multisampled, sampled linearly and copied */
 	int deep_sdr;
+	/* display.temporal_aa "fsr": AMD FSR 3.1's upscaler's compute passes
+	(xgpu_vulkan_fsr.c): its storage images' formats, and storage images
+	written and read without a format */
+	int temporal_fsr;
+	/* display.temporal_aa "dlss": NVIDIA DLSS Super Resolution through NGX
+	(xgpu_vulkan_dlss.c: its module beside the game, an NVIDIA GPU) */
+	int temporal_dlss;
+	/* ... and the GPU an NVIDIA one where DLSS's add-on could run (Linux,
+	Windows): the game offers the add-on's download there (dlss_addon.c) */
+	int dlss_gpu;
 	/* the device, its Vulkan version and driver, in a few words (a
 	report's: port/linux/src/report.c) */
 	char device[96];
@@ -291,6 +305,9 @@ enum
 	/* four 16-bit unsigned normalized channels (display.output_depth's SDR
 	back buffer: clamped and blended as BGRA8, 65535 levels) */
 	XGPU_VULKAN_FORMAT_RGBA16,
+	/* a stencil alone (S8_UINT; D24S8's format where the device draws into
+	none): SMAA's marks (xgpu_vulkan_post.c), an attachment only */
+	XGPU_VULKAN_FORMAT_S8,
 	XGPU_VULKAN_FORMAT_COUNT
 };
 
@@ -355,6 +372,13 @@ same place of another's first layer, of the same format, in the stream's
 order */
 void xgpu_vulkan_image_copy_rectangle(struct xgpu_vulkan_image *source, uint32_t source_layer,
 	struct xgpu_vulkan_image *destination, const int32_t rectangle[4]);
+/* a rectangle (x0, y0, x1, y1) of a colour image's first layer stretched
+over a rectangle of another's, of the same format, one sample each
+(display.render_scale's 3D view into the display's back buffer): sharply
+where the options allow it (as a smaller frame is presented: nearest by
+whole multiples, then linear), else linear, in the stream's order */
+void xgpu_vulkan_image_stretch(struct xgpu_vulkan_image *source, const int32_t from[4],
+	struct xgpu_vulkan_image *destination, const int32_t to[4]);
 /* a multisampled image's samples resolved into an image of one (colour:
 averaged; depth and stencil: the first sample), in the stream's order */
 void xgpu_vulkan_image_resolve(struct xgpu_vulkan_image *multisampled, struct xgpu_vulkan_image *image);
@@ -472,6 +496,9 @@ struct xgpu_vulkan_pipeline_description
 	/* and, interlocked (capabilities pixel_interlock), reads and writes it
 	as a storage image: the pipeline writes no colour */
 	uint8_t color_store;
+	/* display.temporal_aa: the motion's attachment, the second (its format,
+	XGPU_VULKAN_FORMAT_*, 0 none), and the channels written into it */
+	uint8_t motion_format, motion_mask;
 };
 
 /* the pipeline of a description, made the first time; VK_NULL_HANDLE if it
@@ -526,6 +553,11 @@ void xgpu_vulkan_set_targets(struct xgpu_vulkan_image *color, struct xgpu_vulkan
 /* views is 1, 2 or 4, relative to the image view's first layer. */
 void xgpu_vulkan_set_target_views(struct xgpu_vulkan_image *color, struct xgpu_vulkan_image *depth,
 	uint32_t layer, uint32_t views);
+/* display.temporal_aa: the motion drawn into motion (NULL none) as the second
+colour attachment of the passes into color (the 3D view's target, while a
+window's objects draw); whether the targets bound now draw it */
+void xgpu_vulkan_set_motion_target(struct xgpu_vulkan_image *motion, struct xgpu_vulkan_image *color);
+int xgpu_vulkan_motion_bound(void);
 /* Copy to a runtime image of the matching channel order or exact depth
 format. It enters and leaves in COLOR_ATTACHMENT_OPTIMAL (colour) or
 DEPTH_STENCIL_ATTACHMENT_OPTIMAL (depth); OpenXR owns its lifetime. */
@@ -715,6 +747,30 @@ struct xgpu_vulkan_rt_device
 };
 int xgpu_vulkan_rt_create(const struct xgpu_vulkan_rt_device *device);
 void xgpu_vulkan_rt_destroy(void);
+/* display.temporal_aa "fsr" (xgpu_vulkan_fsr.c): the device it makes its
+images, pipelines and sets on, and the pipeline cache */
+struct xgpu_vulkan_fsr_device
+{
+	VkDevice device;
+	PFN_vkGetDeviceProcAddr get_device_proc_addr;
+	VkPhysicalDeviceMemoryProperties memory;
+	VkPipelineCache cache;
+};
+int xgpu_vulkan_fsr_create(const struct xgpu_vulkan_fsr_device *device);
+void xgpu_vulkan_fsr_destroy(void);
+/* (the core's, for xgpu_vulkan_fsr.c) work outside the passes in the main
+command buffer, in the stream's order: the pass ended, the images it reads
+and writes noted as used (and written), everything recorded before it done
+first; _end: everything recorded after it waits for it */
+VkCommandBuffer xgpu_vulkan_outside_begin(struct xgpu_vulkan_image *const *read, uint32_t read_count,
+	struct xgpu_vulkan_image *const *written, uint32_t written_count);
+void xgpu_vulkan_outside_end(VkCommandBuffer commands);
+/* an image's handle, its view sampled (a depth image's depth alone) and its
+format, for xgpu_vulkan_fsr.c's work (in the GENERAL layout, as all are) */
+VkImage xgpu_vulkan_image_handle(const struct xgpu_vulkan_image *image);
+VkImageView xgpu_vulkan_image_view(const struct xgpu_vulkan_image *image);
+VkFormat xgpu_vulkan_image_format(const struct xgpu_vulkan_image *image);
+
 /* (the core's, for xgpu_vulkan_rt.c) the early commands, begun: before the
 draws of the submission being recorded, which are ordered after them; and
 the latest submission the GPU is done with */
@@ -776,6 +832,12 @@ run on the renderer's thread, with end before the frame's fence. */
 void xgpu_vulkan_gpu_time_begin(void);
 void xgpu_vulkan_gpu_time_end(void);
 int xgpu_vulkan_gpu_time_read(double *milliseconds);
+/* the tag (not 0) the frames' interval ending next is read with, and the
+function the frame's end (xgpu_vulkan_frame_end) gives each interval it
+reads to, by its tag: the frame's own time, however late it is read
+(host_render_stream_gpu_frame's) */
+void xgpu_vulkan_gpu_time_tag(uint32_t tag, void (*listener)(uint32_t tag, uint64_t nanoseconds));
+int xgpu_vulkan_gpu_time_read_tagged(double *milliseconds, uint32_t *tag);
 /* the frames' GPU time so far (nanoseconds, a running total), and whether
 it is measured (the frames timed: not the VR mode's, which reads them) */
 uint64_t xgpu_vulkan_gpu_nanoseconds(int *measured);
@@ -785,6 +847,12 @@ string that lives as long as the backend: "SMAA", "PANINI"...; NULL none),
 as debug.pass_times sums and logs them; nothing kept while the passes are
 not timed */
 void xgpu_vulkan_pass_owner(const char *owner);
+/* (debug.pass_times) the game's renderer's category of the draws from now
+on (XGPU_STREAM_CATEGORY's value: rasterizer.h's _rasterizer_profile_*,
+the port's own past them, XGPU_STREAM_CATEGORY_NONE none): an unowned
+pass is timed by the categories of its draws, a timestamp where the
+category changes within it (without discards) */
+void xgpu_vulkan_pass_category(uint32_t category);
 
 uint64_t xgpu_vulkan_fence(void);
 /* returns once the GPU has done the submission of that number and those
@@ -911,6 +979,10 @@ struct xgpu_vulkan_statistics
 	resolved in the pass that drew them, and resolves of samples resolved
 	already (not made again) */
 	uint32_t stores_discarded, frame_end_discards, resolves_in_pass, resolves_skipped;
+	/* multisampled colours whose samples were made the mean of their
+	light before they were resolved (#1227: xgpu_vulkan.c's
+	resolve_in_light) */
+	uint32_t resolves_in_light;
 	/* aside passes (xgpu_vulkan.c): passes that continued the one before
 	them in one rendering, passes put aside before it, and buffers renamed
 	rather than written in order */

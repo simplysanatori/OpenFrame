@@ -62,6 +62,9 @@ def generated(fault=None):
     if fault == 'soft':
         # (a record made with display.soft_particles off: an effect's soft group and its other draws merged)
         code = mutated(code, '\twords[2] |= (unsigned long)(of->soft_group != 0) << 16;\n', '')
+    if fault == 'motion':
+        # (a record made with display.temporal_aa off: an object's draw and the same draw outside the objects merged)
+        code = mutated(code, '\twords[2] |= (unsigned long)(of->motion_objects != 0) << 17;\n', '')
     if fault == 'span':
         # (a record made with the setting off: a found window's draw and a mirror's merged)
         code = mutated(code, ' | (unsigned long)of->world_span << 3;', ';')
@@ -85,6 +88,7 @@ def test_prepared_journal(case):
 @pytest.mark.parametrize('fault,case', [('repeats', 'roundtrip'), ('delta', 'roundtrip'), ('type', 'malformed'),
                                         ('missing', 'missing'), ('key', 'stale'), ('blind', 'settings'),
                                         ('tags', 'settings'), ('span', 'settings'), ('soft', 'settings'),
+                                        ('motion', 'settings'),
                                         ('derivation', 'key'),
                                         ('scenario', 'key'), ('numbers', 'pages'), ('own_pages', 'pages'),
                                         ('floor', 'pages'), ('shared', 'pages')])
@@ -111,6 +115,11 @@ CARRIED = {
     # in the frame's format, whatever the shape of the display the record was made on)
     'screen view': ('journal_identify', 'to->value |= JOURNAL_VIEW_SCREEN;'),
     'screen view sized': ('journal_view', '(unsigned long)halo_screen_width(), SCREEN_HEIGHT);'),
+    # (display.temporal_aa: the window's objects' span, an input whatever the setting, and told the backend as a
+    # record plays, so that its draws' motion variants are made whatever the setting was as it was recorded)
+    'motion span': ('halo_motion_objects', 'inputs.motion_objects = begin &&'),
+    'motion span played': ('journal_play', 'journal_motion_span(inputs.motion_objects != 0);'),
+    'motion span closed': ('halo_gpu_journal_replay', 'journal_motion_span(FALSE);'),
 }
 
 
@@ -123,7 +132,8 @@ def test_draw_inputs_journaled():
     assert uncarried(read(DEVICE)) == []
 
 
-@pytest.mark.parametrize('name', ['inputs', 'inputs set', 'text atlas named', 'screen view'])
+@pytest.mark.parametrize('name', ['inputs', 'inputs set', 'text atlas named', 'screen view', 'motion span',
+                                  'motion span played'])
 def test_draw_inputs_negative(name):
     device = read(DEVICE)
     line = CARRIED[name][1]
@@ -167,6 +177,19 @@ KEPT_ELSEWHERE = {
     'd3d8_resource_freed': "the resources' table",
     'halo_gpu_journal_record': "the journal's own", 'halo_gpu_journal_texture': "the journal's own",
     'halo_gpu_journal_take': "the journal's own", 'halo_gpu_journal_replay': "the journal's own",
+    'halo_gpu_journal_elsewhere': "the journal's own: where a played draw of a structure not loaded reads its vertices",
+    'halo_motion_window': "display.temporal_aa's jitter, a uniform (draw_uniforms_update), and whether the window's "
+                          "objects draw their motion: the backend's own record, sent again as a record plays",
+    'halo_motion_objects': "the backend's motion target bound (its own record); the objects' span, which their "
+                           "variants are derived from, is struct draw_inputs' motion_objects",
+    'halo_target_detail': "the size in pixels of the targets the game makes from then on (the water's ripples, the "
+                          "motion sensor's): a target is made as the game asks for it, played back or not, and a "
+                          "pipeline is built from its format and samples, never its size",
+    'halo_target_averaged': "the sun glow's screen copy sampled with levels made from it: the texture's levels and "
+                            "its sampler's filter, bound as it draws, which no pipeline is built from (a stage's "
+                            "pipeline inputs are its source, sampler type, addressing and border: xgpu_manifest_stage)",
+    'd3d8_draw_state_kept': "debug.retained_shadows' hint that a draw's state is the one before's: no draw is "
+                            "kept so while a preparation runs or a journal records",
 }
 
 
@@ -202,5 +225,6 @@ def test_draw_inputs_kept():
 
 def test_draw_inputs_kept_negative():
     """the soft group kept in a static of its own again (as #1159 kept it): seen"""
-    device = mutated(read(DEVICE), '\tinputs.soft_group = soft != 0;\n', '\tsoft_effects.read = soft != 0;\n')
+    device = mutated(read(DEVICE), '\tinputs.soft_group = soft == 2 ? 2 : soft != 0;\n',
+                     '\tsoft_effects.read = soft == 2 ? 2 : soft != 0;\n')
     assert kept_outside(device).get('halo_effect_soft') == ['soft_effects']

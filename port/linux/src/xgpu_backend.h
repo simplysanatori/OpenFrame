@@ -102,6 +102,19 @@ struct xgpu_backend_capabilities
 	soft against the scene's depth, as the VR mode's eyes draw it (the pixel
 	key's vr_effect at 1: d3d8_device.c's soft_effect_key) */
 	BOOL soft_effects;
+	/* display.temporal_aa "fsr": a window's view upscaled with AMD FSR
+	(xgpu_backend_temporal) */
+	BOOL temporal_upscale;
+	/* display.temporal_aa "dlss": a window's view upscaled with NVIDIA DLSS
+	(xgpu_backend_temporal, technique 2) */
+	BOOL temporal_dlss;
+	/* display.temporal_aa "metalfx": ... with Apple's MetalFX temporal
+	scaler (xgpu_backend_temporal, technique 3: Metal's); 2 its spatial
+	scaler alone, unjittered (iOS's GPUs without the temporal one) */
+	BOOL temporal_metalfx;
+	/* the GPU an NVIDIA one on Vulkan where NVIDIA DLSS's add-on could run:
+	the game offers to download it (port/linux/src/dlss_addon.c) */
+	BOOL dlss_gpu;
 };
 
 extern struct xgpu_backend_capabilities xgpu_backend_capabilities;
@@ -120,6 +133,14 @@ struct xgpu_backend_frame_times
 };
 
 int xgpu_backend_frame_times(struct xgpu_backend_frame_times *times);
+/* the number of the last frame handed to the backend (xgpu_backend_frame_end:
+the stream's frames_submitted; 0 none), and each recent frame's own GPU
+time by its number (NULL while the backend has no stream): the running
+count's change from one frame presented to the next is not the frame's,
+its timestamps read late (frame_gpu.h, report.c's rows) */
+struct xgpu_stream_gpu_frames;
+unsigned long xgpu_backend_frame_number(void);
+const volatile struct xgpu_stream_gpu_frames *xgpu_backend_gpu_frames(void);
 
 /* ---------- the backend's life
 
@@ -209,6 +230,22 @@ void xgpu_backend_world_ao_field(int part, unsigned long width, unsigned long he
 begun (XGPU_WORLD_AO_PREPASS_BEGIN, its targets target's size), ended and
 the occlusion found from it over the window (_END, pass), or none (_NONE) */
 void xgpu_backend_world_ao_prepass(int phase, xgpu_target target, const struct xgpu_world_ao_pass *pass);
+/* ... the window's opaque surfaces walked once and played twice, as the
+pre-pass's and then as the surfaces' (xgpu_stream.h's replay): the walk
+begun (XGPU_WORLD_AO_PREPASS_BEGIN), and ended (_END, pass), nonzero where
+it is played again (0: drawn as the pre-pass's alone, the surfaces to be
+walked again) */
+int xgpu_backend_world_ao_walk(int phase, xgpu_target target, const struct xgpu_world_ao_pass *pass);
+/* display.temporal_aa's motion (xgpu_stream.h's MOTION): a window's objects
+begun or ended (XGPU_MOTION_OBJECTS_BEGIN, _END), and the window's motion
+resolved (_RESOLVE, pass) */
+struct xgpu_motion_pass;
+void xgpu_backend_motion(int phase, xgpu_target target, const struct xgpu_motion_pass *pass);
+/* ... and the window's view (its colour, the depth target's depth, its
+motion) upscaled by the technique into destination (_UPSCALE): its tone
+map, its anti-aliasing and the HUD come after, at the display's scale */
+struct xgpu_temporal_pass;
+void xgpu_backend_temporal(xgpu_target source, xgpu_target destination, const struct xgpu_temporal_pass *pass);
 /* a box of the distance-field scene's cascades' texture (xgpu.h's
 XGPU_WORLD_CASCADE*): its first texel, its size, two signed bytes a texel,
 x fastest (width 0: released) */
@@ -375,6 +412,26 @@ struct xgpu_texture_source
 };
 
 void xgpu_backend_set_textures(const struct xgpu_texture_source stages[4]);
+/* (the front end's kept draws: d3d8_device.c's retained_draw_find) the
+same, the stages as the backend describes them kept in kept: described
+once in a frame of the textures' replacements (frame:
+xgpu_texture_replacement_frame), then sent as described. kept's frame 0:
+not described yet. The caller keeps it while what the stages are
+described from is the same (the sources, the textures' headers, their
+replacements' choices and images) */
+#define XGPU_BACKEND_TEXTURES_KEPT_WORDS 256
+struct xgpu_backend_textures_kept
+{
+	unsigned long frame;
+	unsigned int words[XGPU_BACKEND_TEXTURES_KEPT_WORDS];
+};
+void xgpu_backend_set_textures_kept(const struct xgpu_texture_source stages[4], struct xgpu_backend_textures_kept *kept,
+	unsigned long frame);
+/* (debug.retained_draws_verify) whether the stages are described now as
+kept has them, if it was described in this frame (sent nothing; else
+described into it, TRUE) */
+BOOL xgpu_backend_textures_kept_same(const struct xgpu_texture_source stages[4],
+	struct xgpu_backend_textures_kept *kept, unsigned long frame);
 
 /* ---------- pipelines */
 
@@ -575,6 +632,18 @@ BOOL xgpu_backend_pipeline(const struct xgpu_pipeline_key *key);
 alone (with the times the numbers have begun again), so that the front
 end's map preparation tells draws apart by it, not by the key's bytes */
 unsigned long xgpu_backend_pipeline_number(void);
+
+/* (the front end's kept draws: d3d8_device.c's retained_draw_find) counts
+the times what the backend was last sent is forgotten (sent again as it is
+next used: xgpu_backend_invalidate, the pipelines' numbers begun again);
+and whether the pipeline last bound draws (not known to have failed) */
+unsigned long xgpu_backend_sent_serial(void);
+BOOL xgpu_backend_pipeline_usable(void);
+/* (the same) xgpu_backend_pipeline for a key that was given number
+(xgpu_backend_pipeline_number's, as it was bound): bound by its number
+while the numbers have not begun again, without its bytes compared or
+hashed; else as xgpu_backend_pipeline */
+BOOL xgpu_backend_pipeline_numbered(unsigned long number, const struct xgpu_pipeline_key *key);
 /* the pipeline keys defined so far (the performance overlay's count,
 debug.timings): read, never counted for it */
 unsigned long xgpu_backend_pipelines_defined(void);
@@ -747,6 +816,49 @@ struct xgpu_dynamic_lights_halos
 void xgpu_backend_dynamic_lights_halos(xgpu_target color, xgpu_target depth, int layers,
 	const struct xgpu_dynamic_lights_halos *halos);
 
+/* ---------- display.shadows "ray_traced" (port/linux/game/rt_shadows.c)
+
+A window's objects' shadows on the level, after its lightmap pass: each
+pixel the stencil leaves (not a model's: the classic receivers', the
+level's) and the depth has (not the sky's) multiplied by the shadows of
+the casters whose volumes hold it, each traced by the GPU's ray queries
+from the pixel toward its light through the ray-traced scene
+(xgpu_backend_world_ao_mesh, _instances), its own collision meshes alone
+counting. Each caster (rt_shadows.h's struct rt_shadow_caster): its
+bounding sphere; its shadow's direction's x and y (z down, from them); its
+darkness, a byte each of red, green and blue; its owners among the
+instances, 16 bits each. With the world's projection (c[-96] to c[-93]),
+the screen conversion (c[-38], c[-37]) and the viewport's, as the lightmap
+pass began (the glows' too). Where the backend has ray queries alone; a
+record of no casters while a map is prepared makes the pass's pipeline. */
+#define XGPU_RT_SHADOWS_CASTERS 96
+/* each pixel's rays toward each caster's light, in a cone of this
+half-angle's tangent (the penumbra, widening away from the caster as the
+classic shadow's blur is soft), turned by the pixel's noise; and their
+start off the surface toward the camera, this far plus this share of the
+camera's distance (the depth's precision) */
+#define XGPU_RT_SHADOWS_RAYS 4
+#define XGPU_RT_SHADOWS_SPREAD 0.06f
+#define XGPU_RT_SHADOWS_BIAS 0.02f
+#define XGPU_RT_SHADOWS_BIAS_FAR 0.002f
+struct xgpu_rt_shadow_caster
+{
+	float sphere[4];
+	float direction[2];
+	unsigned int darkness, owners;
+};
+struct xgpu_rt_shadows
+{
+	int count;
+	struct xgpu_rt_shadow_caster casters[XGPU_RT_SHADOWS_CASTERS];
+	float projection[6][4];
+	float viewport_scale[4], viewport_offset[4];
+	float camera[3];
+	float screen_offset;
+};
+
+void xgpu_backend_rt_shadows(xgpu_target color, xgpu_target depth, const struct xgpu_rt_shadows *shadows);
+
 /* ---------- the VR mode (HALO_VR; vr.h): the backend's part
 
 The front end keeps the passes (vr.h's HALO_VR_PASS_*) and which views a
@@ -828,8 +940,10 @@ unsigned long xgpu_backend_frame_extra_pending(void);
 /* Acknowledged loading ownership change, before map storage is reused. */
 void xgpu_backend_loading(int active);
 int xgpu_backend_loading_owned(void);
-/* Copy the 640 by 480 RGBA loading picture before returning; NULL clears. */
-void xgpu_backend_loading_art(const unsigned char *rgba);
+/* Copy the 640 by 480 RGBA loading picture before returning, and the
+picture at its own size (1600x1200 RGBA) where there is one (NULL: none);
+NULL clears. */
+void xgpu_backend_loading_art(const unsigned char *rgba, const unsigned char *source);
 /* The main menu's scene the loading screen draws (loading_scene.h), copied
 before returning; no bytes return to the picture. */
 void xgpu_backend_loading_scene(const void *data, unsigned long bytes);

@@ -1002,6 +1002,10 @@ GAMMA = Slider(0.5, 2.0, 0.05, 0.5, 2.0)
 PANINI_STRENGTHS = Slider(0.0, 1.0, 0.25, 0.0, 1.0,
                           stops=(("OFF", "0"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1", "1")))
 PANINI_VERTICAL = Slider(0.0, 1.0, 0.05, 0.0, 1.0)
+# display.temporal_aa_sharpness's: FSR's RCAS (FSR's, and MetalFX's with
+# it), off (0) to 1; any of 0 to 1 typed
+UPSCALER_SHARPNESS = Slider(0.0, 1.0, 0.05, 0.0, 1.0, stops=(("OFF", "0"),) + tuple(
+    (f"{n / 10:g}", f"{n / 10:g}") for n in range(1, 11)))
 # display.draw_distance's: the far clip plane in world units, the game's own
 # 1024 to ChupathingyCE's farthest (port/linux/game/far_clip.c); any of 1024
 # to 10000 typed
@@ -1018,6 +1022,12 @@ RENDER_RESOLUTIONS = [("XBOX 640X480", "original")] + \
 ANTI_ALIASING_HELP = "Smooths jagged edges. FXAA and SMAA cost little; {} sharper and {} more of the graphics card."
 # (STRONG & WORSE: its row's spinner's 140 units, STRONG AND WORSE did not fit)
 STREAMER_LEVELS = [("OFF", "off"), ("SEVERE", "severe"), ("STRONG & WORSE", "strong"), ("MILD & WORSE", "mild")]
+# (display.subtitles_language: MCC's eleven, and the game's; short for the
+# spinner's 140 units)
+SUBTITLE_LANGUAGES = [("GAME'S", "game"), ("ENGLISH", "english"), ("FRENCH", "french"), ("GERMAN", "german"),
+                      ("ITALIAN", "italian"), ("SPANISH", "spanish"), ("LATAM SPANISH", "latam_spanish"),
+                      ("PORTUGUESE", "portuguese"), ("JAPANESE", "japanese"), ("KOREAN", "korean"),
+                      ("TRAD. CHINESE", "chinese"), ("SIMP. CHINESE", "chinese_simplified")]
 SEED_UPLOADS = (64, 128, 256, 512, 1024, 2048, 4096, 8192, 10240)
 
 
@@ -1058,6 +1068,13 @@ GYRO = ("gamepad_setup/gyro", "gyro_screen")
 # (opened from Advanced Stick Settings: each stick's reading and its circle,
 # a hand-written screen's, port/assets/menus/screens/stick_test.xml)
 STICK_TEST = "screens/stick_test"
+# the NVIDIA DLSS add-on's screen (a hand-written screen's,
+# port/assets/menus/screens/dlss_addon.xml), which Frame Rate & Sync opens
+DLSS_ADDON = "screens/dlss_addon"
+# Mods' GAME DATA (#1216: port/linux/src/game_data_page.c, port/assets/menus/
+# screens/game_data.xml): the maps' sources, each its state, ADD and OPEN
+# FOLDER, the copies run in the game
+GAME_DATA = "screens/game_data"
 # input.gyro_sensitivity's: the view's degrees for each degree the controller turns
 GYRO_SENSITIVITY = Slider(0.25, 8.0, 0.05, 0.05, 20.0)
 # input.gyro_smoothing's strengths (gyro_aim.c's gyro_aim_smoothing)
@@ -1071,7 +1088,7 @@ KEY_BINDINGS = ("controls_setup", "controls_settings_screen")
 # port/linux/game/menu_functions.c's table of them), and its rows for a
 # group's actions (the most a group has), each its action's two bindings
 CONTROL_GROUPS = ["MOVEMENT", "WEAPONS", "ACTIONS", "COMMUNICATION"]
-CONTROL_ROWS = 8
+CONTROL_ROWS = 9
 CONTROL_COMMAND_ROWS = {f"command_{n}" for n in range(1, CONTROL_ROWS + 1)}
 # (an action's row: its name, then its two bindings' columns, to the row's end)
 CONTROL_BINDINGS_X, CONTROL_BINDING_WIDTH = (136, 240), 104
@@ -1085,6 +1102,9 @@ STREAMING = ("interface_settings/streaming", "streaming_screen")
 GAMEPLAY = ("network_setup/gameplay", "gameplay_screen")
 # (Audio's voice chat, a page of its own)
 VOICE_CHAT = ("audio_settings/voice_chat", "voice_chat_screen")
+# (Audio's stereo spread and resampler, a page of their own once Audio had no
+# room for BACKGROUND VOLUME)
+ADVANCED_AUDIO = ("audio_settings/advanced_audio", "advanced_audio_screen")
 # (Online's Discord account: port/linux/src/player_link.c)
 DISCORD_ACCOUNT = ("network_setup/discord_account", "discord_account_screen")
 # (the server browsers' Filters, which their FILTERS opens too: menu_functions.c's
@@ -1134,7 +1154,7 @@ REMAP_HANDLERS = ['<on event="x" run="port controller clear"/>',
 # hdr_display_show's, the display's peak
 SETTINGS_STATUS_ROWS = {"discord_account", "link_status", "link_unlink",
                         *(f"link_master_{n}" for n in range(1, 5)), "hdr_display",
-                        "viewmodel_weapon_reset", "gyro_found", "gyro_calibrate", "clear_caches", "add_maps",
+                        "viewmodel_weapon_reset", "gyro_found", "gyro_calibrate", "clear_caches",
                         "layout_controller", "layout_export", "layout_files", "layout_bindings",
                         "remap_player", "remap_group", *(f"pad_{n}" for n in range(1, REMAP_ROWS + 1))}
 # the rows whose labels menu_functions.c writes (a master server's host): the
@@ -1248,16 +1268,13 @@ PAGES = {
              "Where the sounds around you come from. Auto and Headphones place each ahead, behind, above or below "
              "you, as the Xbox's 3D audio did on speakers and headphones alike; Speakers pans them left and right.",
              None),
-            # (port/linux/src/dsound_sdl.c's stereo spread)
-            ("STEREO SPREAD", "audio.stereo_spread", STEREO_SPREADS,
-             "How wide stereo sounds from mods and custom maps are heard: left and right from either side, "
-             "narrowing with distance. 0 makes each one point. The game's own sounds play as on the Xbox.", None),
             ("REVERB", "audio.reverb", ON_OFF,
              "Echoes sounds as the place you are in would, and muffles those behind walls, as the Xbox did. It "
              "costs a little of the processor.", None),
-            ("RESAMPLER", "audio.resampler", [("XBOX", "xbox"), ("CLEAN", "sinc"), ("CLASSIC", "linear")],
-             "How sounds are converted to your speakers' rate. Xbox sounds as the Xbox did; Clean is clearer; "
-             "Classic is brighter but harsher. Xbox and Classic cost a little less.", None),
+            # (the subtitles' rows on its page: this one had no room)
+            ("SUBTITLES & MORE ›", None, _page_screen(*ADVANCED_AUDIO),
+             "Subtitles for the campaign's dialogue, the resampler, and how wide stereo sounds from mods and "
+             "custom maps are heard.", None),
             ("SOUND", "audio.enabled", ON_OFF,
              "Turns all sound off or on, at once.", None),
             # (voice chat: this machine's own, port/linux/game/network_voice.c;
@@ -1273,10 +1290,36 @@ PAGES = {
              "The characters' speech: Cortana, the Marines and the cutscenes' lines.", None),
             ("EFFECTS VOLUME", "audio.effects_volume", VOLUMES,
              "Every other sound: weapons, vehicles and the world.", None),
+            # (port/linux/src/dsound_sdl.c's sound_target)
+            ("BACKGROUND VOLUME", "audio.background_volume", VOLUMES,
+             "The volume while the game's window is in the background or minimized. 0% mutes it; 100% keeps it "
+             "as it is.", "desktop"),
             # (port/linux/src/dsound_sdl.c's night_compress)
             ("LISTENING MODE", "audio.listening_mode", [("DEFAULT", "default"), ("NIGHT", "night")],
              "Default plays the sound as it is. Night evens it out for playing quietly: speech and quiet sounds "
              "come up, explosions and gunfire come down.", None),
+        ],
+    },
+    ADVANCED_AUDIO[0]: {
+        "screen": ADVANCED_AUDIO[1], "title": "SUBTITLES & ADVANCED AUDIO",
+        "rows": [
+            # (port/linux/game/subtitles.c: MCC's lines, read from the player's
+            # own install; dimmed without it: SETTINGS_ROW_ENABLED)
+            (SECTION, "SUBTITLES"),
+            ("SUBTITLES", "display.subtitles", ON_OFF,
+             "Shows the campaign's dialogue at the bottom of the screen as it plays, with its speaker.|Read from "
+             "your own Halo: The Master Chief Collection installed with Steam: without it, this is off.", None),
+            ("SUBTITLE LANGUAGE", "display.subtitles_language", SUBTITLE_LANGUAGES,
+             "The subtitles' language. Game's follows the game's language. A line the game's font cannot draw "
+             "is shown in English.", None),
+            (SECTION, "ADVANCED AUDIO"),
+            # (port/linux/src/dsound_sdl.c's stereo spread)
+            ("STEREO SPREAD", "audio.stereo_spread", STEREO_SPREADS,
+             "How wide stereo sounds from mods and custom maps are heard: left and right from either side, "
+             "narrowing with distance. 0 makes each one point. The game's own sounds play as on the Xbox.", None),
+            ("RESAMPLER", "audio.resampler", [("XBOX", "xbox"), ("CLEAN", "sinc"), ("CLASSIC", "linear")],
+             "How sounds are converted to your speakers' rate. Xbox sounds as the Xbox did; Clean is clearer; "
+             "Classic is brighter but harsher. Xbox and Classic cost a little less.", None),
         ],
     },
     VOICE_CHAT[0]: {
@@ -1524,20 +1567,27 @@ PAGES = {
             ("MODS FOLDER", None, None,
              "Each mod is a folder in the mods folder, beside the maps folder, with its mod.toml and its tags. "
              "Mods are turned on and off from the main menu's Settings, not in a game.", None, "mods_folder"),
-            # (its value the maps' sources the game has, and the screen asked
-            # for at the next start: menu_functions.c's add_maps_show,
-            # port/linux/src/map_sources.c; first_start.c's screen)
+            # (its screen, screens/game_data.xml: each source, its state, ADD
+            # and OPEN FOLDER, the copies run in the game; the main menu's,
+            # hidden in a game: SETTINGS_ROW_WHEN)
             (SECTION, "GAME MAPS"),
-            ("ADD MAPS", None, None,
-             "Your maps come from your Xbox disc image, which the game needs, and from Custom Edition's installer "
-             "(halocesetup_en_1.00.exe), whose multiplayer maps are optional.|Select it twice: the maps screen "
-             "opens the next time the game starts, to add either.",
-             "computer", "add_maps", "port settings add maps"),
+            ("GAME DATA ›", None, GAME_DATA,
+             "Where your maps come from: your Xbox disc image, which the game needs, Custom Edition's installer "
+             "(halocesetup_en_1.00.exe) and MCC's packages. Add maps, repair them or open their folders, with no "
+             "restart.", "computer", "game_data"),
             # (Online's MAP SHARING has no room for it: MCC_PACKAGES)
             (SECTION, "MASTER CHIEF COLLECTION"),
             ("MCC PACKAGES ›", None, _page_screen(*MCC_PACKAGES),
              "The Master Chief Collection's maps: finding them, their campaign missions and collections, and "
              "the copies downloaded from hosts.", None),
+            # (NVIDIA DLSS's add-on, once it is installed (port/linux/src/
+            # dlss_addon.c, downloaded from Frame Rate & Sync's Upscaler): its
+            # screen, screens/dlss_addon.xml, which removes it:
+            # SETTINGS_ROW_WHEN)
+            (SECTION, "ADD-ONS"),
+            ("NVIDIA DLSS ADD-ON ›", None, DLSS_ADDON,
+             "NVIDIA DLSS, installed from its own download under NVIDIA's license, in your own folder. Open it to "
+             "see whether it runs, or to remove it.", "desktop", "dlss_addon"),
         ],
     },
     # ---- the pages the rows open
@@ -1712,6 +1762,55 @@ PAGES = {
             # (port/linux/game/benchmark.c: from the main menu only, its match
             # taking the place of the game: SETTINGS_ROW_WHEN; its results
             # the new menus' screens/benchmark.xml)
+            # (display.temporal_aa: shown where the renderer has a technique,
+            # Vulkan's AMD FSR, and NVIDIA DLSS where its module and an NVIDIA
+            # GPU are, and Metal's MetalFX (a row of its own each in the same
+            # place: SETTINGS_ROW_WHEN). Advanced Graphics, beside Render
+            # Resolution, has no room)
+            (SECTION, "UPSCALING"),
+            ("UPSCALER", "display.temporal_aa", [("OFF", "off"), ("AMD FSR", "fsr")],
+             "AMD FSR builds each frame from the frames before it: smooth edges, and a sharp picture at a Render "
+             "Resolution below 100% for more frames. While it is on, it replaces Anti-Aliasing.", "desktop android"),
+            ("UPSCALER", "display.temporal_aa", [("OFF", "off"), ("AMD FSR", "fsr"), ("NVIDIA DLSS", "dlss")],
+             "AMD FSR and NVIDIA DLSS build each frame from the frames before it: smooth edges, and a sharp picture "
+             "at a Render Resolution below 100% for more frames (DLSS at 100% is DLAA). While one is on, it replaces "
+             "Anti-Aliasing.", "desktop", "temporal_aa_dlss"),
+            ("UPSCALER", "display.temporal_aa", [("OFF", "off"), ("APPLE METALFX", "metalfx")],
+             "Apple MetalFX builds each frame from the frames before it: smooth edges, and a sharp picture at a "
+             "Render Resolution below 100% for more frames. While it is on, it replaces Anti-Aliasing.", "desktop",
+             "temporal_aa_metalfx"),
+            # (on an NVIDIA GPU with Vulkan while NVIDIA DLSS's add-on is not
+            # installed (port/linux/src/dlss_addon.c): its choice opens
+            # screens/dlss_addon.xml, NVIDIA's license and the download, as
+            # it is selected (menu_functions.c's dlss_addon_segment); its own
+            # row in the same place: SETTINGS_ROW_WHEN)
+            ("UPSCALER", "display.temporal_aa",
+             [("OFF", "off"), ("AMD FSR", "fsr"), ("GET DLSS", "dlss")],
+             "AMD FSR builds each frame from the frames before it: smooth edges, and a sharp picture at a Render "
+             "Resolution below 100%. Get DLSS is NVIDIA DLSS, NVIDIA's own download (about 30 MB): select it to "
+             "read its license and install it, for the next start.", "desktop", "temporal_aa_dlss_get"),
+            # (display.temporal_aa_sharpness: FSR's RCAS, after FSR's and
+            # MetalFX's upscale; where either is, as the Upscaler rows:
+            # SETTINGS_ROW_WHEN; DLSS sharpens its own)
+            ("SHARPNESS", "display.temporal_aa_sharpness", UPSCALER_SHARPNESS,
+             "How much AMD FSR or Apple MetalFX sharpens its picture, which offsets the softness of a Render "
+             "Resolution below 100%. Higher is crisper; too high outlines edges. Off adds no sharpening.",
+             "desktop android"),
+            # (display.dynamic_resolution: d3d8_device.c's
+            # dynamic_resolution_update, port/linux/src/dynamic_resolution.h)
+            ("DYNAMIC RESOLUTION", "display.dynamic_resolution", ON_OFF,
+             "Lowers the Render Resolution for a moment when the graphics card cannot keep up with the display, "
+             "down to 50%, instead of dropping frames, and raises it again as it can. Best with an Upscaler.",
+             "desktop"),
+            (SECTION, "RAY TRACING"),
+            # (display.shadows: where the graphics card has ray queries alone,
+            # SETTINGS_ROW_WHEN; Advanced Graphics and Brightness
+            # have no room: the processor's shadows' work taken off it)
+            ("RAY TRACED SHADOWS", "display.shadows", [("OFF", "classic"), ("ON", "ray_traced")],
+             "The shadows of characters and vehicles traced by the graphics card from their own shapes, soft at "
+             "the edges, in the same place and darkness as the game's, which frees the processor's shadow work. Off "
+             "draws them as the Xbox did.",
+             "desktop android"),
             (SECTION, "BENCHMARK"),
             ("BENCHMARK PACING", "display.benchmark_pacing", [("UNCAPPED", "uncapped"), ("YOUR SETTINGS", "settings")],
              "What the benchmark measures. Uncapped turns VSync, Variable Refresh and the frame cap off for the run: "
@@ -2367,7 +2466,7 @@ SETTINGS_SEARCH_WORDS = {
     "frametime": ["perf_overlay"], "gpu": ["perf_overlay"], "stats": ["perf_overlay"],
     "gsync": ["vrr", "vrr_cap_margin"], "freesync": ["vrr", "vrr_cap_margin"], "vrr": ["vrr"],
     "aa": ["anti_aliasing", "anti_aliasing_android"],
-    "shadows": ["shadow_resolution"],
+    "shadows": ["shadow_resolution", "shadows"],
     "ao": ["ambient_occlusion"], "ssao": ["ambient_occlusion"],
     "anisotropic": ["anisotropic_filtering"], "af": ["anisotropic_filtering"],
     "lod": ["model_detail"],
@@ -2392,7 +2491,8 @@ SETTINGS_SEARCH_WORDS = {
     "colour": ["color", "shield_color", "overshield_layer_color"],
     "gamertag": ["name"], "nickname": ["name"],
     "cache": ["map_cache_megabytes", "clear_caches"], "disk": ["map_cache_megabytes"],
-    "iso": ["add_maps"], "ce": ["add_maps"], "installer": ["add_maps"], "extract": ["add_maps"],
+    "iso": ["game_data"], "ce": ["game_data"], "installer": ["game_data"], "extract": ["game_data"],
+    "repair": ["game_data"],
     "bug": ["report"], "crash": ["report"],
     "intro": ["movies"],
     "lag": ["low_latency"],
@@ -2910,7 +3010,8 @@ def _settings_platform(rows: list, start: int):
 # the rows in the place of the row before them, each platform having one of
 # them at most, or the model's conditions showing one (SETTINGS_ROW_WHEN):
 # Window Size in Resolution's, Android's anti-aliasing in the desktop's
-SETTINGS_SAME_PLACE = {"window_size", "anti_aliasing_android", "touch_gyro_sensitivity",
+SETTINGS_SAME_PLACE = {"window_size", "anti_aliasing_android", "temporal_aa_dlss", "temporal_aa_metalfx", "temporal_aa_dlss_get",
+"touch_gyro_sensitivity",
                        "touch_gyro_vertical_sensitivity", "touch_gyro_smoothing"}
 # the rows hidden while VR Setup's row is shown (the game in the headset),
 # which takes their room: Mouse's Menu Cursor; and Brightness's Gamma, which
@@ -2942,12 +3043,26 @@ SETTINGS_ROW_WHEN = {
     # (display.soft_particles: where the renderer draws it, Vulkan's;
     # settings_condition_term's soft_effects)
     "soft_particles": "soft_effects+!vr",
+    # (display.temporal_aa: where the renderer upscales, Vulkan's AMD FSR;
+    # with NVIDIA DLSS too where the renderer has it, its own row:
+    # settings_condition_term's temporal_upscale and temporal_dlss; Metal's
+    # MetalFX, temporal_metalfx; not in the headset)
+    "temporal_aa": "temporal_upscale+!temporal_dlss+!dlss_addon_offer+!vr", "temporal_aa_dlss": "temporal_dlss+!vr",
+    "temporal_aa_metalfx": "temporal_metalfx+!vr",
+    # (the DLSS add-on's download offered in the Upscaler row, and the add-on
+    # on Mods' page once it is installed: settings_condition_term's
+    # dlss_addon_offer and dlss_addon_installed)
+    "temporal_aa_dlss_get": "temporal_upscale+dlss_addon_offer+!temporal_dlss+!vr",
+    "dlss_addon": "dlss_addon_installed+!vr",
+    "temporal_aa_sharpness": "temporal_upscale+!vr temporal_metalfx+!vr",
+    # (the renderer has ray queries: settings_condition_term's ray_queries)
+    "shadows": "ray_queries",
     # (the Mac's display paces its frames already)
     "low_latency": "!vrr_system",
     # (in a game: not those that would drop it or are the main menu's, nor
     # those whose screens are ui.map's or make a profile)
     "online": "!in_game", "allow_upnp": "!in_game", "join_from_clipboard": "!in_game", "auto": "!in_game",
-    "mods": "!in_game", "benchmark": "!in_game", "benchmark_pacing": "!in_game",
+    "mods": "!in_game", "game_data": "!in_game", "benchmark": "!in_game", "benchmark_pacing": "!in_game",
     "name": "profile+!in_game", "color": "profile+!in_game", "profiles": "profile+!in_game",
     "create_profile": "!profile+!in_game",
     **{key: "gyro" for key in ("gyro_aim", "gyro_sensitivity", "gyro_vertical_sensitivity", "gyro_space",
@@ -2976,6 +3091,13 @@ SETTINGS_ROW_ENABLED = {
     # in HDR, whose half floats are its own: settings_condition_term's
     # hdr_drawn)
     "output_depth": "!hdr_drawn",
+    # (display.temporal_aa's AMD FSR, NVIDIA DLSS or MetalFX antialiases in its place,
+    # its row on Frame Rate & Sync: d3d8_device.c's anti_aliasing_read,
+    # settings_condition_term's temporal_on)
+    "anti_aliasing": "!temporal_on", "anti_aliasing_android": "!temporal_on",
+    # (the subtitles: MCC's install found, its pack's; the language while
+    # they are on: subtitles.c's subtitles_available)
+    "subtitles": "mcc_subtitles", "subtitles_language": "mcc_subtitles+subtitles=true",
 }
 
 

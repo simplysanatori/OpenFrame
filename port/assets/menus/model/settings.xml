@@ -109,19 +109,13 @@
 			<choice shown="HEADPHONES" value="headphones"/>
 			<choice shown="SPEAKERS" value="speakers"/>
 		</row>
-		<row key="stereo_spread" kind="slider" setting="audio.stereo_spread" label="STEREO SPREAD" crumb="AUDIO › SOUND" least="0" most="1" step="0.05" typed_least="0" typed_most="1">
-			<help>How wide stereo sounds from mods and custom maps are heard: left and right from either side, narrowing with distance. 0 makes each one point. The game's own sounds play as on the Xbox.</help>
-		</row>
 		<row key="reverb" kind="choice" setting="audio.reverb" label="REVERB" crumb="AUDIO › SOUND">
 			<help>Echoes sounds as the place you are in would, and muffles those behind walls, as the Xbox did. It costs a little of the processor.</help>
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
-		<row key="resampler" kind="choice" setting="audio.resampler" label="RESAMPLER" crumb="AUDIO › SOUND" search_choices="xbox clean">
-			<help>How sounds are converted to your speakers' rate. Xbox sounds as the Xbox did; Clean is clearer; Classic is brighter but harsher. Xbox and Classic cost a little less.</help>
-			<choice shown="XBOX" value="xbox"/>
-			<choice shown="CLEAN" value="sinc"/>
-			<choice shown="CLASSIC" value="linear"/>
+		<row key="subtitles_more" kind="link" label="SUBTITLES &amp; MORE ›" crumb="AUDIO › SOUND" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/advanced_audio_screen">
+			<help>Subtitles for the campaign's dialogue, the resampler, and how wide stereo sounds from mods and custom maps are heard.</help>
 		</row>
 		<row key="enabled" kind="choice" setting="audio.enabled" label="SOUND" crumb="AUDIO › SOUND">
 			<help>Turns all sound off or on, at once.</help>
@@ -131,7 +125,7 @@
 		<row key="voice_chat_settings" kind="link" label="MULTIPLAYER ›" crumb="AUDIO › SOUND" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/voice_chat/voice_chat_screen">
 			<help>Voice chat in network games (your microphone and the other players' voices' volume) and hit sounds.</help>
 		</row>
-		<section key="section_8" title="VOLUME"/>
+		<section key="section_7" title="VOLUME"/>
 		<row key="volume" kind="slider" setting="audio.volume" label="MASTER VOLUME" crumb="AUDIO › VOLUME" least="0" most="110" step="1" typed_least="0" typed_most="110" whole="true" curve="volume">
 			<help>The volume of everything the game plays. 100% is the Xbox's level; up to 200% is louder.</help>
 		</row>
@@ -144,6 +138,9 @@
 		<row key="effects_volume" kind="slider" setting="audio.effects_volume" label="EFFECTS VOLUME" crumb="AUDIO › VOLUME" least="0" most="100" step="1" typed_least="0" typed_most="100" whole="true" curve="volume">
 			<help>Every other sound: weapons, vehicles and the world.</help>
 		</row>
+		<row key="background_volume" kind="slider" setting="audio.background_volume" label="BACKGROUND VOLUME" crumb="AUDIO › VOLUME" when="desktop" least="0" most="100" step="1" typed_least="0" typed_most="100" whole="true" curve="volume">
+			<help>The volume while the game's window is in the background or minimized. 0% mutes it; 100% keeps it as it is.</help>
+		</row>
 		<row key="listening_mode" kind="choice" setting="audio.listening_mode" label="LISTENING MODE" crumb="AUDIO › VOLUME" search_choices="night">
 			<help>Default plays the sound as it is. Night evens it out for playing quietly: speech and quiet sounds come up, explosions and gunfire come down.</help>
 			<choice shown="DEFAULT" value="default"/>
@@ -152,6 +149,43 @@
 		<button key="button_defaults" kind="defaults" run="port settings defaults" help="Puts this tab's settings back to their defaults. Nothing changes until OK."/>
 		<button key="button_ok" kind="ok" run="port settings ok" help="Keeps your changes, on every tab, and applies them."/>
 		<button key="button_cancel" kind="cancel" run="port settings cancel" help="Leaves Settings without keeping any change."/>
+	</screen>
+	<screen name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/advanced_audio_screen" kind="settings" layout="page" geometry="tall" title="SUBTITLES &amp; ADVANCED AUDIO">
+		<section key="section_0" title="SUBTITLES"/>
+		<row key="subtitles" kind="choice" setting="display.subtitles" label="SUBTITLES" crumb="AUDIO › SUBTITLES &amp; MORE" enabled="mcc_subtitles">
+			<help>Shows the campaign's dialogue at the bottom of the screen as it plays, with its speaker.</help>
+			<note>Read from your own Halo: The Master Chief Collection installed with Steam: without it, this is off.</note>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
+		<row key="subtitles_language" kind="choice" setting="display.subtitles_language" label="SUBTITLE LANGUAGE" crumb="AUDIO › SUBTITLES &amp; MORE" search_choices="game english french german italian spanish latam portuguese japanese korean trad chinese simp" enabled="mcc_subtitles+subtitles=true">
+			<help>The subtitles' language. Game's follows the game's language. A line the game's font cannot draw is shown in English.</help>
+			<choice shown="GAME'S" value="game"/>
+			<choice shown="ENGLISH" value="english"/>
+			<choice shown="FRENCH" value="french"/>
+			<choice shown="GERMAN" value="german"/>
+			<choice shown="ITALIAN" value="italian"/>
+			<choice shown="SPANISH" value="spanish"/>
+			<choice shown="LATAM SPANISH" value="latam_spanish"/>
+			<choice shown="PORTUGUESE" value="portuguese"/>
+			<choice shown="JAPANESE" value="japanese"/>
+			<choice shown="KOREAN" value="korean"/>
+			<choice shown="TRAD. CHINESE" value="chinese"/>
+			<choice shown="SIMP. CHINESE" value="chinese_simplified"/>
+		</row>
+		<section key="section_3" title="ADVANCED AUDIO"/>
+		<row key="stereo_spread" kind="slider" setting="audio.stereo_spread" label="STEREO SPREAD" crumb="AUDIO › SUBTITLES &amp; MORE" least="0" most="1" step="0.05" typed_least="0" typed_most="1">
+			<help>How wide stereo sounds from mods and custom maps are heard: left and right from either side, narrowing with distance. 0 makes each one point. The game's own sounds play as on the Xbox.</help>
+		</row>
+		<row key="resampler" kind="choice" setting="audio.resampler" label="RESAMPLER" crumb="AUDIO › SUBTITLES &amp; MORE" search_choices="xbox clean">
+			<help>How sounds are converted to your speakers' rate. Xbox sounds as the Xbox did; Clean is clearer; Classic is brighter but harsher. Xbox and Classic cost a little less.</help>
+			<choice shown="XBOX" value="xbox"/>
+			<choice shown="CLEAN" value="sinc"/>
+			<choice shown="CLASSIC" value="linear"/>
+		</row>
+		<button key="button_defaults" kind="defaults" run="port settings defaults" help="Puts this page's settings back to their defaults."/>
+		<button key="button_ok" kind="ok" run="port settings keep" help="Saves your changes, on this page and every tab, and applies them."/>
+		<button key="button_cancel" kind="cancel" run="port settings page cancel" help="Goes back without these changes."/>
 	</screen>
 	<screen name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/voice_chat/voice_chat_screen" kind="settings" layout="page" geometry="tall" title="MULTIPLAYER AUDIO">
 		<section key="section_0" title="VOICE CHAT"/>
@@ -469,13 +503,16 @@
 			<help>Each mod is a folder in the mods folder, beside the maps folder, with its mod.toml and its tags. Mods are turned on and off from the main menu's Settings, not in a game.</help>
 		</row>
 		<section key="section_3" title="GAME MAPS" when="computer"/>
-		<row key="add_maps" kind="status" label="ADD MAPS" crumb="MODS › GAME MAPS" search="iso ce installer extract" when="computer" run="port settings add maps">
-			<help>Your maps come from your Xbox disc image, which the game needs, and from Custom Edition's installer (halocesetup_en_1.00.exe), whose multiplayer maps are optional.</help>
-			<note>Select it twice: the maps screen opens the next time the game starts, to add either.</note>
+		<row key="game_data" kind="link" label="GAME DATA ›" crumb="MODS › GAME MAPS" search="iso ce installer extract repair" when="computer+!in_game" open="screens/game_data">
+			<help>Where your maps come from: your Xbox disc image, which the game needs, Custom Edition's installer (halocesetup_en_1.00.exe) and MCC's packages. Add maps, repair them or open their folders, with no restart.</help>
 		</row>
 		<section key="section_5" title="MASTER CHIEF COLLECTION"/>
 		<row key="mcc_packages" kind="link" label="MCC PACKAGES ›" crumb="MODS › MASTER CHIEF COLLECTION" open="main_menu/settings_select/player_setup/player_profile_edit/network_setup/mcc_packages/mcc_packages_screen">
 			<help>The Master Chief Collection's maps: finding them, their campaign missions and collections, and the copies downloaded from hosts.</help>
+		</row>
+		<section key="section_7" title="ADD-ONS" when="desktop"/>
+		<row key="dlss_addon" kind="link" label="NVIDIA DLSS ADD-ON ›" crumb="MODS › ADD-ONS" when="desktop+dlss_addon_installed+!vr" open="screens/dlss_addon">
+			<help>NVIDIA DLSS, installed from its own download under NVIDIA's license, in your own folder. Open it to see whether it runs, or to remove it.</help>
 		</row>
 		<button key="button_defaults" kind="defaults" run="port settings defaults" help="Puts this tab's settings back to their defaults. Nothing changes until OK."/>
 		<button key="button_ok" kind="ok" run="port settings ok" help="Keeps your changes, on every tab, and applies them."/>
@@ -494,7 +531,7 @@
 			<choice shown="175%" value="1.75"/>
 			<choice shown="200%" value="2"/>
 		</row>
-		<row key="anti_aliasing" kind="choice" setting="display.anti_aliasing" label="ANTI-ALIASING" crumb="VIDEO › ADVANCED GRAPHICS" search="aa" search_choices="fxaa smaa msaa" when="desktop">
+		<row key="anti_aliasing" kind="choice" setting="display.anti_aliasing" label="ANTI-ALIASING" crumb="VIDEO › ADVANCED GRAPHICS" search="aa" search_choices="fxaa smaa msaa" when="desktop" enabled="!temporal_on">
 			<help>Smooths jagged edges. FXAA and SMAA cost little; MSAA is sharper and costs more of the graphics card.</help>
 			<choice shown="OFF" value="off"/>
 			<choice shown="FXAA" value="fxaa"/>
@@ -503,7 +540,7 @@
 			<choice shown="MSAA 4X" value="msaa4x"/>
 			<choice shown="MSAA 8X" value="msaa8x"/>
 		</row>
-		<row key="anti_aliasing_android" kind="choice" setting="display.anti_aliasing" label="ANTI-ALIASING" crumb="VIDEO › ADVANCED GRAPHICS" search="aa" search_choices="fxaa smaa msaa" when="android" same_place="true">
+		<row key="anti_aliasing_android" kind="choice" setting="display.anti_aliasing" label="ANTI-ALIASING" crumb="VIDEO › ADVANCED GRAPHICS" search="aa" search_choices="fxaa smaa msaa" when="android" enabled="!temporal_on" same_place="true">
 			<help>Smooths jagged edges. FXAA and SMAA cost little; MSAA is sharper and costs more of the graphics card.</help>
 			<choice shown="OFF" value="off"/>
 			<choice shown="FXAA" value="fxaa"/>
@@ -769,7 +806,55 @@
 		<row key="performance_tools" kind="link" label="PERFORMANCE TOOLS ›" crumb="VIDEO › FRAME RATE &amp; SYNC" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/performance_tools/performance_tools_screen">
 			<help>The performance overlay, and timings and logs of where each frame's time goes, for finding what slows the game down.</help>
 		</row>
-		<section key="section_6" title="BENCHMARK"/>
+		<section key="section_6" title="UPSCALING" when="desktop android"/>
+		<row key="temporal_aa" kind="choice" setting="display.temporal_aa" label="UPSCALER" crumb="VIDEO › FRAME RATE &amp; SYNC" search_choices="amd fsr" when="desktop+temporal_upscale+!temporal_dlss+!dlss_addon_offer+!vr android+temporal_upscale+!temporal_dlss+!dlss_addon_offer+!vr">
+			<help>AMD FSR builds each frame from the frames before it: smooth edges, and a sharp picture at a Render Resolution below 100% for more frames. While it is on, it replaces Anti-Aliasing.</help>
+			<choice shown="OFF" value="off"/>
+			<choice shown="AMD FSR" value="fsr"/>
+		</row>
+		<row key="temporal_aa_dlss" kind="choice" setting="display.temporal_aa" label="UPSCALER" crumb="VIDEO › FRAME RATE &amp; SYNC" search_choices="amd fsr nvidia dlss" when="desktop+temporal_dlss+!vr" same_place="true">
+			<help>AMD FSR and NVIDIA DLSS build each frame from the frames before it: smooth edges, and a sharp picture at a Render Resolution below 100% for more frames (DLSS at 100% is DLAA). While one is on, it replaces Anti-Aliasing.</help>
+			<choice shown="OFF" value="off"/>
+			<choice shown="AMD FSR" value="fsr"/>
+			<choice shown="NVIDIA DLSS" value="dlss"/>
+		</row>
+		<row key="temporal_aa_metalfx" kind="choice" setting="display.temporal_aa" label="UPSCALER" crumb="VIDEO › FRAME RATE &amp; SYNC" search_choices="apple metalfx" when="desktop+temporal_metalfx+!vr" same_place="true">
+			<help>Apple MetalFX builds each frame from the frames before it: smooth edges, and a sharp picture at a Render Resolution below 100% for more frames. While it is on, it replaces Anti-Aliasing.</help>
+			<choice shown="OFF" value="off"/>
+			<choice shown="APPLE METALFX" value="metalfx"/>
+		</row>
+		<row key="temporal_aa_dlss_get" kind="choice" setting="display.temporal_aa" label="UPSCALER" crumb="VIDEO › FRAME RATE &amp; SYNC" search_choices="amd fsr get dlss" when="desktop+temporal_upscale+dlss_addon_offer+!temporal_dlss+!vr" same_place="true">
+			<help>AMD FSR builds each frame from the frames before it: smooth edges, and a sharp picture at a Render Resolution below 100%. Get DLSS is NVIDIA DLSS, NVIDIA's own download (about 30 MB): select it to read its license and install it, for the next start.</help>
+			<choice shown="OFF" value="off"/>
+			<choice shown="AMD FSR" value="fsr"/>
+			<choice shown="GET DLSS" value="dlss"/>
+		</row>
+		<row key="temporal_aa_sharpness" kind="slider" setting="display.temporal_aa_sharpness" label="SHARPNESS" crumb="VIDEO › FRAME RATE &amp; SYNC" when="desktop+temporal_upscale+!vr desktop+temporal_metalfx+!vr android+temporal_upscale+!vr android+temporal_metalfx+!vr" least="0" most="1" step="0.05" typed_least="0" typed_most="1">
+			<help>How much AMD FSR or Apple MetalFX sharpens its picture, which offsets the softness of a Render Resolution below 100%. Higher is crisper; too high outlines edges. Off adds no sharpening.</help>
+			<stop shown="OFF" value="0"/>
+			<stop shown="0.1" value="0.1"/>
+			<stop shown="0.2" value="0.2"/>
+			<stop shown="0.3" value="0.3"/>
+			<stop shown="0.4" value="0.4"/>
+			<stop shown="0.5" value="0.5"/>
+			<stop shown="0.6" value="0.6"/>
+			<stop shown="0.7" value="0.7"/>
+			<stop shown="0.8" value="0.8"/>
+			<stop shown="0.9" value="0.9"/>
+			<stop shown="1" value="1"/>
+		</row>
+		<row key="dynamic_resolution" kind="choice" setting="display.dynamic_resolution" label="DYNAMIC RESOLUTION" crumb="VIDEO › FRAME RATE &amp; SYNC" when="desktop">
+			<help>Lowers the Render Resolution for a moment when the graphics card cannot keep up with the display, down to 50%, instead of dropping frames, and raises it again as it can. Best with an Upscaler.</help>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
+		<section key="section_13" title="RAY TRACING" when="desktop android"/>
+		<row key="shadows" kind="choice" setting="display.shadows" label="RAY TRACED SHADOWS" crumb="VIDEO › FRAME RATE &amp; SYNC" search="shadows" when="desktop+ray_queries android+ray_queries">
+			<help>The shadows of characters and vehicles traced by the graphics card from their own shapes, soft at the edges, in the same place and darkness as the game's, which frees the processor's shadow work. Off draws them as the Xbox did.</help>
+			<choice shown="OFF" value="classic"/>
+			<choice shown="ON" value="ray_traced"/>
+		</row>
+		<section key="section_15" title="BENCHMARK"/>
 		<row key="benchmark_pacing" kind="choice" setting="display.benchmark_pacing" label="BENCHMARK PACING" crumb="VIDEO › FRAME RATE &amp; SYNC" search_choices="uncapped your settings" when="!in_game">
 			<help>What the benchmark measures. Uncapped turns VSync, Variable Refresh and the frame cap off for the run: what your computer can draw. Your Settings keeps them: what you see as you play.</help>
 			<choice shown="UNCAPPED" value="uncapped"/>
@@ -1167,7 +1252,8 @@
 		<row key="command_6" kind="binding" label="" crumb="CONTROLS › KEY BINDINGS"/>
 		<row key="command_7" kind="binding" label="" crumb="CONTROLS › KEY BINDINGS"/>
 		<row key="command_8" kind="binding" label="" crumb="CONTROLS › KEY BINDINGS"/>
-		<section key="section_11" title="WALK"/>
+		<row key="command_9" kind="binding" label="" crumb="CONTROLS › KEY BINDINGS"/>
+		<section key="section_12" title="WALK"/>
 		<row key="walk" kind="choice" setting="input.walk" label="WALK" crumb="CONTROLS › KEY BINDINGS" search_choices="hold toggle">
 			<help>Hold walks while the Walk key is held; Toggle walks from one press to the next. Walking, the movement keys move you slowly, as a stick pushed a little does.</help>
 			<choice shown="HOLD" value="hold"/>

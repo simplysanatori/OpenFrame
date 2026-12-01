@@ -55,6 +55,8 @@ struct distributed_player_ping {byte data;};
 struct distributed_structure_bsp {byte data;};
 struct distributed_pickup {byte data;};
 struct distributed_player_input {byte data;};
+struct distributed_player_held {byte data;};
+struct distributed_substep_request {byte data;};
 struct distributed_client_identity {byte data;};
 struct distributed_client_build {byte data;};
 static int connection=1, unreliable, in_game=1, mcc=1, resets, clock_notes;
@@ -88,6 +90,13 @@ static void error(int level,char const *fmt,...){(void)level;(void)fmt;}
 static boolean network_standard_message_goes_to(long machine,byte type){(void)machine;(void)type;return TRUE;}
 static void network_standard_message_heard(byte type){(void)type;}
 static int world_kind(byte type);
+/* (an OpenH1 host's packed objects' states: none read here, network_objects.c's) */
+#define NETWORK_OBJECT_STATE_SIZE 44
+static word network_objects_unpack_states(void const *m,word s,void *u,word mx){(void)m;(void)s;(void)u;(void)mx;return 0;}
+#define DISTRIBUTED_UNIT_STATE_MAXIMUM_SIZE 128
+static word distributed_unit_differences_unjoin(void const *m,word s,void *u,word mx){(void)m;(void)s;(void)u;(void)mx;return 0;}
+#define DISTRIBUTED_RELAYED_ACTION_MAXIMUM_SIZE 20
+static word distributed_relayed_actions_unpack(void const *m,word s,void *u,word mx){(void)m;(void)s;(void)u;(void)mx;return 0;}
 '''
     sizes = sorted(set(re.findall(r"\b(\w+_entry_size|\w+_minimum_size)\(", dispatch)) - {"network_objects_entry_size"})
     prefix += "\n".join(f"#define {name}(...) 1" for name in sizes) + "\n"
@@ -122,6 +131,9 @@ static int world_kind(byte type);
     if "distributed_keyed_reset" in source:
         prefix += "#define KEYED 1\n"
     code = prefix + kinds + structure(header, "distributed_message_header")
+    compact = re.search(r"#define COMPACT_BATCH_HEADER_SIZE [^\n]*\n", source)
+    if compact:
+        code += "\n" + compact.group(0) + "void network_distributed_handle_message(long, word const *, word);\n"
     code += r'''
 static long distributed_sender_offsets[MAXIMUM_SENDERS];
 static long distributed_sender_times[MAXIMUM_SENDERS];
@@ -137,7 +149,7 @@ static int distributed_tick_stuck(long last,long tick,long now)
     for name in ("distributed_advance_checkpoint", "distributed_message_epoch_valid",
                  "distributed_sender_clock", "distributed_message_time_bounded", "distributed_keyed_kind",
                  "distributed_keyed_fresh", "distributed_message_stale", "distributed_world_side_kind",
-                 "distributed_world_gate"):
+                 "distributed_world_gate", "distributed_compact_batch_handle"):
         try:
             code += function(source, name)
         except LookupError:
@@ -161,6 +173,13 @@ static void batch(byte type,unsigned long epoch,long time){
  memcpy(message.bytes,&outer,sizeof(outer));memcpy(message.bytes+sizeof(outer),&length,sizeof(length));
  memcpy(message.bytes+sizeof(outer)+sizeof(length),(byte *)&inner+sizeof(message_header),length);
  network_distributed_handle_message(NONE,(word *)message.bytes,sizeof(outer)+sizeof(length)+length);
+}
+/* (a compact batch's: its world's low byte, its tick's low 16 bits) */
+static void compact(byte type,unsigned long epoch,long time){
+ byte message[16];memset(message,0,sizeof(message));
+ message[2]=_distributed_message_compact_batch;message[3]=(byte)epoch;message[4]=(byte)time;message[5]=(byte)(time>>8);
+ message[6]=0;message[7]=type;message[8]=0;
+ unreliable=1;network_distributed_handle_message(NONE,(word *)message,9);unreliable=0;
 }
 static void setup(void){
  memset(distributed_sender_times,255,sizeof(distributed_sender_times));
@@ -194,7 +213,8 @@ static int world_kind(byte type){
 
 
 @pytest.mark.parametrize("case", ["barrier", "late_packets", "ready", "batch", "clock", "rollover",
-                                  "first_datagram", "stream_snapshot", "keyed_reorder", "world_epoch", "legit_window"])
+                                  "first_datagram", "stream_snapshot", "keyed_reorder", "world_epoch", "legit_window",
+                                  "compact_batch"])
 def test_epoch_dispatch(tmp_path, case):
     cases = {
         "barrier": r'''
@@ -275,6 +295,20 @@ def test_epoch_dispatch(tmp_path, case):
  assert(delivered[_distributed_message_object_changes]==1);
  batch(_distributed_message_damage_events,2,101);assert(delivered[_distributed_message_damage_events]==1);
  batch(_distributed_message_checkpoint,3,102);assert(resets==1 && distributed_checkpoint_epoch==2);
+''',
+        "compact_batch": r'''
+ compact(_distributed_message_checkpoint,2,100);assert(!resets);
+ compact(_distributed_message_damage_events,2,100);assert(!delivered[_distributed_message_damage_events]);
+ send(NONE,_distributed_message_checkpoint,2,100,0,12);
+ send(NONE,_distributed_message_objects_synchronized,2,100,0,12);
+ compact(_distributed_message_damage_events,1,101);assert(!delivered[_distributed_message_damage_events]);
+ compact(_distributed_message_damage_events,2,101);assert(delivered[_distributed_message_damage_events]==1);
+ compact(_distributed_message_damage_events,3,102);assert(delivered[_distributed_message_damage_events]==1);
+ compact(_distributed_message_objects_synchronized,2,102);
+ compact(_distributed_message_checkpoint,3,102);assert(resets==1 && distributed_checkpoint_epoch==2);
+ /* (a tick past the window, by its low 16 bits too) */
+ compact(_distributed_message_damage_events,2,100+65536+1000);assert(delivered[_distributed_message_damage_events]==1);
+ compact(_distributed_message_damage_events,2,103);assert(delivered[_distributed_message_damage_events]==2);
 ''',
         "clock": r'''
  send(NONE,_distributed_message_damage_events,3,LONG_MAX,0,12);
@@ -496,6 +530,8 @@ static struct {long unit_index;} distributed_host_speeds[2];
 static int distributed_input_facings[2],distributed_seen[2],distributed_viewers[2];
 static int distributed_sends[2],distributed_host_states[2],distributed_host_actions[2];
 static int distributed_sent_statistics[2],distributed_statistics_cursor,distributed_statistics_due;
+static int distributed_statistics_openh1_cursor;
+static long distributed_statistics_repeat_times[2];
 static long distributed_game_state_checksum,distributed_game_state_time,distributed_host_update_number;
 static long distributed_sent_structure_bsp_index,distributed_pickup_count;
 static struct {boolean valid;} distributed_machines;
@@ -511,7 +547,8 @@ static struct {long taken_time[2],taken_host_time[2],input_heard_time[2],input_t
 #define UNIT_BASE_TICKS 2
 #define UNIT_SENT_TICKS 2
 static int distributed_predictions_heard[2],distributed_predictions_earlier[2];
-static int distributed_forwards[2],distributed_forward_periods[2],distributed_far_live[2];
+static int distributed_forwards[2],distributed_forward_periods[2],distributed_far_live[2],distributed_relayed_sent[2];
+static int distributed_forward_immediate[2],distributed_far_owed[2],distributed_budget_balances[2],distributed_budget_stretches[2];
 static long distributed_forwarded_ticks[2],distributed_forwarded_times[2],distributed_host_run_times[2];
 static struct {long last_run[2];int count;} distributed_host_takes;
 static struct {long key,unit_index;} distributed_remote_positions[2][REMOTE_POSITION_TICKS],
@@ -522,6 +559,14 @@ static long distributed_tick_state_times[2][UNIT_BASE_TICKS],distributed_unit_ba
 static long distributed_unit_taken_time,distributed_unit_missing_time;
 static boolean distributed_unit_bases_missing;
 static struct {long time;} distributed_sent_substep_bases[HALO_PORT_MAXIMUM_NETWORK_MACHINES][2];
+static struct {long time;} distributed_substep_sents[HALO_PORT_MAXIMUM_NETWORK_MACHINES][2];
+/* (the sub-step states a client asks for: the host's windows, the client's wants) */
+static long distributed_substep_requested_until[HALO_PORT_MAXIMUM_NETWORK_MACHINES][2];
+static struct {long last_key,asked_time;boolean wrong;} distributed_substep_wants[2];
+/* (the game type's state's changes, and the held inputs and predictions) */
+static long distributed_game_state_sent_size;
+static int distributed_game_state_machines[2],distributed_inputs_held_sent[2],distributed_predictions_held_sent[2];
+static int distributed_held_inputs[2],distributed_held_predictions[2];
 static long distributed_unit_sent_times[HALO_PORT_MAXIMUM_NETWORK_MACHINES][2][UNIT_SENT_TICKS];
 static long distributed_unit_acked_times[HALO_PORT_MAXIMUM_NETWORK_MACHINES];
 static struct {long size;} distributed_batches[MAXIMUM_SENDERS];

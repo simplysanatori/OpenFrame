@@ -57,6 +57,10 @@ unsigned int halo_gpu_journal_form(void);
 the objects not found */
 int halo_gpu_journal_replay(unsigned int const *words, unsigned int count,
 	struct halo_gpu_journal_bitmaps const *bitmaps, unsigned int *unknown);
+/* the words played next are a structure's not loaded now: a draw whose
+vertices are not there reads a few from memory a draw played before read
+(on); off, and what was read forgotten, before a record's first words */
+void halo_gpu_journal_elsewhere(int on);
 /* Discard measured listener motion at camera cuts and lifecycle boundaries
 (source/sound/sound_manager.c). NONE resets every local listener. */
 void sound_listener_motion_reset(short local_player_index);
@@ -304,6 +308,15 @@ target of no use from now on; and whether the renderer gains by it: a pass
 then costs by the part of the target it covers (port/linux/src/d3d8_device.c) */
 int d3d8_clears_alone(void);
 void d3d8_clear_viewport_alone(unsigned long color);
+/* the indexed draws that follow (until 0) keep the last's state but their
+vertices and indices: the caller sets nothing else between them, and each
+is drawn with the last's pipeline, textures and constants as they were
+prepared (port/linux/src/d3d8_device.c: the shadows' receivers) */
+void d3d8_draw_state_kept(int kept);
+/* the renderer's number for a render target's surface, another whenever its
+pixels are made anew (0: none): what a caller keeps in it from frame to
+frame is gone once it changes (port/linux/src/d3d8_device.c) */
+unsigned long d3d8_target_identity(void *surface);
 /* takes up a new width between frames (F11); returns the width */
 long halo_screen_commit(void);
 /* the shadow maps' pixels for each of their 128 texels each way, a power of
@@ -338,6 +351,13 @@ rectilinear view's tangents at its left, right, top and bottom */
 /* (projection NULL: the setting off, the pass journaled alone for a map's
 preparation's record) */
 void halo_screen_panini(short x0, short y0, short x1, short y1, const float projection[8]);
+/* display.render_scale: a window's 3D view begun, drawn at the render
+scale where it is the screen's own (eligible), and ended (drawn: its bounds
+on the screen; 0 none): after its tone map, anti-aliasing and Panini pass,
+stretched into the display's targets, where the HUD and menus are drawn
+(port/linux/src/d3d8_device.c) */
+void halo_screen_view_begin(int eligible);
+void halo_screen_view_end(int drawn, short x0, short y0, short x1, short y1);
 /* the enhanced dynamic lights (display.dynamic_lights) */
 #include "halo_dynamic_lights.h"
 
@@ -355,7 +375,28 @@ draws (port/linux/src/d3d8_device.c, xgpu_hdr.h): the category drawing now
 _end), and what the code drawing knows of them (HALO_HDR_KIND_*, 0 none) */
 void halo_screen_tone_map(short x0, short y0, short x1, short y1);
 void halo_hdr_category(int category);
+/* debug.pass_times: the draws from now on timed as the port's own category
+(HALO_TIMING_*, past rasterizer.h's _rasterizer_profile_*), or with -1 as
+halo_hdr_category's again: for the backend's timing alone, what is drawn
+and display.hdr's categories the same (port/linux/src/d3d8_device.c) */
+enum
+{
+	/* the shadow atlas's chain of passes (rasterizer_xbox_shadows.c) */
+	HALO_TIMING_SHADOW_BLUR = 29,
+};
+void halo_timing_category(int category);
 void halo_hdr_draw_kind(int kind);
+/* the game's small targets sized for the Xbox's 640x480 screen, at the
+display's detail (port/linux/src/d3d8_device.c): the scale of one `side`
+units across (the display's pixels for each of the 480 lines; 1 at
+640x480); the targets the game draws into from now on at that scale (0:
+the Xbox's); and the screen sampled from now on averaged, all the pixels a
+smaller target's texel covers blended (the sun glow's copy) */
+float halo_target_detail_scale(int side);
+void halo_target_detail(int side);
+void halo_target_averaged(int averaged);
+/* the back buffer's pixels for each of the screen's units, across and down */
+void halo_screen_scale_axes(float scale[2]);
 /* ... and the draws from now on the HUD's and menus' again, after a view of
 the world's drawn among them (port/linux/game/menu_spartan.c) */
 void halo_hdr_interface(void);
@@ -375,6 +416,17 @@ screen (rasterizer_xbox_transparent_geometry.c; 0 after it), and whether the
 renderer draws it so (Settings' SOFT PARTICLES row shown) */
 void halo_effect_soft(int soft);
 int halo_soft_effects_drawn(void);
+/* display.temporal_aa "fsr": the renderer upscales with AMD FSR (port/linux/src/d3d8_device.c) */
+int halo_temporal_upscale_drawn(void);
+/* display.temporal_aa "dlss": the renderer upscales with NVIDIA DLSS (its
+module beside the game, an NVIDIA GPU: port/linux/src/d3d8_device.c) */
+int halo_temporal_dlss_drawn(void);
+/* the GPU an NVIDIA one on Vulkan, where the DLSS add-on could run
+(port/linux/src/dlss_addon.c offers its download) */
+int halo_dlss_gpu(void);
+int halo_temporal_metalfx_drawn(void);
+/* port: the renderer has ray queries (port/linux/src/d3d8_device.c; world_ao.h) */
+int halo_world_ao_ray_queries(void);
 #ifndef HALO_HDR_KIND_NONE
 #define HALO_HDR_KIND_NONE 0
 #define HALO_HDR_KIND_FIRST_PERSON 1
@@ -393,6 +445,8 @@ no display: port/linux/src/d3d8_device.c): main.c draws none, and paces its
 frames to the game's clock (port/linux/game/unseen_frames.c) */
 int halo_frames_unseen(void);
 void unseen_frame_wait(void);
+/* (... receive, not NULL, reading the datagrams that come meanwhile) */
+void unseen_frame_wait_receiving(int (*receive)(long milliseconds));
 /* network.client_timeout_seconds, in milliseconds (port/linux/src/port_config.c) */
 unsigned long network_client_timeout_milliseconds(void);
 /* a co-op level won: the level the host asked for after it (Host Controls),
