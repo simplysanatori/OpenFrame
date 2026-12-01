@@ -38,6 +38,9 @@ struct halo_gpu_journal_bitmaps
 	projection (as halo_screen_panini's) given where the record's is none
 	(made with it off) */
 	int (*panini)(float projection[8]);
+	/* a bitmap's tag index as the record keeps it (identify's and the
+	cache's loads'), which load takes back; NULL: as it is */
+	unsigned long (*keep)(unsigned long tag_index);
 };
 /* recorded from now on (the preparation begun) */
 void halo_gpu_journal_record(struct halo_gpu_journal_bitmaps const *bitmaps);
@@ -79,6 +82,10 @@ void render_interpolation_frame_end(void);
 float render_interpolation_fraction(void);
 struct real_matrix4x3 *render_interpolation_object_node_matrices(long object_index);
 void render_interpolation_object_point(long object_index, union real_point3d *point);
+/* a model's bounding sphere's centre where the frame draws the model, if it
+is an object's own (render_interpolation.c) */
+void render_interpolation_model_centre(long unique_identifier, union real_point3d const *centre,
+	union real_point3d *drawn);
 /* an object's origin and a unit's camera where a frame draws them, not
 mixed of the tick's state and the frame's (render_interpolation.c) */
 void render_interpolation_object_origin(long object_index, union real_point3d *origin);
@@ -279,12 +286,24 @@ it kept, and the range it had in previous (NULL: not wanted): a range in
 the last step before 1 draws behind everything drawn, still clipped at the
 far plane (port/linux/src/d3d8_device.c) */
 void d3d8_viewport_depth_range(float minimum, float maximum, float previous[2]);
+/* the rectangle of the viewport that the draws from now on can change
+pixels in (left, top, right, bottom, in the viewport's pixels from its left
+and top; none of it, if the right is not past the left or the bottom past
+the top), to which they are scissored where the backend gains by it; NULL:
+the whole viewport, as before (port/linux/src/d3d8_device.c, "the draws'
+bounds"; from port/linux/game/draw_bounds.c) */
+void halo_draw_bounds(const float *rectangle);
 /* the stage samples a region of its texture as a texture of the region's
 alone, addressed by its border beyond it (D3DTADDRESS_BORDER, whatever the
 stage's address modes): region its width and height, then its left and top,
 in the texture's coordinates (0 to 1); NULL: the whole texture, as the
 stage's address modes have it (port/linux/src/d3d8_device.c) */
 void d3d8_texture_region(unsigned long stage, const float *region);
+/* the viewport's rectangle of the colour target cleared, the rest of the
+target of no use from now on; and whether the renderer gains by it: a pass
+then costs by the part of the target it covers (port/linux/src/d3d8_device.c) */
+int d3d8_clears_alone(void);
+void d3d8_clear_viewport_alone(unsigned long color);
 /* takes up a new width between frames (F11); returns the width */
 long halo_screen_commit(void);
 /* the shadow maps' pixels for each of their 128 texels each way, a power of
@@ -321,6 +340,14 @@ preparation's record) */
 void halo_screen_panini(short x0, short y0, short x1, short y1, const float projection[8]);
 /* the enhanced dynamic lights (display.dynamic_lights) */
 #include "halo_dynamic_lights.h"
+
+/* the model the game's draws are of from now on (port/linux/src/d3d8_device.c):
+its bounding sphere (the tick's), its middle as the frame draws it, the
+middle's distance from the camera, whether it is a first-person model; a
+NULL centre or no radius: not known (no model, or one without a sphere).
+Nonzero if no enhanced dynamic light reaches it: it is drawn as with no
+light, and the game gives it no point lights */
+int halo_model_bounds(const float centre[3], const float drawn[3], float radius, float distance, int first_person);
 /* display.hdr's tone map of a window's 3D view, before its anti-aliasing
 (source/render/render.c), and what the game's renderer tells it of its
 draws (port/linux/src/d3d8_device.c, xgpu_hdr.h): the category drawing now
@@ -339,6 +366,15 @@ inspector's replay (port/linux/game/render_marks.c) */
 (Video Setup's DISPLAY PEAK row: its value, "800 NITS"; words, its panel's
 words); 0 where no renderer draws HDR (port/linux/src/d3d8_device.c) */
 int halo_hdr_display_text(int words, char *text, unsigned int size);
+/* the frame is drawn in HDR now (display.hdr and the display: Settings'
+COLOR DEPTH dimmed; port/linux/src/d3d8_device.c) */
+int halo_hdr_drawn(void);
+/* display.soft_particles (port/linux/src/d3d8_device.c): the effect shader's
+group drawn from now on can be soft against the scene's depth on a flat
+screen (rasterizer_xbox_transparent_geometry.c; 0 after it), and whether the
+renderer draws it so (Settings' SOFT PARTICLES row shown) */
+void halo_effect_soft(int soft);
+int halo_soft_effects_drawn(void);
 #ifndef HALO_HDR_KIND_NONE
 #define HALO_HDR_KIND_NONE 0
 #define HALO_HDR_KIND_FIRST_PERSON 1
@@ -349,6 +385,8 @@ int halo_hdr_display_text(int words, char *text, unsigned int size);
 #define HALO_HDR_KIND_LIGHT 32
 #define HALO_HDR_KIND_SELF_ILLUMINATION 64
 #define HALO_HDR_KIND_SELF_ILLUMINATION_STAGES(stages) ((stages) << 8)
+#define HALO_HDR_KIND_EMITTER 128
+#define HALO_HDR_KIND_EMITTER_FIRST_PERSON (1 << 16)
 #endif
 /* a run whose frames nobody sees (debug.null_renderer, a dedicated server,
 no display: port/linux/src/d3d8_device.c): main.c draws none, and paces its
@@ -438,9 +476,38 @@ int menu_pictures_preparing(void);
 none, of 32767: its player's input.left_stick_dead_zone and
 input.right_stick_dead_zone, else the game's own (port/linux/src/xinput_sdl.c) */
 short halo_stick_dead_range(short gamepad, short stick);
+/* the deflection of a gamepad's stick read as full, of 32767: 32767 (the
+rim, the original's) less its player's input.left_stick_outer_dead_zone or
+input.right_stick_outer_dead_zone (port/linux/src/xinput_sdl.c) */
+short halo_stick_live_range(short gamepad, short stick);
+/* a stick's dead range and live range, of 32767, from its settings'
+percentages (input.left_stick_dead_zone and input.left_stick_outer_dead_zone,
+or the right's): halo_stick_dead_range's and halo_stick_live_range's
+(port/linux/src/xinput_sdl.c) */
+void halo_stick_ranges(long percent, long outer, short *dead_range, short *live_range);
+/* a port's controller's own stick (0 the left, 1 the right) as last read, as
+XInput has it (up positive): never the keyboard's, the touch controls' or the
+scripted player's, which its reading merges in; none without a controller
+(port/linux/src/xinput_sdl.c) */
+void halo_controller_stick(short port, short which, short *x, short *y);
+/* the shape of a gamepad's look stick's dead zone: its player's
+input.look_dead_zone_shape, Auto (the aim style's: round under Modern, each
+direction's own under Classic), Axial or Round (port/linux/src/xinput_sdl.c) */
+enum { HALO_LOOK_DEAD_ZONE_AUTO, HALO_LOOK_DEAD_ZONE_AXIAL, HALO_LOOK_DEAD_ZONE_ROUND };
+int halo_look_dead_zone_shape(short gamepad);
 /* whether a gamepad's look turns the other way side to side: its player's
 input.invert_look_horizontal (port/linux/src/xinput_sdl.c) */
 int halo_look_horizontal_inverted(short gamepad);
+/* a gamepad's look stick's turn up and down times this: its player's
+input.look_vertical_sensitivity, 1 the original's (port/linux/src/xinput_sdl.c) */
+float halo_look_vertical_sensitivity(short gamepad);
+/* a gamepad's look stick's turn zoomed in times this, on top of the zoom's
+own slowing: its player's input.stick_zoom_sensitivity, 1 the original's
+(port/linux/src/xinput_sdl.c) */
+float halo_stick_zoom_sensitivity(short gamepad);
+/* a gamepad's motors' strength, in percent (0 to 100): its player's
+input.rumble_strength, 100 the game's own (port/linux/src/xinput_sdl.c) */
+unsigned long halo_rumble_strength(short gamepad);
 /* whether a local player's controller aims as Modern does (input.aim_style,
 the player's own), and Modern's acceleration angle, as its tangent, and the
 push that accelerates, or -1 for the game's own (source/game/player_control.c) */

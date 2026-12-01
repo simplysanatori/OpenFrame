@@ -695,13 +695,19 @@ void xgpu_backend_initialize(void)
 	xgpu_backend_capabilities.most_samples = stream.capabilities.most_samples;
 	xgpu_backend_capabilities.most_anisotropy = stream.capabilities.most_anisotropy;
 	xgpu_backend_capabilities.sample_counting = stream.capabilities.sample_counting;
+	xgpu_backend_capabilities.alpha_test_drop = (stream.capabilities.cutout_prepass & 1) != 0;
+	xgpu_backend_capabilities.cutout_prepass = (stream.capabilities.cutout_prepass & 2) != 0;
+	xgpu_backend_capabilities.clear_alone = stream.capabilities.clear_alone;
+	xgpu_backend_capabilities.draw_bounds = stream.capabilities.draw_bounds;
 	xgpu_backend_capabilities.bgra_vertex_colors = stream.capabilities.bgra_vertex_colors;
 	xgpu_backend_capabilities.base_vertex = stream.capabilities.base_vertex;
 	xgpu_backend_capabilities.sample_mask = stream.capabilities.sample_mask;
 	xgpu_backend_capabilities.mixed_constant_blend = stream.capabilities.mixed_constant_blend;
 	xgpu_backend_capabilities.dynamic_lights = stream.capabilities.dynamic_lights;
 	xgpu_backend_capabilities.hdr = stream.capabilities.hdr;
+	xgpu_backend_capabilities.deep_sdr = stream.capabilities.deep_sdr;
 	xgpu_backend_capabilities.ray_queries = stream.capabilities.ray_queries;
+	xgpu_backend_capabilities.soft_effects = stream.capabilities.soft_effects;
 	stream.capabilities.device[sizeof(stream.capabilities.device) - 1] = 0;
 }
 
@@ -975,6 +981,36 @@ static void marks_draw(void)
 	*record_body = marks.owner;
 	marks.sent = marks.owner;
 	marks.owner_sent = TRUE;
+}
+
+void xgpu_backend_sharp_upscale(int sharp)
+{
+	if (stream.open)
+		record_value(XGPU_STREAM_SHARP_UPSCALE, sharp ? 1u : 0u);
+}
+
+void xgpu_backend_hdr_gamut(int value)
+{
+	if (stream.open)
+		record_value(XGPU_STREAM_HDR_GAMUT, (uint32_t)value);
+}
+
+void xgpu_backend_pass_times(int frames)
+{
+	if (stream.open)
+		record_value(XGPU_STREAM_PASS_TIMES, frames > 0 ? (uint32_t)frames : 0u);
+}
+
+void xgpu_backend_hdr_peak_nits(int value)
+{
+	if (stream.open)
+		record_value(XGPU_STREAM_HDR_PEAK_NITS, (uint32_t)value);
+}
+
+void xgpu_backend_hdr_sdr_curve(int curve)
+{
+	if (stream.open)
+		record_value(XGPU_STREAM_HDR_SDR_CURVE, (uint32_t)curve);
 }
 
 void xgpu_backend_picture_top(int top)
@@ -1598,6 +1634,16 @@ unsigned long xgpu_backend_pipeline_number(void)
 {
 	/* (XGPU_STREAM_PIPELINES: 14 bits) */
 	return (unsigned long)stream.pipeline | (unsigned long)stream.pipeline_keys.rounds << 16;
+}
+
+unsigned long xgpu_backend_pipelines_defined(void)
+{
+	/* (numbers 1 to limit - 1 each round) */
+	const struct numbering *keys = &stream.pipeline_keys;
+
+	if (!keys->next)
+		return 0;
+	return (unsigned long)keys->rounds * (unsigned long)(keys->limit - 1u) + (unsigned long)(keys->next - 1u);
 }
 
 static void dynamic_state_describe(const struct xgpu_dynamic_state *dynamic, struct xgpu_stream_dynamic_state *wire)
@@ -2315,6 +2361,11 @@ void xgpu_backend_prepare(void)
 	preparation_waits.counting = TRUE;
 	preparation_waits.seconds = 0.0;
 	preparation_waits.count = 0;
+}
+
+unsigned long xgpu_backend_frame_extra_pending(void)
+{
+	return frame_extra_frames;
 }
 
 void xgpu_backend_frame_extra(unsigned long microseconds)

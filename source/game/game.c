@@ -196,6 +196,8 @@ struct game_options;
 #include "sim_rate.h" /* port: port/linux/game/sim_rate.c */
 #include "basic_training.h" /* port: port/linux/game/basic_training.c */
 #include "demo.h" /* port: port/linux/game/demo.c */
+#include "speedrun_state.h" /* port: port/linux/game/speedrun_state.c */
+#include "practice.h" /* port: port/linux/game/practice.c */
 
 /* network_game_globals.c's */
 boolean network_game_distributed_client(void);
@@ -276,6 +278,7 @@ PROFILE_SECTION(game_tick_units_section, "game_tick.units")
 PROFILE_SECTION(game_tick_ai_section, "game_tick.ai")
 PROFILE_SECTION(game_tick_actors_drive_section, "game_tick.actors_drive")
 PROFILE_SECTION(game_tick_players_before_section, "game_tick.players_before")
+PROFILE_SECTION(game_tick_demo_foreign_section, "game_tick.demo_foreign")
 PROFILE_SECTION(game_tick_effects_section, "game_tick.effects")
 PROFILE_SECTION(game_tick_antennas_section, "game_tick.antennas")
 PROFILE_SECTION(game_tick_first_person_section, "game_tick.first_person")
@@ -397,9 +400,9 @@ static void game_tick_macro_step(
 	given (port/linux/game/network_substeps.c) */
 	/* port: (what it puts in from the other machines, for the demo:
 	port/linux/game/demo.c) */
-	demo_foreign_begin();
+	profile_scope(game_tick_demo_foreign_section, demo_foreign_begin();)
 	network_substeps_actions_given();
-	demo_foreign_end();
+	profile_scope(game_tick_demo_foreign_section, demo_foreign_end();)
 
 	seconds_per_tick = game_globals->players_are_double_speed
 		? 1.0f / (2 * TICKS_PER_SECOND)
@@ -724,6 +727,7 @@ boolean game_load(
 	struct game_options *options)
 {
 	halo_loading_begin(); /* port: keep presentation alive while loading */
+	speedrun_state_map_load(); /* port: port/linux/game/speedrun_state.c */
 #ifdef HALO_PROFILE
 	/* port: the profiling build's recording learns of the map (every map
 	load passes here: main_new_map's and a network game's,
@@ -827,6 +831,9 @@ void game_initialize_for_new_map(
 	hs_initialize_for_new_map();
 	recorded_animations_initialize_for_new_map();
 	cheats_initialize_for_new_map();
+	/* port: a fresh start of the level ends the PRACTICE mark
+	(port/linux/game/practice.c) */
+	practice_new_level();
 	/* port: no hijack under way (port/linux/game/vehicle_hijack.c) */
 	vehicle_hijack_reset();
 

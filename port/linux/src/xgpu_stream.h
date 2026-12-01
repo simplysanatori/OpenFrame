@@ -122,8 +122,11 @@ struct xgpu_stream_ring
 	end (host_render_stream_gpu_time: Metal's, the time the GPU was busy;
 	Vulkan's, from each frame's first work to its last), and nonzero once
 	the backend measures it; the render thread's time playing records (the
-	backend's calls included); the guest's waits for the display's pacing
-	(display_wait, a part of wait_nanoseconds) */
+	backend's calls included, but its waits for the display:
+	host_render_stream_display_blocking); the guest's waits for the
+	display's pacing, a part of wait_nanoseconds (display_wait's, and its
+	waits for the render thread or the GPU while the display held the render
+	thread) */
 	uint32_t gpu_microseconds;
 	uint32_t gpu_measured;
 	uint32_t render_microseconds;
@@ -300,6 +303,23 @@ enum
 	(xgpu_backend_dynamic_lights_upload; DYNAMIC_LIGHTS_UPLOAD's records,
 	of the whole, are the stream's version 22's) */
 	XGPU_STREAM_DYNAMIC_LIGHTS_CHANGE,
+	/* display.render_scale: a frame smaller than the window scaled up
+	sharply (value 1: the render scale's) or smoothly (0: "original"
+	resolution scaling's 640x480, as it always was) */
+	XGPU_STREAM_SHARP_UPSCALE,
+	/* display.hdr_sdr_curve: the curve the HDR encoding takes the frame's
+	values to light by (value: xgpu_hdr.h's XGPU_HDR_SDR_CURVE_*, AUTO the
+	backend's platform's) */
+	XGPU_STREAM_HDR_SDR_CURVE,
+	/* display.hdr_peak_nits (#1122): the display's peak in nits, of the
+	player's (value; 0 the system's) */
+	XGPU_STREAM_HDR_PEAK_NITS,
+	/* display.hdr_gamut (#1124): the highlights' colours expanded past
+	sRGB's (value 1; 0 sRGB's) */
+	XGPU_STREAM_HDR_GAMUT,
+	/* debug.timings: each pass timed on the GPU (value: every so many
+	frames, 0 none), as the setting changes (xgpu_backend_pass_times) */
+	XGPU_STREAM_PASS_TIMES,
 	XGPU_STREAM_RECORD_TYPES,
 };
 
@@ -321,7 +341,7 @@ struct xgpu_stream_frame_end
 };
 
 /* a record of one value: ANTI_ALIASING_PREPARE (smaa), TARGET_DELETE,
-TARGET_RESOLVE, PRESENT (the back buffer's target), PICTURE_POSITION, GAMMA, VR_PASS, VR_TIMING
+TARGET_RESOLVE, PRESENT (the back buffer's target), PICTURE_POSITION, GAMMA, SHARP_UPSCALE, HDR_SDR_CURVE, HDR_PEAK_NITS, HDR_GAMUT, PASS_TIMES, VR_PASS, VR_TIMING
 (mark), PIPELINE (the id, XGPU_STREAM_PIPELINE_DEFINE's), VR_SKY (sky) */
 struct xgpu_stream_value
 {
@@ -422,7 +442,15 @@ struct xgpu_stream_capabilities
 	/* display.ambient_occlusion "ray_traced": the backend traces the
 	occlusion's rays by the GPU's ray queries (xgpu_backend_world_ao_mesh,
 	_instances: Vulkan's VK_KHR_ray_query) */
-	uint8_t ray_queries, pad[3];
+	/* (and xgpu_backend_capabilities' clear_alone and draw_bounds, and in
+	cutout_prepass its alpha_test_drop, 1, and cutout_prepass, 2) */
+	uint8_t ray_queries, cutout_prepass, clear_alone, draw_bounds;
+	/* display.output_depth: the SDR back buffer can be RGBA16
+	(xgpu_backend.h's XGPU_FORMAT_RGBA16) */
+	uint8_t deep_sdr;
+	/* display.soft_particles: an effect drawn with no views can be soft
+	(the pixel key's vr_effect: xgpu_backend_capabilities' soft_effects) */
+	uint8_t soft_effects, pad[2];
 	/* the GPU, its API and driver, in a few words (a report's:
 	port/linux/src/report.c), NUL terminated */
 	char device[96];
@@ -672,8 +700,8 @@ struct xgpu_stream_target_create
 	uint32_t header;
 	uint32_t target;
 	uint32_t width, height;
-	/* (format: XGPU_FORMAT_* of a colour target: BGRA8, or RGBA16F the
-	back buffer with display.hdr) */
+	/* (format: XGPU_FORMAT_* of a colour target: BGRA8, RGBA16F the back
+	buffer with display.hdr, or RGBA16 with display.output_depth) */
 	uint8_t depth, layers, format, pad;
 };
 
@@ -1481,7 +1509,7 @@ struct xgpu_stream_world_ao_instances
 
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_ring, 120);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_frame_end, 12);
-XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_capabilities, 120);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_capabilities, 124);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_hdr, 24);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_tone_map, 24);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_panini, 56);

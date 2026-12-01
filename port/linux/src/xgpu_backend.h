@@ -52,6 +52,26 @@ struct xgpu_backend_capabilities
 	/* visibility tests counted by the pixel shaders (atomic counters)
 	rather than by queries */
 	BOOL sample_counting;
+	/* a pixel shader that may discard is not tested by its depth before it
+	runs (a tile-based GPU's early test): a draw is better made without its
+	alpha test where no texel fails it (d3d8_device.c, "an alpha test that
+	cannot fail") */
+	BOOL alpha_test_drop;
+	/* ... and an alpha-tested opaque draw as its depth, then its colour
+	where the depth is its own ("a cut-out's depth first": asked for by a
+	switch alone, as a few of its pixels can differ) */
+	BOOL cutout_prepass;
+	/* a pass costs by the part of its target it clears and draws, not by the
+	target (XGPU_CLEAR_ALONE is of use: d3d8_clear_viewport_alone) */
+	BOOL clear_alone;
+	/* the lights' and shadows' draws are kept to what they can change, where
+	the pixels shaded are the cost: draws the game bounds (halo_draw_bounds:
+	a dynamic light's, a shadow's over the level) are scissored to their
+	bounds (d3d8_device.c, "the draws' bounds"), and with the enhanced
+	dynamic lights the triangles and models no light reaches are drawn by
+	the shader without the lights' loop ("the lightmap pass's triangles the
+	dynamic lights reach", halo_model_bounds) */
+	BOOL draw_bounds;
 	/* vertex streams' D3DCOLOR elements read as the Xbox has them (BGRA);
 	else streamed with their bytes swapped, never from the
 	mirror */
@@ -72,9 +92,16 @@ struct xgpu_backend_capabilities
 	/* display.hdr: an RGBA16F back buffer, the draws' tags carried out
 	(xgpu_hdr.h), the tone map and an HDR display's encoding */
 	BOOL hdr;
+	/* display.output_depth: an RGBA16 (unsigned normalized) SDR back
+	buffer, and its last pass dithered to the swapchain's 8 or 10 bits */
+	BOOL deep_sdr;
 	/* display.ambient_occlusion "ray_traced": the occlusion's rays traced
 	by the GPU's ray queries (xgpu_backend_world_ao_mesh, _instances) */
 	BOOL ray_queries;
+	/* display.soft_particles: an effect drawn on a flat screen (no views)
+	soft against the scene's depth, as the VR mode's eyes draw it (the pixel
+	key's vr_effect at 1: d3d8_device.c's soft_effect_key) */
+	BOOL soft_effects;
 };
 
 extern struct xgpu_backend_capabilities xgpu_backend_capabilities;
@@ -133,6 +160,23 @@ void xgpu_backend_hdr(BOOL active, int mode, int paper_white_nits, int paper_whi
 pixels from the top of a window taller than it (no lower than its bottom),
 or centered (-1), from the next present on */
 void xgpu_backend_picture_top(int top);
+/* display.render_scale: a frame smaller than the window scaled up sharply
+(1) or smoothly (0, "original" resolution scaling's), from the next present */
+void xgpu_backend_sharp_upscale(int sharp);
+/* display.hdr_sdr_curve: the curve the HDR encoding takes the frame's
+values to light by (xgpu_hdr.h's XGPU_HDR_SDR_CURVE_*; AUTO: the
+platform's), from the next present on */
+void xgpu_backend_hdr_sdr_curve(int curve);
+/* display.hdr_peak_nits (#1122): the display's peak in nits the encoding
+takes (0: the system's), from the next frame on */
+void xgpu_backend_hdr_peak_nits(int value);
+/* display.hdr_gamut (#1124): the encoding expands the highlights' colours
+past sRGB's (1) or not (0), from the next frame on */
+void xgpu_backend_hdr_gamut(int value);
+/* debug.timings: the backend times each pass on the GPU every so many
+frames from the next frame on (0: no more), where debug.pass_times does
+not already (the Vulkan backend's; the performance overlay shows them) */
+void xgpu_backend_pass_times(int frames);
 /* display.gamma: an SDR frame curved by one over this as it is presented
 (each channel raised to that power: past 1 brighter), from the next present
 on; 1 none, which costs nothing. An HDR swapchain's frame never is. */
@@ -216,11 +260,14 @@ their multisampled attachments (0: their textures) */
 void xgpu_backend_set_targets(xgpu_target color, int hud_group, xgpu_target depth, int views, int base, int samples);
 
 /* clears the bound targets' rectangles (left, top from the first row,
-width, height, in their pixels; count of them): XGPU_CLEAR_* */
+width, height, in their pixels; count of them): XGPU_CLEAR_*.
+XGPU_CLEAR_ALONE: what the colour target holds outside the rectangles is of
+no use from now on, and the backend may leave anything there (or clear it
+too: a backend that knows nothing of the flag clears the rectangles) */
 enum
 {
 	XGPU_CLEAR_RED = 1, XGPU_CLEAR_GREEN = 2, XGPU_CLEAR_BLUE = 4, XGPU_CLEAR_ALPHA = 8,
-	XGPU_CLEAR_COLOR = 16, XGPU_CLEAR_DEPTH = 32, XGPU_CLEAR_STENCIL = 64,
+	XGPU_CLEAR_COLOR = 16, XGPU_CLEAR_DEPTH = 32, XGPU_CLEAR_STENCIL = 64, XGPU_CLEAR_ALONE = 128,
 };
 void xgpu_backend_clear(unsigned long flags, const float color[4], float depth, unsigned long stencil,
 	const long (*rectangles)[4], unsigned long count);
@@ -420,6 +467,10 @@ enum
 	unsigned words, xgpu.h's XGPU_AMBIENT_OCCLUSION_WORLD_INPUTS; the
 	backends' own target, never the game's) */
 	XGPU_FORMAT_WORLD_AO_INPUTS,
+	/* 16-bit unsigned normalized: the SDR back buffer with
+	display.output_depth (#1152), clamped and blended as BGRA8 is, at 65535
+	levels for the last pass to dither */
+	XGPU_FORMAT_RGBA16,
 };
 
 /* the vertex shader's lighting variant: none, a model lighting program's
@@ -524,6 +575,9 @@ BOOL xgpu_backend_pipeline(const struct xgpu_pipeline_key *key);
 alone (with the times the numbers have begun again), so that the front
 end's map preparation tells draws apart by it, not by the key's bytes */
 unsigned long xgpu_backend_pipeline_number(void);
+/* the pipeline keys defined so far (the performance overlay's count,
+debug.timings): read, never counted for it */
+unsigned long xgpu_backend_pipelines_defined(void);
 /* display.ambient_occlusion "world": the pipeline bound, one with the
 world's light, has a stand-in (a number of xgpu_backend_pipeline_number's;
 0 none), the pipeline the draw would have without the world, which the
@@ -768,6 +822,9 @@ that frame so much earlier, so that it is on screen at its refresh all the
 same. */
 #define XGPU_FRAME_EXTRA_FRAMES 4
 void xgpu_backend_frame_extra(unsigned long microseconds);
+/* the frames still to be told of xgpu_backend_frame_extra's (0: no load
+zone's switch coming): read, for debug.demo_perf_log's loads */
+unsigned long xgpu_backend_frame_extra_pending(void);
 /* Acknowledged loading ownership change, before map storage is reused. */
 void xgpu_backend_loading(int active);
 int xgpu_backend_loading_owned(void);

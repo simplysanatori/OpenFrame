@@ -389,6 +389,8 @@ symbols in this file:
 #include "network_host_controls.h" /* port: port/linux/game/network_host_controls.c */
 #include "party.h" /* port: port/linux/game/party_menu.inc */
 #include "matchmaking.h" /* port: port/linux/game/matchmaking.c */
+#include "perf_overlay.h" /* port: port/linux/game/perf_overlay.c */
+#include "benchmark.h" /* port: port/linux/game/benchmark.c */
 #include "network_aim_assist.h" /* port: port/linux/game/network_aim_assist.c */
 #include "network_shield_effects.h" /* port: port/linux/game/network_shield_effects.c */
 #include "network_riding_map.h" /* port: port/linux/game/network_riding_map.c */
@@ -729,6 +731,9 @@ boolean network_clock_server_pace_first(void);
 boolean network_clock_server_paced(void);
 /* port: port/linux/src/port_config.c */
 double config_real(const char *name);
+/* the display's pixels a screen unit (port/linux/game/menu_shapes.c: the
+performance overlay's text scaled to be readable) */
+real menu_shape_pixels(void);
 #ifdef HALO_VR
 void vr_seat_test_update(void);
 void vr_death_test_update(void);
@@ -737,6 +742,9 @@ real vr_comfort_frame(real seconds);
 #endif
 #include "server_director.h" /* port: port/linux/game/server_director.c */
 #include "load_zone.h" /* port: port/linux/game/load_zone.c */
+#include "speedrun_state.h" /* port: port/linux/game/speedrun_state.c */
+#include "stream_state.h" /* port: port/linux/game/stream_state.c */
+#include "practice.h" /* port: port/linux/game/practice.c */
 
 /* ---------- prototypes */
 
@@ -1627,6 +1635,7 @@ boolean main_menu_is_loaded(
 }
 
 static void main_map_change_failed(char const *map_name); /* port: (below) */
+static void main_coop_failure_reverts_reset(void); /* port: (below) */
 
 static void main_new_map(
 	struct game_options *options)
@@ -1636,6 +1645,7 @@ static void main_new_map(
 	if (game_load(options))
 	{
 		game_initialize_for_new_map();
+		main_coop_failure_reverts_reset(); /* port */
 	}
 	/* port: a map that does not load (its tags damaged: tag_validate.c)
 	leaves the game at the main menu, with its error, where the Xbox's
@@ -2290,26 +2300,61 @@ on the host alone. */
 static boolean main_coop_host_revert(
 	void)
 {
-	/* (the last reverts' times: a script whose failure holds again at once
-	after the revert would pull everyone back to the save over and over; a
-	third in a minute respawns the players at the checkpoint instead) */
-	static unsigned long revert_times[2];
-	unsigned long milliseconds = system_milliseconds();
 	long now = game_time_get();
 
 	if (!game_state_port_saved_game_valid())
 		return FALSE;
-	if (revert_times[0] && milliseconds - revert_times[0] < 60000)
-	{
-		error(_error_log, "co-op: a third revert in a minute: the players respawn at the checkpoint instead");
-		revert_times[0] = revert_times[1] = 0;
-		return FALSE;
-	}
-	revert_times[0] = revert_times[1];
-	revert_times[1] = milliseconds;
 	game_state_revert();
 	network_coop_reverted(now);
 	ui_widgets_disable_pause_game(30);
+	return TRUE;
+}
+
+/* port: the co-op host's last two failure reverts on this map (a team wipe,
+the scripts' game_lost), by game time, NONE for none. A script whose failure
+holds again at once after the revert would pull everyone back to the save
+over and over: a third failure within a minute of play respawns the players
+at the checkpoint instead. The host's clock only goes forward through its
+reverts (network_coop_reverted). A skip (voted, with its own cooldown:
+network_coop.c) or a revert a player chose is no failure and not counted;
+a new map, or the level restarted, starts the count again. */
+enum
+{
+	MAIN_COOP_FAILURE_REVERT_WINDOW_TICKS = 60 * TICKS_PER_SECOND,
+};
+
+static long main_coop_failure_reverts[2] = { NONE, NONE };
+
+static void main_coop_failure_reverts_reset(
+	void)
+{
+	main_coop_failure_reverts[0] = main_coop_failure_reverts[1] = NONE;
+	return;
+}
+
+static boolean main_coop_host_failure_revert(
+	void)
+{
+	long now = game_time_get();
+	short index;
+
+	/* (a time ahead of the clock is another game's) */
+	for (index = 0; index < 2; index++)
+	{
+		if (main_coop_failure_reverts[index] > now)
+			main_coop_failure_reverts[index] = NONE;
+	}
+	if (main_coop_failure_reverts[0] != NONE &&
+		now - main_coop_failure_reverts[0] < MAIN_COOP_FAILURE_REVERT_WINDOW_TICKS)
+	{
+		error(_error_log, "co-op: a third failure revert in a minute: the players respawn at the checkpoint instead");
+		main_coop_failure_reverts_reset();
+		return FALSE;
+	}
+	if (!main_coop_host_revert())
+		return FALSE;
+	main_coop_failure_reverts[0] = main_coop_failure_reverts[1];
+	main_coop_failure_reverts[1] = now;
 	return TRUE;
 }
 
@@ -2343,11 +2388,7 @@ static void main_skip_cinematic_private(
 	boolean skipped = FALSE;
 
 	if (skippable && main_coop_host())
-	{
 		skipped = main_coop_host_revert();
-		if (skipped)
-			network_coop_skip_done();
-	}
 	else if (skippable && game_connection() == _game_connection_local)
 	{
 		game_state_revert();
@@ -2361,6 +2402,9 @@ static void main_skip_cinematic_private(
 		error(_error_silent, "co-op: cutscene not skipped (skippable %d, saved state %d)",
 			skippable, game_state_port_saved_game_valid());
 	}
+	/* (the vote's answer, either way: a refusal must leave it votable) */
+	if (main_coop_host())
+		network_coop_skip_answered(skipped);
 	main_globals.skip_cinematic = FALSE;
 	return;
 }
@@ -2525,7 +2569,7 @@ static void main_lost_map_private(
 		never end. A missing save falls back to checkpoint positions. */
 		if (game_connection() != _game_connection_network_server)
 			game_state_revert();
-		else if ((players_are_all_dead() && !network_coop_wipe_reverts()) || !main_coop_host_revert())
+		else if ((players_are_all_dead() && !network_coop_wipe_reverts()) || !main_coop_host_failure_revert())
 			players_respawn_at_checkpoint();
 	}
 	return;
@@ -2722,6 +2766,8 @@ static void main_won_map_private(
 	if they did */
 	char next[NUMBEROF(main_script_next_level)];
 
+	/* port: (port/linux/game/speedrun_state.c) */
+	speedrun_state_level_won();
 	csstrncpy(next, main_script_next_level, sizeof(next) - 1);
 	next[sizeof(next) - 1] = 0;
 	main_script_next_level[0] = 0;
@@ -3419,6 +3465,7 @@ static void main_reset_map_private(
 		game_dispose_from_old_map();
 		input_flush();
 		game_initialize_for_new_map();
+		main_coop_failure_reverts_reset(); /* port */
 		create_local_players();
 		game_time_start();
 		game_initial_pulse();
@@ -3514,31 +3561,15 @@ static void screenshot_render(
 	return;
 }
 
-/* port: Settings > Video's SHOW FRAME RATE (display.show_frame_rate, off by
-default), read again when it changes, which draws the frame rate as the
-console's display_framerate does */
-int config_boolean(const char *name);
-unsigned long config_changes(void);
-
-static boolean main_show_frame_rate_setting(
-	void)
-{
-	static boolean setting = FALSE;
-	static unsigned long read_at = (unsigned long)-1;
-
-	if (read_at != config_changes())
-	{
-		read_at = config_changes();
-		setting = config_boolean("display.show_frame_rate") != 0;
-	}
-
-	return setting;
-}
-
 void main_framerate_render(
 	void)
 {
-	if (display_framerate || main_show_frame_rate_setting()) /* port: or the setting */
+	/* port: Settings > Video's PERFORMANCE OVERLAY (display.perf_overlay,
+	port/linux/game/perf_overlay.c): "simple" draws the frame rate as the
+	console's display_framerate does, "detailed" the frame's times above it */
+	short perf_overlay = perf_overlay_mode();
+
+	if (display_framerate || perf_overlay != _perf_overlay_off) /* port: or the setting */
 	{
 		long font_tag_index;
 
@@ -3594,6 +3625,57 @@ void main_framerate_render(
 				(short)frame_rate >= 30 ? global_real_argb_green : global_real_argb_red);
 			draw_string_set_font(font_tag_index);
 			rasterizer_draw_string(&bounds, NULL, NULL, 0, frame_rate_string);
+
+			/* port: "detailed": the frame's times in cells above the
+			counter, two to a row, a label at each cell's left and its value
+			at its right, scaled about the view's bottom right corner
+			(perf_overlay_place: compact, and readable from 720p to 4K and in
+			split screen) */
+			if (perf_overlay == _perf_overlay_detailed)
+			{
+				/* (the widest label seen, so that the cells keep their width
+				as the sections shown change) */
+				static short label_most = 0;
+				struct perf_overlay_cell cells[PERF_OVERLAY_CELLS];
+				struct perf_overlay_place place;
+				rectangle2d window = render.camera.window_bounds;
+				rectangle2d wide = window, text, cursor;
+				short count = perf_overlay_cells(cells);
+				short value_width, cell;
+
+				wide.x0 = 0;
+				wide.x1 = 0x3FFF;
+				draw_string_set_format(NONE, _text_justification_left, 0);
+				for (cell = 0; cell < count; cell++)
+				{
+					draw_string_compute_bounds(&wide, cells[cell].label, &text, &cursor);
+					label_most = (short)MAX(label_most, text.x1 - text.x0);
+				}
+				/* (a value as wide as the widest a cell shows) */
+				draw_string_compute_bounds(&wide, "000.00 ms", &text, &cursor);
+				value_width = (short)(text.x1 - text.x0);
+				perf_overlay_place(window.x0, window.y0, window.x1, window.y1, menu_shape_pixels(),
+					local_player_count() > 1, count, (short)(label_most + 24 + value_width),
+					draw_string_capital_height(), &place);
+				rasterizer_text_set_scale(place.scale, (real)place.anchor_x, (real)place.anchor_y);
+				draw_string_set_color(global_real_argb_white);
+				for (cell = 0; cell < place.rows * PERF_OVERLAY_COLUMNS && cell < count; cell++)
+				{
+					short row = (short)(cell / PERF_OVERLAY_COLUMNS);
+					short column = (short)(cell % PERF_OVERLAY_COLUMNS);
+
+					bounds.x0 = (short)(place.anchor_x - place.width + column * (place.cell_width + place.column_gap));
+					bounds.x1 = (short)(bounds.x0 + place.cell_width);
+					bounds.y0 = (short)(place.anchor_y - place.height + row * place.row_height);
+					bounds.y1 = window.y1;
+					draw_string_set_format(NONE, _text_justification_left, 0);
+					rasterizer_draw_string(&bounds, NULL, NULL, 0, cells[cell].label);
+					draw_string_set_format(NONE, _text_justification_right, 0);
+					rasterizer_draw_string(&bounds, NULL, NULL, 0, cells[cell].value);
+				}
+				rasterizer_text_set_scale(1.0f, 0.0f, 0.0f);
+				draw_string_set_format(NONE, _text_justification_left, 0);
+			}
 		}
 	}
 
@@ -3969,6 +4051,7 @@ void main_loop(
 	boolean loading_game_frame; /* port: only a completed game picture ends loading */
 	boolean frames_unseen; /* port: nobody sees the frames (port/linux/game/unseen_frames.c) */
 	boolean frames_undrawn; /* port: ... and they need not be drawn */
+	long frame_ticks; /* port: the ticks the game ran this frame (speedrun_state.c) */
 
 	if (!game_in_editor())
 	{
@@ -3990,6 +4073,8 @@ void main_loop(
 	while (TRUE)
 	{
 		loading_game_frame = FALSE; /* port: loading presentation is independent of game frames */
+		frame_ticks = 0;
+		frames_undrawn = FALSE;
 		/* port: what follows changes the game as a whole (saves it, loads a
 		saved game, changes the map), between two ticks: with game.sim_rate's
 		sub-steps spread over the frames, not while a tick is open between two
@@ -4126,6 +4211,9 @@ void main_loop(
 			/* port: a demo asked for played, and the end of one
 			(port/linux/game/demo.c) */
 			demo_frame(main_globals.main_menu_scenario_loaded, main_globals.seconds_elapsed);
+			/* port: the built-in benchmark, begun, measured and its results
+			shown (port/linux/game/benchmark.c) */
+			benchmark_frame(main_globals.main_menu_scenario_loaded);
 			/* port: Basic Training's game started, its skip buttons
 			(port/linux/game/basic_training.c) */
 			basic_training_update(main_globals.main_menu_scenario_loaded, main_globals.seconds_elapsed);
@@ -4332,6 +4420,7 @@ void main_loop(
 					profile_scope(main_game_time_update_section,
 						game_time_update((real)main_globals.halt_time_scale*main_globals.seconds_elapsed);)
 #endif
+					frame_ticks = game_time_get_elapsed();
 
 					render_frame = main_globals.main_menu_scenario_loaded ||
 						(main_globals.halt_time_scale &&
@@ -4413,6 +4502,16 @@ void main_loop(
 		}
 
 		input_frame_end();
+		/* port: the practice keys and the PRACTICE mark
+		(port/linux/game/practice.c), before the block that holds the mark */
+		practice_frame();
+		/* port: the speedrun state block, for timers' autosplitters
+		(port/linux/game/speedrun_state.c) */
+		speedrun_state_frame(frame_ticks, loading_game_frame, frames_undrawn || debug_no_drawing,
+			main_globals.main_menu_scenario_loaded || menu_pictures_preparing());
+		/* port: the game's state for stream overlays (display.state_file,
+		port/linux/game/stream_state.c) */
+		stream_state_frame();
 		profile_frame_end();
 		main_frame_rate_debug();
 		halo_load_trace_frame(); /* port: debug.load_trace's long frames */

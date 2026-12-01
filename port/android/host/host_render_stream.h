@@ -89,6 +89,22 @@ struct host_render_backend
 	void (*picture_top)(void *context, uint32_t top);
 	/* display.gamma: the setting (a float's bits), from the next present on */
 	void (*gamma)(void *context, uint32_t gamma);
+	/* display.render_scale: a smaller frame scaled up sharply (1) or
+	smoothly (0), from the next present on */
+	void (*sharp_upscale)(void *context, uint32_t sharp);
+	/* display.hdr_sdr_curve: the HDR encoding's SDR curve
+	(XGPU_HDR_SDR_CURVE_*), from the next present on */
+	void (*hdr_sdr_curve)(void *context, uint32_t curve);
+	/* display.hdr_peak_nits: the display's peak in nits (0 the
+	system's), from the next frame on */
+	void (*hdr_peak_nits)(void *context, uint32_t value);
+	/* display.hdr_gamut: the highlights' colours expanded (1) or not
+	(0), from the next frame on */
+	void (*hdr_gamut)(void *context, uint32_t value);
+	/* debug.timings: each pass timed every so many frames (0: no more,
+	but where debug.pass_times times them); NULL where the backend has
+	no passes' times (Metal's) */
+	void (*pass_times)(void *context, uint32_t frames);
 	/* the game's renderer's category of the draws from now on
 	(XGPU_STREAM_CATEGORY's value), for the GPU's timing */
 	void (*category)(void *context, uint32_t category);
@@ -233,9 +249,13 @@ typedef int (*host_render_screenshot_writer)(unsigned char *bgra, uint32_t width
 void host_render_stream_set_screenshot_writer(host_render_screenshot_writer writer);
 /* host_screenshot.c's, with SDL: YYYY-MM-DD_HH.MM.SS.png in local time
 (host_screenshot_name: the how manyth of its second, collision, from 0,
-adds _2, _3 and on) */
+adds _2, _3 and on). The name is answered at once and the file written on
+a thread of its own (as <name>.part, renamed once whole): it appears a
+moment later; host_screenshot_finish waits for every one being written
+(at exit too) */
 int host_screenshot_write(unsigned char *bgra, uint32_t width, uint32_t height, const char *directory, char *name,
 	uint32_t name_size);
+void host_screenshot_finish(void);
 void host_screenshot_name(char *name, uint32_t name_size, int year, int month, int day, int hour, int minute,
 	int second, unsigned collision);
 
@@ -271,6 +291,13 @@ void host_render_stream_call(void (*function)(void *argument), void *argument);
 statistics, for the host's logs (read as they are, racing with their
 writers) */
 const struct xgpu_stream_ring *host_render_stream_ring(void);
+/* (render thread) the display holds the render thread from now (1), or no
+longer (0): a call that waits for the display's pacing (a FIFO swapchain's
+vkAcquireNextImageKHR or vkQueuePresentKHR). That time is no work of the
+thread's (the ring's render_microseconds leave it out), and a guest's wait
+for the render thread or the GPU meanwhile is the display's pacing
+(paced_microseconds: a report's) */
+void host_render_stream_display_blocking(int blocking);
 /* the backend's GPU time on the frames so far, in nanoseconds (a running
 total; at a frame's end, on the render thread): written into the ring for
 the guest (gpu_microseconds: a report's) */

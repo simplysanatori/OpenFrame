@@ -76,7 +76,7 @@ def test_menu_sliders_match_their_rows():
                                                                        "typed_most")),
                                    whole=row.get("whole") == "true",
                                    stops=tuple((stop.get("shown"), stop.get("value")) for stop in row.findall("stop")),
-                                   scale=float(row.get("scale", "1"))))
+                                   scale=float(row.get("scale", "1")), curve=row.get("curve") or ""))
              for row in model.iter("row") if row.get("kind") == "slider"}
     assert found == rows
     for name in ("SLIDER_TRACK_WIDTH", "SLIDER_THUMB_WIDTH"):

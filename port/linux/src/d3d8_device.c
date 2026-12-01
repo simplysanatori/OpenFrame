@@ -28,6 +28,8 @@ Conventions carried over from the Xbox:
 #include "xgpu_shader.h"
 #include "xgpu_backend.h"
 #include "xgpu_hdr.h"
+#include "draw_bounds_state.h"
+#include "xgpu_images.h"
 #include "xgpu_manifest.h"
 #include "xgpu_stream.h"
 #include "frame_pacing.h"
@@ -47,6 +49,7 @@ Conventions carried over from the Xbox:
 #include "world_proxies.h"
 #include "world_rt.h"
 #include "world_sdf.h"
+#include "text_hires.h"
 #include "main/console.h"
 
 #include <SDL3/SDL.h>
@@ -243,6 +246,92 @@ static float supersampling_wanted(void)
 #endif
 }
 
+/* ---------- display.render_scale on a computer
+
+The screen's targets drawn at this fraction of the display's pixels each
+way, 0.25 to 1, which the display blit scales up (on Vulkan sharply:
+xgpu_vulkan.c's present_sharp): a steadier frame rate on a weak graphics
+card, a handheld or a 4K display. The HUD and menus are drawn into the same
+targets, so at it too. 1 (or 0, unset or not a number) draws the display's
+pixels. It multiplies display.supersampling's factor (Settings' RENDER
+RESOLUTION sets one or the other: menu_functions.c). Android and iOS draw
+it in their hosts instead (a smaller swapchain or drawable). Read between
+frames (halo_screen_commit). */
+
+#define RENDER_SCALE_LEAST 0.25f
+
+static float render_scale_wanted(void)
+{
+#ifdef SUPERSAMPLING
+	static unsigned long read_at = (unsigned long)-1;
+	/* (the setting as last read, and what it gives) */
+	static float setting = 1.0f, factor = 1.0f;
+
+	if (read_at != config_changes())
+	{
+		float value = (float)config_real("display.render_scale");
+
+		read_at = config_changes();
+		if (value != setting)
+		{
+			setting = value;
+			factor = !(value > 0.0f) || value >= 1.0f ? 1.0f : value < RENDER_SCALE_LEAST ? RENDER_SCALE_LEAST : value;
+			if (value > 1.0f || (value > 0.0f && value < RENDER_SCALE_LEAST))
+				platform_log("render scale: %g is outside %g to 1, so %g", value, RENDER_SCALE_LEAST, factor);
+			else
+				platform_log("render scale: %g", factor);
+		}
+	}
+	return factor;
+#else
+	return 1.0f;
+#endif
+}
+
+/* ---------- the draws' inputs
+
+The front end's own state, beside the device's render and texture states,
+textures, targets, viewport, shaders and streams, that a draw's pipeline is
+built from (prepare_draw, bind_textures, pipeline_bind): what the game's
+code tells it of the draws (the halo_* and d3d8_* calls below) and keeps
+until it says otherwise. All of it is here, in one place, read from here
+alone, so that a map's preparation's record (the journal: journal_state)
+keeps it whole and plays it back whole: a field added here is recorded
+with the rest, and the journal's form (its words' count) changes with it.
+Nothing that a draw's key is built from may be kept anywhere else:
+tools/harness/tests/test_prepared_journal.py's test_draw_inputs_kept
+fails on a call of the game's that keeps state outside it. Each field is
+32 bits (the journal's words). */
+struct draw_inputs
+{
+	/* display.hdr: the game's renderer's category (-1 outside one), what its
+	code says of the draws (HALO_HDR_KIND_*: halo_hdr_category,
+	halo_hdr_draw_kind), and a window's 3D view drawn (its categories), until
+	it is tone mapped: the draws after are the HUD's and the menus' */
+	int32_t hdr_category, hdr_kind, hdr_view;
+	/* the enhanced dynamic lights: the game's lightmap pass is being drawn
+	(halo_dynamic_lights_environment), and the lights this frame (0 none:
+	drawn as classic) */
+	int32_t lights_environment, lights_count;
+	/* the sky being drawn (halo_gpu_preparation_sky), and a visibility test
+	(an occlusion query) around the draws */
+	uint32_t sky, visibility;
+	/* display.ambient_occlusion "world": the window's span as the game draws
+	it (WORLD_AO_SPAN_*: halo_world_ao_span), whatever the setting */
+	int32_t world_span;
+	/* display.soft_particles: the effect's group drawn can be soft
+	(halo_effect_soft), whatever the setting */
+	uint32_t soft_group;
+	/* the region of its texture each stage samples, as a texture of its own
+	with its border beyond it (d3d8_texture_region: its size and origin, in
+	the texture's coordinates; size 0: the whole texture) */
+	float texture_regions[4][4];
+};
+typedef char draw_inputs_are_words[sizeof(struct draw_inputs) % sizeof(uint32_t) == 0 &&
+	sizeof(float) == sizeof(uint32_t) ? 1 : -1];
+
+static struct draw_inputs inputs;
+
 /* ---------- display.hdr (xgpu_hdr.h)
 
 The frame is drawn in HDR where the backend can (Vulkan and Metal: not the
@@ -261,12 +350,9 @@ static struct
 	display.hdr_ui_nits as last sent to the backend (sent: once at least) */
 	BOOL active, sent;
 	int mode, paper_white_nits, paper_white, ui_nits;
-	/* the game's renderer's category, and what its code says of the draws
-	(halo_hdr_category, halo_hdr_draw_kind) */
-	int category, kind;
-	/* a window's 3D view is drawn (its categories), until it is tone
-	mapped: the draws after are the HUD's and the menus' */
-	BOOL view;
+	/* display.hdr_highlight_boost's level (0 none: XGPU_HDR_BOOST_MOST at
+	most; #1123) */
+	int boost;
 	/* the draws' target is the HDR back buffer (bind_targets) */
 	BOOL target;
 	/* the display's state, last logged; its peak and SDR white, last
@@ -275,11 +361,29 @@ static struct
 	int display_logged;
 	char display_text[160];
 	int display_text_frames;
-} hdr = { FALSE, FALSE, 0, 0, -1, 0, 0, FALSE, FALSE, -1 };
+} hdr = { .paper_white = -1, .target = -1 };
+
+/* ---------- display.output_depth (#1152)
+
+The SDR frame's depth: "8" draws the back buffer in BGRA8, every blend
+rounded to 1/255, which the last pass can only copy (the fog's and the
+dusk's steps stay); "10" draws it in RGBA16, 16-bit unsigned normalized,
+which clamps and blends as BGRA8 does (each value in [0, 1], the same
+pixels) at 65535 levels, then the last pass dithers it to the swapchain's:
+10 bits where the display lists a 10-bit SDR format, else 8. Not half
+floats: those keep what a blend takes past 1 or below 0, and the game reads
+destination alpha back as a blend factor, which only HDR's tags (xgpu_hdr.h)
+keep in range. "auto" is "10" on a computer and "8" on a phone or tablet
+(Android, iOS) or with display.battery_saver on: the frame then costs twice
+the memory and bandwidth (3840x2160: 66 MB a buffer, against 33). Where the
+backend has no RGBA16 target, or in HDR or VR, it is 8. Read between
+frames (halo_screen_commit): the back buffer is made again as it changes. */
+
+static BOOL frame_deep;
 
 static int hdr_back_buffer_format(void)
 {
-	return hdr.active ? XGPU_FORMAT_RGBA16F : XGPU_FORMAT_BGRA8;
+	return hdr.active ? XGPU_FORMAT_RGBA16F : frame_deep ? XGPU_FORMAT_RGBA16 : XGPU_FORMAT_BGRA8;
 }
 
 /* display.hdr's value (XGPU_HDR_*): "auto", "on" ("true"), "off" ("false") */
@@ -300,15 +404,15 @@ void halo_hdr_category(int category)
 {
 	/* (and to the backend, which times the GPU's work by it) */
 	category_send(category);
-	hdr.category = category;
+	inputs.hdr_category = category;
 	/* (the 3D view's categories: past the clear, before the HUD's) */
 	if (category > 0 && category < 26)
-		hdr.view = TRUE;
+		inputs.hdr_view = TRUE;
 }
 
 void halo_hdr_draw_kind(int kind)
 {
-	hdr.kind = kind;
+	inputs.hdr_kind = kind;
 }
 
 /* the game's renderer's category, for the backend's timing
@@ -384,11 +488,6 @@ static struct
 	/* (the pixels a side of the blocks it is found once for: 2, a quarter
 	of the pixels; 1 with debug.world_ao_full_resolution) */
 	float scale;
-	/* the window's span as the game draws it (WORLD_AO_SPAN_*:
-	halo_world_ao_span), whatever the setting and while a map's pipelines
-	are prepared; a record's draw's as it notes it, played back
-	(journal_restore) */
-	int span;
 	/* a map's pipelines are prepared (halo_gpu_prepare until
 	halo_gpu_prepared); the backend told to make the draws' twins too
 	(world_ao_twins) */
@@ -398,8 +497,7 @@ static struct
 	unsigned long rays_owner;
 	/* the draws are a two-sided model shader's cards (halo_world_ao_cards) */
 	BOOL cards;
-} world_ao = { FALSE, FALSE, WORLD_AO_OWNER_NONE, 1.0f, FALSE, FALSE, FALSE, 2.0f, WORLD_AO_SPAN_NONE, FALSE, FALSE, 0,
-	FALSE };
+} world_ao = { FALSE, FALSE, WORLD_AO_OWNER_NONE, 1.0f, FALSE, FALSE, FALSE, 2.0f, FALSE, FALSE, 0, FALSE };
 
 /* the draw takes the world's light where its window is given: one of the
 window's opaque surfaces, not the first-person weapon, not lighting itself
@@ -407,8 +505,8 @@ window's opaque surfaces, not the first-person weapon, not lighting itself
 the setting off and in a map's preparation: manifest_note_basis) */
 static BOOL world_ao_applies(void)
 {
-	return (world_ao.span == WORLD_AO_SPAN_OPEN || world_ao.span == WORLD_AO_SPAN_FOUND) &&
-		!(hdr.kind & HALO_HDR_KIND_SELF_ILLUMINATION);
+	return (inputs.world_span == WORLD_AO_SPAN_OPEN || inputs.world_span == WORLD_AO_SPAN_FOUND) &&
+		!(inputs.hdr_kind & HALO_HDR_KIND_SELF_ILLUMINATION);
 }
 
 /* while a map's pipelines are prepared, the world's light as the window's
@@ -425,7 +523,7 @@ static BOOL world_ao_preparing(void)
 weapon's too), whatever the setting */
 static BOOL world_ao_span_found(void)
 {
-	return world_ao.span == WORLD_AO_SPAN_FOUND || world_ao.span == WORLD_AO_SPAN_FOUND_FIRST_PERSON;
+	return inputs.world_span == WORLD_AO_SPAN_FOUND || inputs.world_span == WORLD_AO_SPAN_FOUND_FIRST_PERSON;
 }
 
 static BOOL world_ao_found(void)
@@ -485,7 +583,7 @@ static void world_ao_fail(void)
 
 void halo_world_ao_span(int span)
 {
-	world_ao.span = span;
+	inputs.world_span = span;
 }
 
 void halo_world_ao_window(float const field[2][4], float const parameters[2][4], float const (*proxies)[3][4],
@@ -623,10 +721,11 @@ static unsigned short hdr_tag(const struct xgpu_pipeline_key *key)
 	draw.blend_destination = key->blend_destination;
 	draw.blend_operation = key->blend_operation;
 	draw.color_mask = key->color_mask;
-	draw.category = hdr.category;
-	draw.interface = !hdr.view;
-	draw.kind = hdr.kind;
+	draw.category = inputs.hdr_category;
+	draw.interface = !inputs.hdr_view;
+	draw.kind = inputs.hdr_kind;
 	draw.mode = hdr.mode;
+	draw.boost = hdr.boost;
 	return xgpu_hdr_classify(&draw);
 }
 
@@ -759,12 +858,13 @@ static void screen_mode_choose(long *width, float scale[2])
 			scale[0] = scale[1] = scale[0] < scale[1] ? scale[0] : scale[1];
 		/* supersampling: display.supersampling's (or "ssaa2x"'s), or
 		display.panini's, its middle's magnification (above), whichever is
-		more, at most as many pixels as the GPU's largest target has (once
-		it is known), which the display blit scales down; not with
-		"original" resolution scaling, which draws the Xbox's 640x480 (and
-		gives no display_width). Each target's pixels are its units times
-		the scale, rounded (render_target_get): 1.5 at 2560x1440 draws
-		3840x2160 */
+		more, times display.render_scale's fraction, at most as many pixels
+		as the GPU's largest target has (once it is known), which the
+		display blit scales down (or, below 1, up); not with "original"
+		resolution scaling, which draws the Xbox's 640x480 (and gives no
+		display_width). Each target's pixels are its units times the scale,
+		rounded (render_target_get): 1.5 at 2560x1440 draws 3840x2160, a
+		render scale of 0.5 at 1920x1080 draws 960x540 */
 		if (xgpu_backend_capabilities.largest_target > 0)
 		{
 			float factor = supersampling_wanted();
@@ -772,12 +872,13 @@ static void screen_mode_choose(long *width, float scale[2])
 
 			if (factor < panini)
 				factor = panini;
+			factor *= render_scale_wanted();
 			screen_supersampling_asked = factor;
 			if (*width * scale[0] * factor > (float)xgpu_backend_capabilities.largest_target)
 				factor = (float)xgpu_backend_capabilities.largest_target / (*width * scale[0]);
 			if (SCREEN_HEIGHT * scale[1] * factor > (float)xgpu_backend_capabilities.largest_target)
 				factor = (float)xgpu_backend_capabilities.largest_target / (SCREEN_HEIGHT * scale[1]);
-			if (factor > 1.0f)
+			if (factor != 1.0f)
 			{
 				scale[0] *= factor;
 				scale[1] *= factor;
@@ -797,6 +898,9 @@ static void screen_mode_log(long width, const float scale[2])
 			screen_supersampling, screen_supersampling_asked, xgpu_backend_capabilities.largest_target);
 	else if (screen_supersampling > 1.0f)
 		platform_log("screen: %ldx%d drawn at %.0fx%.0f, supersampled %.3gx", width, SCREEN_HEIGHT, width * scale[0],
+			SCREEN_HEIGHT * scale[1], screen_supersampling);
+	else if (screen_supersampling < 1.0f)
+		platform_log("screen: %ldx%d drawn at %.0fx%.0f, render scale %.3g", width, SCREEN_HEIGHT, width * scale[0],
 			SCREEN_HEIGHT * scale[1], screen_supersampling);
 	else
 		platform_log("screen: %ldx%d drawn at %.0fx%.0f", width, SCREEN_HEIGHT, width * scale[0],
@@ -1067,8 +1171,9 @@ struct xgpu_render_target
 	in pixels */
 	float scale[2];
 	unsigned long pixel_width, pixel_height;
-	/* a colour target's format: XGPU_FORMAT_BGRA8, or XGPU_FORMAT_RGBA16F
-	the back buffer drawn in HDR (display.hdr) */
+	/* a colour target's format: XGPU_FORMAT_BGRA8, XGPU_FORMAT_RGBA16F
+	the back buffer drawn in HDR (display.hdr), or XGPU_FORMAT_RGBA16 the
+	SDR one with display.output_depth */
 	int format;
 	/* 2: a texture array, a layer for each eye, drawn into with multiview
 	(the VR mode's eye pass); 4 foveated (xgpu_foveated); else 1 */
@@ -1157,10 +1262,6 @@ struct d3d8_device
 	D3DMATRIX transforms[D3DTS_MAX];
 	D3DBaseTexture *textures[D3DTSS_MAXSTAGES];
 	D3DPalette *palettes[D3DTSS_MAXSTAGES];
-	/* the region of its texture each stage samples, as a texture of its own
-	with its border beyond it (d3d8_texture_region: its size and origin, in
-	the texture's coordinates; size 0: the whole texture) */
-	float texture_regions[D3DTSS_MAXSTAGES][4];
 	D3DSHADERCONSTANTMODE shader_constant_mode;
 
 	struct vertex_shader_object *vertex_shader;
@@ -1191,7 +1292,6 @@ struct d3d8_device
 	unsigned long immediate_capacity;
 
 	/* inside a visibility test (D3DDevice_BeginVisibilityTest) */
-	BOOL visibility_test_active;
 	/* the number of the last test ended (0: none; never 0 after) */
 	unsigned long visibility_test_number;
 
@@ -1260,7 +1360,6 @@ static struct
 	struct preparation_key *entries[PREPARATION_BUCKETS];
 	uint32_t hashes[PREPARATION_BUCKETS];
 	unsigned long draws, duplicates;
-	unsigned long sky;
 	unsigned long loaded_bytes, budget;
 	unsigned long preserved;
 	BOOL trace, sample;
@@ -1325,7 +1424,7 @@ static void preparation_draw_complete(void)
 
 void halo_gpu_preparation_sky(int sky)
 {
-	preparation.sky = sky != 0;
+	inputs.sky = sky != 0;
 }
 
 static void preparation_clear(void)
@@ -1384,7 +1483,7 @@ static BOOL preparation_seen(unsigned long pipeline, const struct xgpu_dynamic_s
 	key->pipeline = pipeline;
 	key->dynamic = *dynamic;
 	key->primitive = primitive;
-	key->sky = preparation.sky;
+	key->sky = inputs.sky;
 	if (device.render_target)
 	{
 		key->color_data = device.render_target->Data;
@@ -1890,6 +1989,8 @@ static BOOL target_has_color;
 multisampling, and the colour target is a screen buffer's (in half floats
 with display.hdr): a draw's context (xgpu_manifest_context) */
 static BOOL target_multisampled, target_screen_colour;
+/* ...and the colour target is display.output_depth's RGBA16 */
+static BOOL target_deep;
 
 /* the multisampled pixels of a target drawn into since into its texture */
 static void render_target_resolve(struct xgpu_render_target *target)
@@ -2024,6 +2125,7 @@ static BOOL bind_targets(BOOL *has_depth)
 	*has_depth = depth != NULL;
 	target_has_color = color != NULL;
 	hdr.target = color && color->target.format == XGPU_FORMAT_RGBA16F;
+	target_deep = color && color->target.format == XGPU_FORMAT_RGBA16;
 	target_screen_colour = color && render_target_screen_colour(color);
 	return TRUE;
 }
@@ -2035,6 +2137,7 @@ static void vr_initialize(void);
 #endif
 
 static void hdr_read(void);
+static void output_depth_read(void);
 
 /* the window's context exists: the backend made ready, and what the
 device's settings ask of it */
@@ -2063,6 +2166,11 @@ static void device_backend_ready(void)
 	a frame drawn before the next, a map loaded as the game starts,
 	prepares its pipelines as they are, its targets none yet) */
 	hdr_read();
+	/* (and display.output_depth, which reads display.hdr's: the first
+	frame, the first map's preparation and the first swapchain are then the
+	16-bit frame's, not 8-bit until the next frame's halo_screen_commit, the
+	swapchain made again at 10 bits as the first deep frame is presented) */
+	output_depth_read();
 	/* (the PC menus' files read meanwhile, on a thread of their own, for
 	the first map's load: menu_files.c. Not before: their rows for the
 	renderer that draws display.hdr, and for the VR mode, are kept or left
@@ -2344,6 +2452,117 @@ static void gamma_send(void)
 #endif
 }
 
+/* display.render_scale: the backend told to scale a smaller frame up
+sharply while the render scale draws below the display's pixels, and
+smoothly otherwise ("original" resolution scaling's 640x480 as it always
+was), as it changes */
+static void sharp_upscale_send(void)
+{
+	static int sent = -1;
+	int sharp = screen_supersampling < 1.0f;
+
+	if (!device.gl_ready || sharp == sent)
+		return;
+	xgpu_backend_sharp_upscale(sharp);
+	sent = sharp;
+}
+
+/* display.hdr_sdr_curve: the curve the backend's HDR encoding takes the
+frame's values to light by ("auto": the backend's platform's), as it
+changes */
+static void hdr_sdr_curve_send(void)
+{
+	static int sent = -1;
+	/* (read again as the settings change: config_changes) */
+	static unsigned long read_at = (unsigned long)-1;
+	const char *setting;
+	int curve;
+
+	if (!device.gl_ready || read_at == config_changes())
+		return;
+	read_at = config_changes();
+	setting = config_string("display.hdr_sdr_curve");
+	curve = setting && !strcmp(setting, "srgb") ? XGPU_HDR_SDR_CURVE_SRGB :
+		setting && !strcmp(setting, "2.2") ? XGPU_HDR_SDR_CURVE_GAMMA_2_2 : XGPU_HDR_SDR_CURVE_AUTO;
+	if (curve == sent)
+		return;
+	if (sent >= 0 || curve != XGPU_HDR_SDR_CURVE_AUTO)
+		platform_log("hdr: SDR curve %s", setting ? setting : "auto");
+	xgpu_backend_hdr_sdr_curve(curve);
+	sent = curve;
+}
+
+/* display.hdr_peak_nits (#1122): the display's peak the backend's HDR
+encoding takes (0 the system's; else at least
+XGPU_HDR_PEAK_NITS_LEAST, at most _MOST), as it changes */
+static void hdr_peak_nits_send(void)
+{
+	static int sent = -1;
+	/* (read again as the settings change: config_changes) */
+	static unsigned long read_at = (unsigned long)-1;
+	int nits;
+
+	if (!device.gl_ready || read_at == config_changes())
+		return;
+	read_at = config_changes();
+	nits = (int)config_integer("display.hdr_peak_nits");
+	nits = nits <= 0 ? 0 : nits < XGPU_HDR_PEAK_NITS_LEAST ? XGPU_HDR_PEAK_NITS_LEAST :
+		nits > XGPU_HDR_PEAK_NITS_MOST ? XGPU_HDR_PEAK_NITS_MOST : nits;
+	if (nits == sent)
+		return;
+	if (sent >= 0 || nits)
+		platform_log(nits ? "hdr: display peak set to %d nits" : "hdr: display peak the system's", nits);
+	xgpu_backend_hdr_peak_nits(nits);
+	sent = nits;
+}
+
+/* display.hdr_gamut (#1124): the backend's HDR encoding expands the
+highlights' colours ("expanded") or not ("srgb"), as it changes */
+static void hdr_gamut_send(void)
+{
+	static int sent = -1;
+	/* (read again as the settings change: config_changes) */
+	static unsigned long read_at = (unsigned long)-1;
+	const char *setting;
+	int expanded;
+
+	if (!device.gl_ready || read_at == config_changes())
+		return;
+	read_at = config_changes();
+	setting = config_string("display.hdr_gamut");
+	expanded = setting && !strcmp(setting, "expanded");
+	if (expanded == sent)
+		return;
+	if (sent >= 0 || expanded)
+		platform_log("hdr: gamut %s", expanded ? "expanded" : "srgb");
+	xgpu_backend_hdr_gamut(expanded);
+	sent = expanded;
+}
+
+/* debug.timings: the backend times each pass on the GPU (every
+PASS_TIMES_TIMINGS_FRAMES frames) while it is on, for the performance
+overlay's detailed view, from the frame after it turns on to the one after
+it turns off (the Vulkan backend's; where debug.pass_times times them, it
+keeps to that) */
+#define PASS_TIMES_TIMINGS_FRAMES 10
+
+static void pass_times_send(void)
+{
+	static int sent = -1;
+	/* (read again as the settings change: config_changes) */
+	static unsigned long read_at = (unsigned long)-1;
+	int frames;
+
+	if (!device.gl_ready || read_at == config_changes())
+		return;
+	read_at = config_changes();
+	frames = config_boolean("debug.timings") ? PASS_TIMES_TIMINGS_FRAMES : 0;
+	if (frames == sent)
+		return;
+	xgpu_backend_pass_times(frames);
+	sent = frames;
+}
+
 /* a point in the window, as SDL reports it, in the menus' coordinates: the
 inverse of the letterboxed display blit at presentation, the screen's
 width and the menus' centering (halo_screen_ui_offset); or, not centered,
@@ -2479,6 +2698,10 @@ static void hdr_read(void)
 		ui_nits_read = (int)config_integer("display.hdr_ui_nits");
 		mode_read = config_string("display.hdr_mode") && !strcmp(config_string("display.hdr_mode"), "punchy") ?
 			XGPU_HDR_MODE_PUNCHY : XGPU_HDR_MODE_FAITHFUL;
+		/* (display.hdr_highlight_boost: the draws' tags take it as they are
+		made, #1123) */
+		hdr.boost = (int)config_integer("display.hdr_highlight_boost");
+		hdr.boost = hdr.boost < 0 ? 0 : hdr.boost > XGPU_HDR_BOOST_MOST ? XGPU_HDR_BOOST_MOST : hdr.boost;
 	}
 	setting = setting_read;
 	paper_white = paper_white_read;
@@ -2553,9 +2776,48 @@ static void hdr_read(void)
 	}
 }
 
+int halo_hdr_drawn(void)
+{
+	return hdr.active;
+}
+
 int halo_hdr_display_text(int words, char *text, unsigned int size)
 {
 	return hdr_display_text(words ? XGPU_HDR_DISPLAY_WORDS : XGPU_HDR_DISPLAY_VALUE, text, size);
+}
+
+/* display.output_depth (above, "display.output_depth") */
+static BOOL output_depth_wanted(void)
+{
+	const char *setting = config_string("display.output_depth");
+
+	if (!device.gl_ready || !xgpu_backend_capabilities.deep_sdr || hdr.active)
+		return FALSE;
+#ifdef HALO_VR
+	if (halo_vr_running())
+		return FALSE;
+#endif
+	if (setting && !strcmp(setting, "8"))
+		return FALSE;
+	if (setting && !strcmp(setting, "10"))
+		return TRUE;
+#if defined(HALO_ANDROID) || defined(HALO_IOS)
+	return FALSE;
+#else
+	return !battery_saver_active();
+#endif
+}
+
+static void output_depth_read(void)
+{
+	BOOL deep = output_depth_wanted();
+
+	if (deep == frame_deep)
+		return;
+	platform_log("output depth: %s (display.output_depth \"%s\")", deep ? "16-bit frame, dithered" : "8-bit frame",
+		config_string("display.output_depth") ? config_string("display.output_depth") : "auto");
+	frame_deep = deep;
+	render_targets_evict();
 }
 
 /* config_changes() as halo_screen_commit last took the settings up */
@@ -2585,6 +2847,8 @@ long halo_screen_commit(void)
 	anti_aliasing_read();
 	/* (display.hdr, and the display: the back buffer's format) */
 	hdr_read();
+	/* (display.output_depth: the SDR back buffer's format) */
+	output_depth_read();
 	/* (the settings taken up: a map's preparation made again under them,
 	render_enumerate.c) */
 	screen_settings_taken = config_changes();
@@ -2592,6 +2856,14 @@ long halo_screen_commit(void)
 	picture_position_send();
 	/* (display.gamma) */
 	gamma_send();
+	/* (display.hdr_sdr_curve) */
+	hdr_sdr_curve_send();
+	/* (display.hdr_peak_nits) */
+	hdr_peak_nits_send();
+	/* (display.hdr_gamut) */
+	hdr_gamut_send();
+	/* (debug.timings) */
+	pass_times_send();
 	/* display.shadow_resolution, if it has changed: the maps' entries at
 	the old scale are freed (render_targets_evict), new ones made at the new */
 	if (shadow_scale && shadow_scale_read_at != config_changes())
@@ -2613,7 +2885,11 @@ long halo_screen_commit(void)
 		render_targets_evict();
 	}
 	if (!screen_width)
-		return halo_screen_width();
+	{
+		halo_screen_width();
+		sharp_upscale_send();
+		return screen_width;
+	}
 	screen_mode_choose(&width, scale);
 	if (width != screen_width || scale[0] != screen_scale[0] || scale[1] != screen_scale[1])
 	{
@@ -2630,6 +2906,7 @@ long halo_screen_commit(void)
 		/* (the entries of the old size and scale, which nothing finds now) */
 		render_targets_evict();
 	}
+	sharp_upscale_send();
 	return screen_width;
 }
 
@@ -2732,9 +3009,9 @@ void d3d8_texture_region(unsigned long stage, const float *region)
 	if (stage >= D3DTSS_MAXSTAGES)
 		return;
 	if (region && region[0] > 0.0f && region[1] > 0.0f)
-		memcpy(device.texture_regions[stage], region, sizeof(device.texture_regions[stage]));
+		memcpy(inputs.texture_regions[stage], region, sizeof(inputs.texture_regions[stage]));
 	else
-		memset(device.texture_regions[stage], 0, sizeof(device.texture_regions[stage]));
+		memset(inputs.texture_regions[stage], 0, sizeof(inputs.texture_regions[stage]));
 }
 
 void WINAPI D3DDevice_SetTransform(D3DTRANSFORMSTATETYPE state, CONST D3DMATRIX *matrix)
@@ -2786,9 +3063,9 @@ the test is drawn into and the samples a pixel. */
 
 void WINAPI D3DDevice_BeginVisibilityTest(void)
 {
-	if (!device.gl_ready || device.visibility_test_active)
+	if (!device.gl_ready || inputs.visibility)
 		return;
-	device.visibility_test_active = TRUE;
+	inputs.visibility = TRUE;
 #ifdef HALO_VR
 	vr_gl.visibility_test = vr_gl.pass == HALO_VR_PASS_EYES && !SAMPLE_COUNTING;
 	if (vr_gl.visibility_test)
@@ -2807,9 +3084,9 @@ HRESULT WINAPI D3DDevice_EndVisibilityTest(DWORD index)
 {
 	int views = 1;
 
-	if (!device.gl_ready || !device.visibility_test_active)
+	if (!device.gl_ready || !inputs.visibility)
 		return S_OK;
-	device.visibility_test_active = FALSE;
+	inputs.visibility = FALSE;
 #ifdef HALO_VR
 	vr_gl.visibility_test = FALSE;
 	/* (drawn into both eyes, the test counts each pixel twice) */
@@ -3332,7 +3609,7 @@ static void sampler_describe(int stage, BOOL mipmapped, BOOL hires, BOOL rendere
 	sampler->magnify = sampler_filter(hires ? D3DTEXF_LINEAR : state[D3DTSS_MAGFILTER]);
 	sampler->address[0] = sampler_address(state[D3DTSS_ADDRESSU]);
 	sampler->address[1] = sampler_address(state[D3DTSS_ADDRESSV]);
-	if (device.texture_regions[stage][0] > 0.0f)
+	if (inputs.texture_regions[stage][0] > 0.0f)
 		sampler->address[0] = sampler->address[1] = XGPU_ADDRESS_REGION;
 	sampler->address[2] = sampler_address(state[D3DTSS_ADDRESSW]);
 	sampler->lod_bias = hires ? 0.0f : dword_to_float(state[D3DTSS_MIPMAPLODBIAS]);
@@ -3417,12 +3694,333 @@ the game renders each level as a surface of its own (the water's ripple
 map: the backend copies the levels' targets into a mipmapped texture,
 again only once a level's target has been drawn into since). */
 
+/* ---------- an alpha test that cannot fail
+
+The game draws nearly every model with the alpha test on (alpha greater
+than 0x7f: rasterizer_xbox_models.c), its alpha the base map's, and most
+base maps have no texel that fails it. A pixel shader that may discard
+keeps a tile-based GPU from rejecting hidden pixels by their depth before
+it shades them, and from recording the depth of the ones it draws until
+after: Broadcom's V3D shaded a campaign view a third longer for it. So
+where the draw's alpha is a texture's alone and the least alpha of that
+texture's texels passes the test, the draw's key has no alpha test
+(prepare_draw): what is drawn is the same. Where the backend asks
+(xgpu_backend_capabilities.alpha_test_drop: Vulkan's, on any GPU);
+elsewhere the keys are the game's, as the renderers' manifests have them. A texture's least alpha is
+kept while its texels are unchanged (memory_watch.c). */
+
+#define ALPHA_TEXTURES 1024
+/* how far above the reference a texture's least alpha must be, when it is
+not 255 (a filter's weights of 255s make 255 exactly; of less, a GPU's
+fixed point and its DXT5 alphas may make a little less than the least) */
+#define ALPHA_MARGIN 4
+
+static struct
+{
+	DWORD data, format, size;
+	unsigned long generation;
+	BOOL known;
+	int minimum;
+} alpha_textures[ALPHA_TEXTURES];
+
+/* the least alpha of each stage's texture, -1 not known, of the draw being
+prepared (bind_textures) */
+static int stage_alpha_minimum[D3DTSS_MAXSTAGES];
+
+static int texture_alpha_minimum(const D3DBaseTexture *texture, int stage)
+{
+	struct xgpu_texture_description description;
+	unsigned long address, bytes, generation, slot;
+
+	xgpu_texture_describe(texture->Format, texture->Size, &description);
+	if (description.cube_map || description.depth > 1)
+		return -1;
+	address = (unsigned long)PLATFORM_PHYSICAL_TO_VIRTUAL(texture->Data);
+	/* (a Custom Edition map's texels sampled in another order of channels:
+	the alpha sampled is not the one stored, xbox_textures.c) */
+	if (xgpu_texture_channels(address, stage))
+		return -1;
+	bytes = xgpu_texture_face_size(&description);
+	if (!bytes || !platform_is_contiguous((void *)address) ||
+		bytes > PLATFORM_CONTIGUOUS_SIZE - (address - PLATFORM_CONTIGUOUS_BASE))
+		return -1;
+	/* (the product's high bits: the texels' addresses are multiples of a page) */
+	slot = ((DWORD)((texture->Data ^ texture->Format * 0x85ebca6bu ^ texture->Size * 0xc2b2ae35u) * 0x9e3779b1u) >> 16) %
+		ALPHA_TEXTURES;
+	generation = memory_watch_generation(address, bytes);
+	if (alpha_textures[slot].known && alpha_textures[slot].data == texture->Data &&
+		alpha_textures[slot].format == texture->Format && alpha_textures[slot].size == texture->Size &&
+		alpha_textures[slot].generation == generation)
+		return alpha_textures[slot].minimum;
+	/* (its texels watched from here: a write makes it be read again) */
+	memory_watch_protect(address, bytes);
+	alpha_textures[slot].known = TRUE;
+	alpha_textures[slot].data = texture->Data;
+	alpha_textures[slot].format = texture->Format;
+	alpha_textures[slot].size = texture->Size;
+	alpha_textures[slot].generation = memory_watch_generation(address, bytes);
+	alpha_textures[slot].minimum = xgpu_texture_minimum_alpha(&description, (const unsigned char *)address);
+	return alpha_textures[slot].minimum;
+}
+
+/* whether the draw's alpha test passes every pixel: its alpha (the final
+combiner's G) is a texture stage's alpha as sampled, which no combiner
+stage writes, and the least alpha of the texture's texels
+(stage_alpha_minimum) passes the test */
+static int alpha_test_stage(void)
+{
+	const DWORD *state = D3D__RenderState;
+	DWORD final_abcd = state[D3DRS_PSFINALCOMBINERINPUTSABCD], final_efg = state[D3DRS_PSFINALCOMBINERINPUTSEFG];
+	unsigned long source = (final_efg >> 8) & 0xff, reg = source & 0x0f;
+	int count = (int)(state[D3DRS_PSCOMBINERCOUNT] & 0xff), stage;
+
+	/* (no final combiner: r0's alpha, which the stages make) */
+	if (!final_abcd && !final_efg)
+		return -1;
+	/* (the register's alpha, not its blue, as it is: not inverted) */
+	if ((source & 0xf0) != 0x10 || reg < XGPU_REGISTER_T0 || reg > XGPU_REGISTER_T3)
+		return -1;
+	if (count > 8)
+		count = 8;
+	for (stage = 0; stage < count; stage++)
+	{
+		DWORD alpha = state[D3DRS_PSALPHAOUTPUTS0 + stage], rgb = state[D3DRS_PSRGBOUTPUTS0 + stage];
+
+		if (((alpha >> 4) & 0x0f) == reg || (alpha & 0x0f) == reg || ((alpha >> 8) & 0x0f) == reg)
+			return -1;
+		/* (a colour portion's blue copied to its destination's alpha) */
+		if ((((rgb >> 12) & 0x80) && ((rgb >> 4) & 0x0f) == reg) || (((rgb >> 12) & 0x40) && (rgb & 0x0f) == reg))
+			return -1;
+	}
+	return (int)(reg - XGPU_REGISTER_T0);
+}
+
+/* whether an alpha that is never less than this passes the draw's test */
+static BOOL alpha_minimum_passes(int minimum)
+{
+	const DWORD *state = D3D__RenderState;
+	int reference = (int)(state[D3DRS_ALPHAREF] & 0xff);
+
+	if (minimum < 0)
+		return FALSE;
+	/* (every texel 255: the alpha is 255 exactly) */
+	if (minimum == 255)
+	{
+		switch (state[D3DRS_ALPHAFUNC])
+		{
+		case D3DCMP_GREATER: return reference < 255;
+		case D3DCMP_GREATEREQUAL: return TRUE;
+		case D3DCMP_NOTEQUAL: return reference != 255;
+		case D3DCMP_EQUAL: case D3DCMP_LESSEQUAL: return reference == 255;
+		default: return FALSE;
+		}
+	}
+	switch (state[D3DRS_ALPHAFUNC])
+	{
+	case D3DCMP_GREATER: case D3DCMP_GREATEREQUAL: return minimum - ALPHA_MARGIN > reference;
+	default: return FALSE;
+	}
+}
+
+static BOOL alpha_test_always_passes(void)
+{
+	int stage = alpha_test_stage();
+
+	return stage >= 0 && alpha_minimum_passes(stage_alpha_minimum[stage]);
+}
+
+/* ---------- the model being drawn
+
+The game says what model its draws are of while it draws one
+(halo_model_bounds, from rasterizer_xbox_models.c): its bounding sphere,
+how far its middle is from the camera, whether it is a first-person model
+(drawn about the camera whatever its sphere says). The sphere is the
+object's as the last tick left it; a frame draws the object between two
+ticks, or gliding to where the host has it, so its middle as drawn comes
+too, and what is asked of the bounds is asked about both. The draws between are
+decided by it: whether a cut-out's depth is drawn first (below), whether
+any dynamic light reaches it (dynamic_lights_model_unreached). */
+
+static struct
+{
+	BOOL known, first_person;
+	/* (the middle: the tick's, the frame's) */
+	float centre[2][3], radius, distance;
+} model_bounds;
+
+/* how far from the camera a first-person model reaches at most (world units) */
+#define MODEL_BOUNDS_FIRST_PERSON_REACH 1.5f
+/* how far from its middle a model reaches at most: its sphere's radius (the
+object's tag's, which the game itself takes the object's extent from) and a
+margin, the frame's pose not the tick's the sphere was made about */
+#define MODEL_BOUNDS_REACH(radius) ((radius) * 1.25f + 0.25f)
+
+/* ---------- the draws' bounds
+
+A pass that lights or shadows a part of the level draws whole surfaces of
+it, and leaves most of their pixels as they were: beyond a dynamic light's
+reach, beside a shadow's map (port/linux/game/draw_bounds.c). The game says
+which rectangle of the viewport the pass can change (halo_draw_bounds), and
+the draws until it says otherwise are scissored to it
+(xgpu_backend_capabilities.draw_bounds): the same pixels come out, and
+those left as they were are not shaded and blended to be. Not in VR's eye
+pass, where each eye sees the level from a place of its own, not the
+game's camera's. */
+
+static struct draw_bounds_state draw_bounds;
+
+void halo_draw_bounds(const float *rectangle)
+{
+	draw_bounds_state_set(&draw_bounds, rectangle);
+}
+
+/* a draw's scissor rectangle (the viewport's: left, top, width, height in
+the targets' pixels) brought in to the draws' bounds. The vertex shaders
+draw half a unit of the game's right of and below the game's projection
+(pixel centres at half-integers: xgpu_spirv.c's clip position), which is
+more than a pixel of a target of more than two pixels a unit: the right and
+bottom edges are taken that half unit farther, the left and top not, and
+each edge a pixel farther out than its place rounds to */
+static void draw_bounds_scissor(long scissor[4])
+{
+	long left, top, right, bottom;
+
+	if (!draw_bounds.known || !xgpu_backend_capabilities.draw_bounds || scissor[2] <= 0 || scissor[3] <= 0)
+		return;
+#ifdef HALO_VR
+	if (vr_gl.pass == HALO_VR_PASS_EYES)
+		return;
+#endif
+	left = target_pixel((float)(device.viewport.X + UI_OFFSET) + draw_bounds.rectangle[0], 0) - 1;
+	top = target_pixel((float)device.viewport.Y + draw_bounds.rectangle[1], 1) - 1;
+	right = target_pixel((float)(device.viewport.X + UI_OFFSET) + draw_bounds.rectangle[2] + 0.5f, 0) + 1;
+	bottom = target_pixel((float)device.viewport.Y + draw_bounds.rectangle[3] + 0.5f, 1) + 1;
+	if (left < scissor[0])
+		left = scissor[0];
+	if (top < scissor[1])
+		top = scissor[1];
+	if (right > scissor[0] + scissor[2])
+		right = scissor[0] + scissor[2];
+	if (bottom > scissor[1] + scissor[3])
+		bottom = scissor[1] + scissor[3];
+	/* (none of the bounds in the viewport: one pixel of it, which the draws
+	leave as it was like the rest; an API may refuse an empty rectangle) */
+	if (draw_bounds.rectangle[2] <= draw_bounds.rectangle[0] || draw_bounds.rectangle[3] <= draw_bounds.rectangle[1] ||
+		right <= left || bottom <= top)
+	{
+		left = scissor[0];
+		top = scissor[1];
+		right = left + 1;
+		bottom = top + 1;
+	}
+	scissor[0] = left;
+	scissor[1] = top;
+	scissor[2] = right - left;
+	scissor[3] = bottom - top;
+}
+
+/* ---------- a cut-out's depth first
+
+Where a pixel shader that may discard is not tested by its depth before it
+runs (Broadcom's V3D), every
+pixel of an alpha-tested model is shaded whole, the hidden ones too, and
+the ones it draws hide nothing after them until they are shaded. An opaque
+alpha-tested draw that writes its depth, whose alpha is a texture's alone
+(alpha_test_stage), is drawn twice instead: its depth alone, by a pixel
+shader that samples that texture and tests its alpha and no more; then
+itself with no alpha test, where the depth is equal to what was written:
+the pixels the test passed that nothing nearer hides, each shaded once.
+
+The two are the one draw where its depth test passes an equal depth
+(D3DCMP_LESSEQUAL, the game's: the last of two of its pixels at one depth
+is seen either way) and its stencil is the same for the second as for the
+first (kept, or replaced where the test is passed by a test the replaced
+value passes too): any other draw is drawn as it is. One case is left: a
+pixel the test cuts away that lies at exactly the depth of the pixel seen
+there (two of the draw's triangles crossing, or lying in one plane with
+other texels) is drawn by the second draw. A fight among pines on a
+Raspberry Pi 5 had up to five such pixels in half of its frames: so no
+backend asks for the two draws by itself, only who sets
+HALO_VULKAN_CUTOUT_PREPASS=1 (xgpu_backend_capabilities.cutout_prepass). */
+
+/* The depth's draw costs the model's vertices again and a pass over its
+pixels, so it is made only where it saves more: for a model lit for each
+pixel (the costly shader) that is large in the view, its radius at least
+this much of its distance (model_bounds). Measured on a Raspberry Pi 5:
+from 0.15 to 0.3 a fight among pines keeps all of the gain (its worst
+second 53 frames a second to 65) and the levels' calm views lose under 2%;
+with no least size they lose up to 6%, and past 0.6 the gain is gone. */
+#define CUTOUT_LEAST_SIZE 0.25f
+
+/* the first of the two is being prepared (prepare_draw: lit by nothing) */
+static BOOL cutout_depth_drawing;
+
+/* whether the stencil's test and writes are the same made twice */
+static BOOL cutout_stencil_repeatable(void)
+{
+	const DWORD *state = D3D__RenderState;
+
+	if (!state[D3DRS_STENCILENABLE])
+		return TRUE;
+	if (state[D3DRS_STENCILFAIL] != D3DSTENCILOP_KEEP || state[D3DRS_STENCILZFAIL] != D3DSTENCILOP_KEEP)
+		return FALSE;
+	return state[D3DRS_STENCILPASS] == D3DSTENCILOP_KEEP || (state[D3DRS_STENCILPASS] == D3DSTENCILOP_REPLACE &&
+		(state[D3DRS_STENCILFUNC] == D3DCMP_ALWAYS || state[D3DRS_STENCILFUNC] == D3DCMP_EQUAL));
+}
+
+static BOOL per_pixel_lighting(void);
+
+/* the texture stage of the draw's alpha, where it is drawn so; -1 */
+static int cutout_stage(void)
+{
+	const DWORD *state = D3D__RenderState;
+	D3DBaseTexture *texture;
+	int stage, other;
+
+	if (!xgpu_backend_capabilities.cutout_prepass || !state[D3DRS_ALPHATESTENABLE] || state[D3DRS_ALPHABLENDENABLE] ||
+		!state[D3DRS_ZENABLE] || !state[D3DRS_ZWRITEENABLE] || inputs.visibility || sampled_view ||
+		state[D3DRS_ZFUNC] != D3DCMP_LESSEQUAL ||
+		(state[D3DRS_ALPHAFUNC] != D3DCMP_GREATER && state[D3DRS_ALPHAFUNC] != D3DCMP_GREATEREQUAL) ||
+		!(state[D3DRS_COLORWRITEENABLE] & D3DCOLORWRITEENABLE_ALL) || !cutout_stencil_repeatable())
+		return -1;
+	for (other = 0; other < D3DTSS_MAXSTAGES; other++)
+	{
+		if (D3D__TextureState[other][D3DTSS_ALPHAKILL] == D3DTALPHAKILL_ENABLE)
+			return -1;
+	}
+	stage = alpha_test_stage();
+	if (stage < 0 || stage_texture_mode(stage) != 0x01)
+		return -1;
+	texture = device.textures[stage];
+	if (!texture || !texture->Data || xgpu_render_target_find(texture->Data))
+		return -1;
+	/* (a test that cannot fail is not made at all: prepare_draw) */
+	if (alpha_minimum_passes(texture_alpha_minimum(texture, stage)))
+		return -1;
+	{
+		struct vertex_shader_object *program = current_program();
+
+		if (!program || !program->lighting.lights || program->lighting_failed || !per_pixel_lighting())
+			return -1;
+		/* (a map's preparation draws it both ways whatever its size:
+		draw_indexed_cutout) */
+		if (!preparation.active && (!model_bounds.known || (!model_bounds.first_person &&
+			model_bounds.radius < model_bounds.distance * CUTOUT_LEAST_SIZE)))
+		{
+			return -1;
+		}
+	}
+	return stage;
+}
+
 static void bind_textures(struct nv2a_pixel_shader_key *key, float texture_scale[4][4])
 {
 	struct xgpu_texture_source sources[D3DTSS_MAXSTAGES];
 	int stage;
 
 	memset(sources, 0, sizeof(sources));
+	for (stage = 0; stage < D3DTSS_MAXSTAGES; stage++)
+		stage_alpha_minimum[stage] = -1;
 	if (preparation.active)
 	{
 		memset(&preparation.key, 0, sizeof(preparation.key));
@@ -3532,8 +4130,14 @@ static void bind_textures(struct nv2a_pixel_shader_key *key, float texture_scale
 			}
 		}
 		sampler_describe(stage, description.levels > 1, description.hires, target != NULL, &source->sampler);
-		if (device.texture_regions[stage][0] > 0.0f)
-			memcpy(texture_scale[stage], device.texture_regions[stage], sizeof(texture_scale[stage]));
+		/* (alpha_test_always_passes: the game's own texture, sampled as a 2D
+		texture, never past its edge into a border colour) */
+		if (!target && D3D__RenderState[D3DRS_ALPHATESTENABLE] && mode == 0x01 && kind == XGPU_TEXTURE_KIND_2D &&
+			!description.hires && source->sampler.address[0] < XGPU_ADDRESS_BORDER &&
+			source->sampler.address[1] < XGPU_ADDRESS_BORDER)
+			stage_alpha_minimum[stage] = texture_alpha_minimum(texture, stage);
+		if (inputs.texture_regions[stage][0] > 0.0f)
+			memcpy(texture_scale[stage], inputs.texture_regions[stage], sizeof(texture_scale[stage]));
 		/* (the high-res text's distance fields: text_hires.c) */
 		if (description.hires_msdf)
 		{
@@ -3677,6 +4281,8 @@ static void pipeline_state_describe(BOOL has_depth, struct xgpu_pipeline_key *ke
 	defaults to the viewport, so fragment clipping follows the viewport: this is
 	what keeps a split-screen window's geometry from bleeding across the divider */
 	memcpy(dynamic->scissor, dynamic->viewport, sizeof(dynamic->scissor));
+	/* (but a pass the game bounds, to its bounds in the viewport) */
+	draw_bounds_scissor(dynamic->scissor);
 	dynamic->depth_range[0] = device.viewport.MinZ;
 	dynamic->depth_range[1] = device.viewport.MaxZ;
 
@@ -3884,12 +4490,19 @@ static struct
 	light's radius), brightness, softness against what it meets (world
 	units), its least size (debug.dynamic_lights_look; xgpu_spirv.c) */
 	float look[2][4];
-	/* the lights this frame (0: none: drawn as classic) */
-	int count;
-	/* the game's lightmap pass is being drawn (halo_dynamic_lights_environment) */
-	BOOL environment;
 	BOOL failed;
 	struct xgpu_dynamic_lights_block data;
+	/* the lights that light the structure: each one's middle and its reach
+	(its radius and a margin), the box about them all; -1: not known (all
+	the lightmap pass is lit) */
+	float reach[XGPU_DYNAMIC_LIGHTS_MAXIMUM][4];
+	float reach_box[2][3];
+	int reach_count;
+	/* every light's (the models' only too), as those; and whether the model
+	being drawn is one none of them reaches (halo_model_bounds) */
+	float model_reach[XGPU_DYNAMIC_LIGHTS_MAXIMUM][4];
+	int model_reach_count;
+	BOOL model_unreached;
 	/* the cells' masks, and past them a slice of the clusters' (xgpu.h) */
 	unsigned int mask[XGPU_DYNAMIC_LIGHTS_GRID_Z + 1][XGPU_DYNAMIC_LIGHTS_GRID_Y][XGPU_DYNAMIC_LIGHTS_GRID_X][4];
 	/* the world (halo_dynamic_lights_world, malloc's), and whether the
@@ -3905,6 +4518,11 @@ static struct
 dynamic lights be enhanced (a Pro 2v2 game's: classic for every player,
 whatever their display.dynamic_lights) */
 int network_standard_enhanced_lights_allowed(void);
+
+/* how far a light is taken to reach: its radius, past which the shaders add
+nothing of it (xgpu_spirv.c's dynamic_light_sum), and a margin for the
+arithmetic's rounding */
+#define LIGHT_REACH(radius) ((radius) * 1.01f + 0.01f)
 
 static void dynamic_lights_read_settings(void)
 {
@@ -4008,7 +4626,10 @@ void halo_dynamic_lights_set(const struct halo_dynamic_light *lights, int count,
 	float scales[3];
 	int index, axis;
 
-	dynamic_lights.count = 0;
+	inputs.lights_count = 0;
+	dynamic_lights.reach_count = 0;
+	dynamic_lights.model_reach_count = 0;
+	dynamic_lights.model_unreached = FALSE;
 	halos->count = 0;
 	if (!halo_dynamic_lights_walked())
 		return;
@@ -4047,6 +4668,25 @@ void halo_dynamic_lights_set(const struct halo_dynamic_light *lights, int count,
 
 		if (!(light->radius > 0.0f))
 			continue;
+		memcpy(dynamic_lights.model_reach[dynamic_lights.model_reach_count], light->position, 3 * sizeof(float));
+		dynamic_lights.model_reach[dynamic_lights.model_reach_count++][3] = LIGHT_REACH(light->radius);
+		if (!(light->flags & HALO_DYNAMIC_LIGHT_MODELS_ONLY))
+		{
+			float *reach = dynamic_lights.reach[dynamic_lights.reach_count];
+
+			reach[3] = LIGHT_REACH(light->radius);
+			for (axis = 0; axis < 3; axis++)
+			{
+				float low = light->position[axis] - reach[3], high = light->position[axis] + reach[3];
+
+				reach[axis] = light->position[axis];
+				if (!dynamic_lights.reach_count || low < dynamic_lights.reach_box[0][axis])
+					dynamic_lights.reach_box[0][axis] = low;
+				if (!dynamic_lights.reach_count || high > dynamic_lights.reach_box[1][axis])
+					dynamic_lights.reach_box[1][axis] = high;
+			}
+			dynamic_lights.reach_count++;
+		}
 		dynamic_lights.data.position[index][0] = light->position[0];
 		dynamic_lights.data.position[index][1] = light->position[1];
 		dynamic_lights.data.position[index][2] = light->position[2];
@@ -4098,7 +4738,7 @@ void halo_dynamic_lights_set(const struct halo_dynamic_light *lights, int count,
 	if (!count)
 		return;
 	xgpu_backend_dynamic_lights_upload(&dynamic_lights.data, dynamic_lights.mask);
-	dynamic_lights.count = count;
+	inputs.lights_count = count;
 }
 
 /* the game draws the structure's lightmap pass (rasterizer_xbox_environment.c);
@@ -4107,7 +4747,7 @@ void halo_dynamic_lights_environment(int drawing)
 {
 	struct xgpu_dynamic_lights_halos *halos = &dynamic_lights.halos;
 
-	dynamic_lights.environment = drawing != 0;
+	inputs.lights_environment = drawing != 0;
 	if (drawing)
 	{
 		memcpy(halos->projection[0], device.constants[0], 4 * sizeof(halos->projection[0]));
@@ -4123,13 +4763,77 @@ backends read them from) */
 typedef char dynamic_lights_own_lights_register[XGPU_MODEL_LIGHT_REGISTER(XGPU_MODEL_LIGHT_OWN_LIGHTS) ==
 	XGPU_VERTEX_CONSTANT_BIAS + HALO_DYNAMIC_LIGHTS_OWN_LIGHTS_REGISTER ? 1 : -1];
 
+/* whether the draws are parted by the lights' reach at all: where the
+backend has the lights' draws kept to what they can change
+(xgpu_backend_capabilities.draw_bounds); not a map's preparation's
+(render_enumerate.c), whose draws make the pipelines of the lit shaders
+whatever its one light reaches, nor a recorded one's */
+static BOOL dynamic_lights_active(void);
+
+static BOOL lights_reach_parted(void)
+{
+	return xgpu_backend_capabilities.draw_bounds && !preparation.active && !journal_recording && dynamic_lights_active();
+}
+
+/* the lightmap pass's triangles being drawn are ones no light reaches
+(lights_reach_split): drawn as with no light, the same pixels (the lights'
+sum is nothing there), by the shader without their loop */
+static BOOL lights_unreached_drawing;
+
+/* whether no light of the frame's reaches the model being drawn
+(halo_model_bounds: its sphere, grown by MODEL_BOUNDS_REACH, about its
+middle as the tick left it and as the frame draws it, both; a first-person
+model's, the weapon and the arms, about the camera). Such a model is drawn
+as with no light, the same pixels, by the shader without the lights' loop;
+the game gives it no point lights then (rasterizer_xbox_models.c) */
+static BOOL dynamic_lights_model_unreached(void)
+{
+	float radius = model_bounds.first_person ? MODEL_BOUNDS_FIRST_PERSON_REACH : MODEL_BOUNDS_REACH(model_bounds.radius);
+	int light, centre;
+
+	if (!model_bounds.known || dynamic_lights.model_reach_count < 0 || !lights_reach_parted())
+		return FALSE;
+	for (light = 0; light < dynamic_lights.model_reach_count; light++)
+	{
+		const float *reach = dynamic_lights.model_reach[light];
+		float both = reach[3] + radius;
+
+		for (centre = 0; centre < 2; centre++)
+		{
+			const float *middle = model_bounds.first_person ? dynamic_lights.data.grid[0] : model_bounds.centre[centre];
+			float x = reach[0] - middle[0], y = reach[1] - middle[1], z = reach[2] - middle[2];
+
+			if (!(x * x + y * y + z * z > both * both))
+				return FALSE;
+		}
+	}
+	return TRUE;
+}
+
+int halo_model_bounds(const float centre[3], const float drawn[3], float radius, float distance, int first_person)
+{
+	/* (a caller with no sphere of its model gives no radius: a flag's cloth,
+	the sky; a first-person model's is not needed) */
+	model_bounds.known = centre && drawn && (first_person || radius > 0.0f) && distance >= 0.0f;
+	dynamic_lights.model_unreached = FALSE;
+	if (!model_bounds.known)
+		return 0;
+	memcpy(model_bounds.centre[0], centre, sizeof(model_bounds.centre[0]));
+	memcpy(model_bounds.centre[1], drawn, sizeof(model_bounds.centre[1]));
+	model_bounds.radius = radius;
+	model_bounds.distance = distance;
+	model_bounds.first_person = first_person != 0;
+	dynamic_lights.model_unreached = dynamic_lights_model_unreached();
+	return dynamic_lights.model_unreached;
+}
+
 /* the frame's draws are lit by the enhanced dynamic lights */
 static BOOL dynamic_lights_active(void)
 {
 	/* (the setting as it is now: a map's preparation played back from its
 	record before anything else read it) */
 	dynamic_lights_read_settings();
-	return dynamic_lights.count > 0 && dynamic_lights.enhanced;
+	return inputs.lights_count > 0 && dynamic_lights.enhanced;
 }
 
 /* the glows of the frame's bolts' lights, into the 3D view, after its
@@ -4180,6 +4884,47 @@ static BOOL per_pixel_lighting(void)
 		enabled = config_boolean("display.per_pixel_lighting") != 0;
 	}
 	return enabled || halo_dynamic_lights_enhanced();
+}
+
+/* display.soft_particles (#1116): on a flat screen, an effect shader's group
+the game says can be (halo_effect_soft: rasterizer_xbox_transparent_geometry.c,
+the groups the VR mode's eyes draw soft) is drawn soft against the scene's
+depth, as the VR mode's eyes draw it: the pixel key's vr_effect at
+XGPU_SPIRV_EFFECT_SOFT (1) in a draw of no views (the backend samples the
+depth target the draw tests against, in a pass that writes none of it: no
+copy). Only where the backend draws it (xgpu_backend_capabilities.soft_effects);
+off, the key is as it was. Read again as the front end takes a change up
+between frames. */
+static struct
+{
+	BOOL read;
+	unsigned long read_at;
+	BOOL enabled;
+} soft_effects;
+
+void halo_effect_soft(int soft)
+{
+	inputs.soft_group = soft != 0;
+}
+
+int halo_soft_effects_drawn(void)
+{
+	return xgpu_backend_capabilities.soft_effects != 0;
+}
+
+/* the pixel key's vr_effect for a draw of these views (XGPU_MULTIVIEW_*)
+on a flat screen: 1 soft, 0 none */
+static unsigned char soft_effect_key(int multiview)
+{
+	if (!inputs.soft_group || multiview != XGPU_MULTIVIEW_NONE || !xgpu_backend_capabilities.soft_effects)
+		return 0;
+	if (!soft_effects.read || soft_effects.read_at != halo_gpu_settings_taken())
+	{
+		soft_effects.read = TRUE;
+		soft_effects.read_at = halo_gpu_settings_taken();
+		soft_effects.enabled = config_boolean("display.soft_particles") != 0;
+	}
+	return soft_effects.enabled ? 1 : 0;
 }
 
 /* the combiner portions whose results nothing after reads cleared (what
@@ -4403,22 +5148,32 @@ static void pipeline_derived(const struct xgpu_draw_derived *derived, struct xgp
 /* a draw as no setting changes it (key: before xgpu_draw_derive) to the
 manifest's recording, with what the settings derive it from, whatever they
 are now (xgpu_manifest_context) */
-static void manifest_note_basis(const struct vertex_shader_object *program, const struct xgpu_pipeline_key *key)
+static void manifest_note_basis(const struct vertex_shader_object *program, const struct xgpu_pipeline_key *drawn,
+	unsigned long alpha_test, BOOL alpha_passes, BOOL soft)
 {
 	struct xgpu_manifest_context context;
+	struct xgpu_pipeline_key basis = *drawn;
+	const struct xgpu_pipeline_key *key = &basis;
 
 	memset(&context, 0, sizeof(context));
+	/* (as no setting changes it: its alpha test kept, the effect not soft,
+	with what decides them: xgpu_manifest_derive) */
+	basis.pixel.alpha_test_function = alpha_test;
+	context.alpha_passes = alpha_passes ? 1 : 0;
+	if (soft)
+		basis.pixel.vr_effect = 0;
+	context.soft = soft ? 1 : 0;
 	context.lights = (uint8_t)program->lighting.lights;
 	context.world_found = program->lighting.world_found ? 1 : 0;
 	context.multisampled = target_multisampled ? 1 : 0;
 	context.screen_colour = target_screen_colour ? 1 : 0;
 	/* (the lights given to the front end whatever the setting where the
 	map's preparation is recorded: halo_dynamic_lights_walked) */
-	context.lights_present = dynamic_lights.count > 0;
-	context.environment = dynamic_lights.environment ? 1 : 0;
-	context.hdr_category = (uint8_t)hdr.category;
-	context.hdr_view = hdr.view ? 1 : 0;
-	context.hdr_kind = (uint16_t)hdr.kind;
+	context.lights_present = inputs.lights_count > 0 && !lights_unreached_drawing && !dynamic_lights.model_unreached;
+	context.environment = inputs.lights_environment ? 1 : 0;
+	context.hdr_category = (uint8_t)inputs.hdr_category;
+	context.hdr_view = inputs.hdr_view ? 1 : 0;
+	context.hdr_kind = (uint16_t)inputs.hdr_kind;
 	/* (display.ambient_occlusion "world"'s, as with it on: its window's
 	span as the game draws it, whatever the setting, as the journal notes
 	it) */
@@ -4526,6 +5281,9 @@ static BOOL prepare_draw(BOOL immediate, unsigned long primitive)
 	struct xgpu_draw_facts facts;
 	float texture_scale[4][4];
 	BOOL has_depth = FALSE, ready;
+	/* (the draw as no setting changes it: manifest_note_basis) */
+	unsigned long alpha_test_kept;
+	BOOL alpha_passes, soft_basis;
 	int stage;
 	double traced;
 
@@ -4581,16 +5339,29 @@ static BOOL prepare_draw(BOOL immediate, unsigned long primitive)
 		D3D__RenderState[D3DRS_DESTBLEND] == D3DBLEND_SRCALPHA;
 	key.point_threshold = key.point_threshold && key.coverage_alpha;
 	key.alpha_test_function = D3D__RenderState[D3DRS_ALPHATESTENABLE] ? D3D__RenderState[D3DRS_ALPHAFUNC] : 0;
+	/* (a test no pixel of the draw fails is not made: above, "an alpha test
+	that cannot fail"; the manifest's recording notes it whatever the backend
+	does: manifest_note_basis) */
+	alpha_test_kept = key.alpha_test_function;
+	alpha_passes = key.alpha_test_function && !key.coverage_alpha && alpha_test_always_passes();
+	if (alpha_passes && xgpu_backend_capabilities.alpha_test_drop)
+	{
+		key.alpha_test_function = 0;
+	}
 	key.fog_enable = D3D__RenderState[D3DRS_FOGENABLE] != 0;
 	key.source_blend = source_blend_in_shader();
 	key.fog_table_mode = (unsigned char)D3D__RenderState[D3DRS_FOGTABLEMODE];
-	key.count_samples = device.visibility_test_active && SAMPLE_COUNTING;
+	key.count_samples = inputs.visibility && SAMPLE_COUNTING;
 #ifdef HALO_VR
 	key.multiview = vr_gl.multiview ? XGPU_MULTIVIEW_EYES : vr_gl.left_eye ? XGPU_MULTIVIEW_LEFT_EYE :
 		vr_gl.right_eye ? XGPU_MULTIVIEW_RIGHT_EYE : XGPU_MULTIVIEW_NONE;
 	/* (the VR mode's effects, drawn into both eyes: halo_vr_effect_depth) */
 	key.vr_effect = key.multiview == XGPU_MULTIVIEW_EYES ? (unsigned char)vr_gl.effect_depth : 0;
 #endif
+	/* (display.soft_particles: an effect on a flat screen, soft) */
+	soft_basis = !key.vr_effect && inputs.soft_group && key.multiview == XGPU_MULTIVIEW_NONE;
+	if (!key.vr_effect)
+		key.vr_effect = soft_effect_key(key.multiview);
 	/* the pipeline: the shaders, the fixed-function state, the targets */
 	memset(&pipeline_key, 0, sizeof(pipeline_key));
 	memset(&dynamic, 0, sizeof(dynamic));
@@ -4606,7 +5377,7 @@ static BOOL prepare_draw(BOOL immediate, unsigned long primitive)
 	/* the draw as no setting changes it, recorded with what the settings
 	make of it from (debug.render_manifest) */
 	if (xgpu_manifest_recording())
-		manifest_note_basis(program, &pipeline_key);
+		manifest_note_basis(program, &pipeline_key, alpha_test_kept, alpha_passes, soft_basis);
 	/* ...and what the settings make of it as they are now: its targets'
 	samples and format, its alpha test (a sample mask, where the backend
 	has one), its tag (display.hdr: from its blend), and its lighting
@@ -4633,10 +5404,13 @@ static BOOL prepare_draw(BOOL immediate, unsigned long primitive)
 	facts.split_failed = program->split_failed;
 	facts.samples = target_samples;
 	facts.hdr_target = hdr.target;
+	facts.deep_target = target_deep;
 	facts.hdr = hdr_tag(&pipeline_key);
-	facts.per_pixel = per_pixel_lighting();
-	facts.lights_active = dynamic_lights_active();
-	facts.environment = dynamic_lights.environment;
+	/* (a cut-out's depth: no light) */
+	facts.per_pixel = !cutout_depth_drawing && per_pixel_lighting();
+	facts.lights_active = !cutout_depth_drawing && !lights_unreached_drawing && !dynamic_lights.model_unreached &&
+		dynamic_lights_active();
+	facts.environment = inputs.lights_environment;
 	facts.sample_mask = xgpu_backend_capabilities.sample_mask;
 	/* (display.ambient_occlusion "world": its light, where its window is
 	given and the draw takes it: world_ao_key) */
@@ -5363,7 +6137,195 @@ void WINAPI D3DDevice_DrawVertices(D3DPRIMITIVETYPE primitive_type, UINT start_v
 	preparation_draw_complete();
 }
 
+static void draw_indexed_vertices(D3DPRIMITIVETYPE primitive_type, UINT vertex_count, CONST WORD *index_data);
+
+static void draw_indexed_cutout(D3DPRIMITIVETYPE primitive_type, UINT vertex_count, CONST WORD *index_data);
+
+/* ---------- the lightmap pass's triangles the dynamic lights reach
+
+The shader that adds the enhanced dynamic lights costs each pixel its loop's
+set-up whether a light is near or not (on a tile-based GPU of few registers
+it also runs fewer pixels at once). The lightmap pass's draws are whole
+materials, a valley's ground in one: its triangles are drawn in two parts,
+those in some light's reach with that shader, the rest as with no light.
+The pixels are the same: past a light's radius the shader adds nothing.
+(The unreached part is drawn first: where two triangles of one material
+lie in one plane, which of them is seen may change.) */
+
+/* the triangles of a list apart: FALSE if they cannot be told apart (all
+are drawn lit) */
+static BOOL lights_reach_split(const WORD *index_data, unsigned long count, WORD **reached, unsigned long *reached_count,
+	WORD **unreached, unsigned long *unreached_count)
+{
+	static WORD *buffer;
+	static unsigned long capacity;
+	struct vertex_shader_object *declaration = device.vertex_shader;
+	const struct xgpu_vertex_element *position = NULL;
+	const unsigned char *vertices;
+	unsigned long stride, index, lit = 0, unlit = 0;
+
+	if (!declaration)
+		return FALSE;
+	for (index = 0; index < declaration->element_count; index++)
+	{
+		if (declaration->elements[index].reg == 0)
+			position = &declaration->elements[index];
+	}
+	if (!position || position->format != XGPU_VERTEX_FLOAT3 || !device.streams[position->stream].data ||
+		!device.streams[position->stream].stride)
+	{
+		return FALSE;
+	}
+	if (count * 2 > capacity)
+	{
+		WORD *grown = realloc(buffer, count * 2 * sizeof(WORD));
+
+		if (!grown)
+			return FALSE;
+		buffer = grown;
+		capacity = count * 2;
+	}
+	stride = device.streams[position->stream].stride;
+	vertices = (const unsigned char *)PLATFORM_PHYSICAL_TO_VIRTUAL(device.streams[position->stream].data) +
+		device.base_vertex_index * stride + position->offset;
+	*reached = buffer;
+	*unreached = buffer + count;
+	for (index = 0; index + 3 <= count; index += 3)
+	{
+		float low[3], high[3];
+		BOOL touched = TRUE;
+		int corner, axis, light;
+
+		for (corner = 0; corner < 3; corner++)
+		{
+			float point[3];
+
+			memcpy(point, vertices + index_data[index + corner] * stride, sizeof(point));
+			for (axis = 0; axis < 3; axis++)
+			{
+				if (!corner || point[axis] < low[axis])
+					low[axis] = point[axis];
+				if (!corner || point[axis] > high[axis])
+					high[axis] = point[axis];
+			}
+		}
+		for (axis = 0; axis < 3; axis++)
+		{
+			if (high[axis] < dynamic_lights.reach_box[0][axis] || low[axis] > dynamic_lights.reach_box[1][axis])
+				touched = FALSE;
+		}
+		if (touched)
+		{
+			touched = FALSE;
+			for (light = 0; light < dynamic_lights.reach_count && !touched; light++)
+			{
+				const float *reach = dynamic_lights.reach[light];
+				float distance = 0.0f;
+
+				for (axis = 0; axis < 3; axis++)
+				{
+					float away = reach[axis] < low[axis] ? low[axis] - reach[axis] :
+						reach[axis] > high[axis] ? reach[axis] - high[axis] : 0.0f;
+
+					distance += away * away;
+				}
+				touched = !(distance > reach[3] * reach[3]);
+			}
+		}
+		if (touched)
+		{
+			memcpy(*reached + lit, index_data + index, 3 * sizeof(WORD));
+			lit += 3;
+		}
+		else
+		{
+			memcpy(*unreached + unlit, index_data + index, 3 * sizeof(WORD));
+			unlit += 3;
+		}
+	}
+	*reached_count = lit;
+	*unreached_count = unlit;
+	return TRUE;
+}
+
 void WINAPI D3DDevice_DrawIndexedVertices(D3DPRIMITIVETYPE primitive_type, UINT vertex_count, CONST WORD *index_data)
+{
+	WORD *reached, *unreached;
+	unsigned long reached_count, unreached_count;
+
+	if (!inputs.lights_environment || !vertex_count || !index_data || dynamic_lights.reach_count < 0 ||
+		!lights_reach_parted())
+	{
+		draw_indexed_cutout(primitive_type, vertex_count, index_data);
+		return;
+	}
+	if (!dynamic_lights.reach_count)
+	{
+		lights_unreached_drawing = TRUE;
+		draw_indexed_cutout(primitive_type, vertex_count, index_data);
+		lights_unreached_drawing = FALSE;
+		return;
+	}
+	if (primitive_type != D3DPT_TRIANGLELIST ||
+		!lights_reach_split(index_data, vertex_count, &reached, &reached_count, &unreached, &unreached_count) ||
+		!unreached_count)
+	{
+		draw_indexed_cutout(primitive_type, vertex_count, index_data);
+		return;
+	}
+	lights_unreached_drawing = TRUE;
+	draw_indexed_cutout(primitive_type, reached_count ? (UINT)unreached_count : vertex_count,
+		reached_count ? unreached : index_data);
+	lights_unreached_drawing = FALSE;
+	if (reached_count)
+		draw_indexed_cutout(primitive_type, (UINT)reached_count, reached);
+}
+
+static void draw_indexed_cutout(D3DPRIMITIVETYPE primitive_type, UINT vertex_count, CONST WORD *index_data)
+{
+	/* (the render states the depth's draw and the colour's change) */
+	static const int changed[] = { D3DRS_COLORWRITEENABLE, D3DRS_FOGENABLE, D3DRS_PSTEXTUREMODES, D3DRS_PSCOMBINERCOUNT,
+		D3DRS_PSRGBINPUTS0, D3DRS_PSALPHAINPUTS0, D3DRS_PSRGBOUTPUTS0, D3DRS_PSALPHAOUTPUTS0,
+		D3DRS_PSFINALCOMBINERINPUTSABCD, D3DRS_PSFINALCOMBINERINPUTSEFG, D3DRS_ALPHATESTENABLE, D3DRS_ZFUNC };
+	DWORD *state = D3D__RenderState, kept[sizeof(changed) / sizeof(changed[0])];
+	int stage = vertex_count && index_data ? cutout_stage() : -1, index;
+
+	if (stage < 0)
+	{
+		draw_indexed_vertices(primitive_type, vertex_count, index_data);
+		return;
+	}
+	/* (a map's preparation: as one draw too, a model's small in the view, so
+	that neither way's pipelines are first made in play) */
+	if (preparation.active)
+		draw_indexed_vertices(primitive_type, vertex_count, index_data);
+	for (index = 0; index < (int)(sizeof(changed) / sizeof(changed[0])); index++)
+		kept[index] = state[changed[index]];
+	/* its depth (and stencil): the texture's alpha, tested */
+	state[D3DRS_COLORWRITEENABLE] = 0;
+	state[D3DRS_FOGENABLE] = FALSE;
+	state[D3DRS_PSTEXTUREMODES] &= 0x1fUL << (5 * stage);
+	state[D3DRS_PSCOMBINERCOUNT] = 1;
+	state[D3DRS_PSRGBINPUTS0] = state[D3DRS_PSALPHAINPUTS0] = 0;
+	state[D3DRS_PSRGBOUTPUTS0] = state[D3DRS_PSALPHAOUTPUTS0] = 0;
+	state[D3DRS_PSFINALCOMBINERINPUTSABCD] = 0;
+	state[D3DRS_PSFINALCOMBINERINPUTSEFG] &= 0x0000ff00UL;
+	cutout_depth_drawing = TRUE;
+	draw_indexed_vertices(primitive_type, vertex_count, index_data);
+	cutout_depth_drawing = FALSE;
+	for (index = 0; index < (int)(sizeof(changed) / sizeof(changed[0])); index++)
+		state[changed[index]] = kept[index];
+	/* its colour, where the depth is its own (written again, the same: a
+	tile-based GPU's early test learns a depth from the draws that write
+	it without a discard, and rejects by it what is drawn behind after) */
+	state[D3DRS_ALPHATESTENABLE] = FALSE;
+	state[D3DRS_ZFUNC] = D3DCMP_EQUAL;
+	draw_indexed_vertices(primitive_type, vertex_count, index_data);
+	for (index = 0; index < (int)(sizeof(changed) / sizeof(changed[0])); index++)
+		state[changed[index]] = kept[index];
+}
+
+static void draw_indexed_vertices(D3DPRIMITIVETYPE primitive_type, UINT vertex_count, CONST WORD *index_data)
 {
 	unsigned long minimum, maximum, count, generation = 0, index_offset = 0;
 	WORD *indices = NULL;
@@ -5538,6 +6500,9 @@ void WINAPI D3DDevice_SetVertexDataColor(INT reg, D3DCOLOR color)
 
 /* ---------- clearing */
 
+/* the clear being made is d3d8_clear_viewport_alone's */
+static BOOL clear_alone;
+
 void WINAPI D3DDevice_Clear(DWORD count, CONST D3DRECT *rectangles, DWORD flags, D3DCOLOR color, float z, DWORD stencil)
 {
 	float rgba[4];
@@ -5585,7 +6550,7 @@ void WINAPI D3DDevice_Clear(DWORD count, CONST D3DRECT *rectangles, DWORD flags,
 		rectangle[0][1] = target_pixel((float)device.viewport.Y, 1);
 		rectangle[0][2] = target_pixel((float)(device.viewport.X + device.viewport.Width), 0) - rectangle[0][0];
 		rectangle[0][3] = target_pixel((float)(device.viewport.Y + device.viewport.Height), 1) - rectangle[0][1];
-		xgpu_backend_clear(clear, rgba, z, stencil, (const long (*)[4])rectangle, 1);
+		xgpu_backend_clear(clear | (clear_alone ? XGPU_CLEAR_ALONE : 0), rgba, z, stencil, (const long (*)[4])rectangle, 1);
 		return;
 	}
 	{
@@ -5615,6 +6580,25 @@ void WINAPI D3DDevice_Clear(DWORD count, CONST D3DRECT *rectangles, DWORD flags,
 		xgpu_backend_clear(clear, rgba, z, stencil, (const long (*)[4])cleared, cleared_count);
 		free(cleared);
 	}
+}
+
+/* whether a target drawn in part is better cleared in part
+(d3d8_clear_viewport_alone): where a pass costs by the area it covers, a
+tile-based GPU's */
+int d3d8_clears_alone(void)
+{
+	return device.gl_ready && xgpu_backend_capabilities.clear_alone;
+}
+
+/* the viewport's rectangle of the colour target cleared, as
+IDirect3DDevice8_Clear clears it with no rectangles; and what the target
+holds outside it is of no use from now on (XGPU_CLEAR_ALONE): the caller
+draws, and clears, each part of the target before it is sampled */
+void d3d8_clear_viewport_alone(D3DCOLOR color)
+{
+	clear_alone = TRUE;
+	D3DDevice_Clear(0, NULL, D3DCLEAR_TARGET, color, 1.0f, 0);
+	clear_alone = FALSE;
 }
 
 /* ---------- the anti-aliasing passes */
@@ -5774,7 +6758,7 @@ a view of the world's drawn among them (the menus' Spartan's own view:
 port/linux/game/menu_spartan.c), whose models' draws were the 3D view's */
 void halo_hdr_interface(void)
 {
-	hdr.view = FALSE;
+	inputs.hdr_view = FALSE;
 }
 
 /* display.hdr's tone map of a window's 3D view (source/render/render.c),
@@ -5791,7 +6775,7 @@ void halo_screen_tone_map(short x0, short y0, short x1, short y1)
 
 		journal_operation(JOURNAL_TONE_MAP, arguments, sizeof(arguments));
 	}
-	hdr.view = FALSE;
+	inputs.hdr_view = FALSE;
 	if (!device.gl_ready || !hdr.active)
 		return;
 	target = render_target_get(&device.back_buffer);
@@ -6534,11 +7518,16 @@ void WINAPI D3DDevice_Present(CONST RECT *source_rectangle, CONST RECT *destinat
 	}
 	device.frame++;
 	stats.presents++;
+	/* (a light's or a shadow's pass that never said its draws are done
+	clips nothing of the next frame: draw_bounds_state.h) */
+	draw_bounds_state_frame_end(&draw_bounds);
 	report_frame_presented();
 	/* (display.hdr: a frame begins with no 3D view drawn) */
-	hdr.view = FALSE;
-	hdr.category = -1;
-	hdr.kind = 0;
+	inputs.hdr_view = FALSE;
+	inputs.hdr_category = -1;
+	inputs.hdr_kind = 0;
+	/* (display.soft_particles: a group cut short leaves the next frame hard) */
+	inputs.soft_group = FALSE;
 	if (debug_settings.statistics && device.frame % 60 == 0)
 	{
 		platform_log("frame %lu: %lu draws, %lu immediate, %lu clears, %lu target changes; skipped %lu no program, %lu no target, %lu link; "
@@ -6630,15 +7619,23 @@ enum
 	_journal_object_bitmap,
 	/* (value: its number, d3d8_resource_created) */
 	_journal_object_created,
-	/* (value: 0 the back buffer, 1 its depth buffer) */
+	/* (value: 0 the back buffer, 1 its depth buffer, 2 the high-res text's
+	atlas's placeholder: text_hires_atlas_object) */
 	_journal_object_device,
 	/* (value: its address, in the contiguous memory) */
 	_journal_object_memory,
 	/* (value: the device's target, as _device's, whose memory it is: a
 	texture or surface the game made over it, in memory of its own; its
-	words, format and size) */
+	words, format and size; and JOURNAL_VIEW_SCREEN where it was the
+	screen's size) */
 	_journal_object_view,
 };
+
+/* a view the screen's size as it was recorded (its game units: the screen's
+width, halo_screen_width, and SCREEN_HEIGHT), played back at the screen's
+size now: a screen's target (render_target_get), whatever the shape of the
+display either was on, as the game's own over that memory is in play */
+#define JOURNAL_VIEW_SCREEN 0x100u
 
 struct journal_object
 {
@@ -6655,9 +7652,14 @@ struct journal_state
 	struct journal_object textures[D3DTSS_MAXSTAGES], palettes[D3DTSS_MAXSTAGES], render_target, depth_stencil;
 	uint32_t viewport[6];
 	uint32_t vertex_shader, program, program_address, shader_constant_mode;
-	uint32_t streams[16][2];
-	uint32_t hdr_category, hdr_kind, hdr_view;
-	uint32_t lights_environment, lights_count, halos_count, sky, visibility, world_span;
+	/* each vertex stream: its memory by name and offset, or its address
+	where no geometry by name holds it (journal_stream_keep), and its
+	stride */
+	uint32_t streams[16][3];
+	/* the front end's own inputs to the draw's pipeline, whole (draw_inputs:
+	a field added there is journaled with it), and the glows' count */
+	struct draw_inputs inputs;
+	uint32_t halos_count;
 	uint32_t render_state[D3DRS_MAX];
 	uint32_t texture_state[D3DTSS_MAXSTAGES][D3DTSS_MAX];
 };
@@ -6683,6 +7685,147 @@ static struct
 	const struct halo_gpu_journal_bitmaps *bitmaps;
 	unsigned char pages[MIRROR_PAGE_SLOTS / 8];
 } journal;
+
+/* ---------- geometry by name (#1169)
+
+A vertex buffer's memory is kept by a record as the geometry that holds it,
+named (d3d8_geometry_named: a Custom Edition map's models' and structure's,
+a mod's model's, all made with XPhysicalAlloc top-down, where what else is
+loaded decides the address), and its offset in it, found again by that
+name as the record plays (journal_stream_place), wherever the geometry is
+now; else (the stock maps' own, at the places their caches load to) by its
+address. Either way a draw played back reads only memory that is there and
+readable now (journal_streams_usable: platform_contiguous_readable): one
+that is not is skipped and counted unknown, the record then passed over and
+the map walked, never a read of a page let go. */
+
+#define GEOMETRY_NAMES 256
+
+static struct
+{
+	uint32_t name;
+	unsigned long base, size;
+} geometry_names[GEOMETRY_NAMES];
+
+/* the streams of the entry played whose geometry was not found by its name
+(journal_restore), a bit each */
+static uint32_t journal_lost_streams;
+
+static uint32_t geometry_name_hash(const char *name)
+{
+	uint32_t hash = 2166136261u;
+
+	while (*name)
+		hash = (hash ^ (unsigned char)*name++) * 16777619u;
+	return hash ? hash : 1;
+}
+
+void d3d8_geometry_named(const void *base, unsigned long size, const char *name)
+{
+	uint32_t hash;
+	int index, free_slot = -1;
+
+	if (!base || !size || !name)
+		return;
+	hash = geometry_name_hash(name);
+	for (index = 0; index < GEOMETRY_NAMES; index++)
+	{
+		if (geometry_names[index].base == (unsigned long)base || geometry_names[index].name == hash)
+		{
+			free_slot = index;
+			break;
+		}
+		if (free_slot < 0 && !geometry_names[index].name)
+			free_slot = index;
+	}
+	if (free_slot < 0)
+		return;
+	geometry_names[free_slot].name = hash;
+	geometry_names[free_slot].base = (unsigned long)base;
+	geometry_names[free_slot].size = size;
+}
+
+void d3d8_geometry_unnamed(const void *base)
+{
+	int index;
+
+	for (index = 0; index < GEOMETRY_NAMES; index++)
+	{
+		if (geometry_names[index].base == (unsigned long)base)
+			memset(&geometry_names[index], 0, sizeof(geometry_names[index]));
+	}
+}
+
+/* a stream's memory (its Data, physical) as a record keeps it: the name of
+the geometry that holds it and its offset there, or 0 and its address */
+static void journal_stream_keep(uint32_t data, uint32_t kept[2])
+{
+	unsigned long address = (unsigned long)PLATFORM_PHYSICAL_TO_VIRTUAL(data);
+	int index;
+
+	kept[0] = 0;
+	kept[1] = data;
+	if (!data)
+		return;
+	for (index = 0; index < GEOMETRY_NAMES; index++)
+	{
+		if (geometry_names[index].name && address >= geometry_names[index].base &&
+			address - geometry_names[index].base < geometry_names[index].size)
+		{
+			kept[0] = geometry_names[index].name;
+			kept[1] = (uint32_t)(address - geometry_names[index].base);
+			return;
+		}
+	}
+}
+
+/* ...and its Data now: the geometry of that name, where it is now, at the
+offset; 0 and *lost where none has that name (or is smaller) */
+static uint32_t journal_stream_place(const uint32_t kept[2], BOOL *lost)
+{
+	int index;
+
+	*lost = FALSE;
+	if (!kept[0])
+		return kept[1];
+	for (index = 0; index < GEOMETRY_NAMES; index++)
+	{
+		if (geometry_names[index].name == kept[0] && kept[1] < geometry_names[index].size)
+			return (uint32_t)PLATFORM_VIRTUAL_TO_PHYSICAL(geometry_names[index].base + kept[1]);
+	}
+	*lost = TRUE;
+	return 0;
+}
+
+/* whether the vertices a played back draw reads, first and count of them
+(as setup_streams reads them: each stream the declaration takes), are in
+memory that is there and readable now, and their geometry found by name */
+static BOOL journal_streams_usable(unsigned long first, unsigned long count)
+{
+	const struct vertex_shader_object *declaration = device.vertex_shader;
+	unsigned long index;
+
+	if (!declaration)
+		return TRUE;
+	for (index = 0; index < declaration->element_count; index++)
+	{
+		const struct xgpu_vertex_element *element = &declaration->elements[index];
+		unsigned long stream = element->stream, stride, bytes;
+
+		if (stream >= 16 || element->format == XGPU_VERTEX_NONE_FORMAT)
+			continue;
+		if (journal_lost_streams & (1u << stream))
+			return FALSE;
+		if (!device.streams[stream].data)
+			continue;
+		stride = device.streams[stream].stride;
+		bytes = stride ? stride * count : 64;
+		if (!platform_contiguous_readable((const char *)PLATFORM_PHYSICAL_TO_VIRTUAL(device.streams[stream].data) +
+			first * stride, bytes))
+			return FALSE;
+	}
+	return TRUE;
+}
 
 /* the textures, surfaces and palettes made, in order, and the vertex shaders
 by id */
@@ -6800,11 +7943,8 @@ struct journal_saved
 	DWORD stream_data[16];
 	UINT stream_stride[16], base_vertex_index;
 	float attributes[XGPU_VERTEX_ATTRIBUTE_COUNT][4];
-	int hdr_category, hdr_kind;
-	BOOL hdr_view;
-	BOOL lights_environment, visibility;
-	int lights_count, halos_count, world_span;
-	unsigned long sky;
+	struct draw_inputs inputs;
+	int halos_count;
 };
 
 static struct journal_saved saved;
@@ -6917,8 +8057,8 @@ static struct
 
 static void *journal_view(const struct journal_object *object)
 {
-	const D3DSurface *target = object->value == 0 ? &device.back_buffer : object->value == 1 ? &device.depth_buffer :
-		NULL;
+	uint32_t which = object->value & ~JOURNAL_VIEW_SCREEN;
+	const D3DSurface *target = which == 0 ? &device.back_buffer : which == 1 ? &device.depth_buffer : NULL;
 	int index;
 
 	if (!target || !target->Data)
@@ -6936,6 +8076,10 @@ static void *journal_view(const struct journal_object *object)
 	journal_views[index].header.Data = target->Data;
 	journal_views[index].header.Format = object->format;
 	journal_views[index].header.Size = object->size;
+	if (object->value & JOURNAL_VIEW_SCREEN)
+		d3d8_surface_resize(&journal_views[index].header,
+			(D3DFORMAT)((object->format & D3DFORMAT_FORMAT_MASK) >> D3DFORMAT_FORMAT_SHIFT),
+			(unsigned long)halo_screen_width(), SCREEN_HEIGHT);
 	return &journal_views[index].header;
 }
 
@@ -6952,8 +8096,19 @@ static void journal_identify(const void *object, struct journal_object *to)
 		to->value = object == &device.back_buffer ? 0 : 1;
 		return;
 	}
+	/* (the high-res text's atlas's placeholder, which the texture binds
+	choose the atlas's distance fields for: as itself, not as the texture
+	made in its order, another run's another texture) */
+	if (object == text_hires_atlas_object())
+	{
+		to->kind = _journal_object_device;
+		to->value = 2;
+		return;
+	}
 	if (journal.bitmaps && journal.bitmaps->identify(object, &tag_index, &bitmap_index))
 	{
+		if (journal.bitmaps->keep)
+			tag_index = journal.bitmaps->keep(tag_index);
 		to->kind = _journal_object_bitmap;
 		to->value = (uint32_t)tag_index;
 		to->check = (uint32_t)bitmap_index;
@@ -6985,10 +8140,16 @@ static void journal_identify(const void *object, struct journal_object *to)
 		if ((type == D3DCOMMON_TYPE_TEXTURE || type == D3DCOMMON_TYPE_SURFACE) && fields[1] &&
 			(fields[1] == device.back_buffer.Data || fields[1] == device.depth_buffer.Data))
 		{
+			unsigned long width, height;
+			BOOL depth;
+
 			to->kind = _journal_object_view;
 			to->value = fields[1] == device.back_buffer.Data ? 0 : 1;
 			to->check = journal_object_check(object);
 			journal_object_shape(object, to);
+			surface_dimensions((const D3DSurface *)object, &width, &height, &depth);
+			if (width == (unsigned long)halo_screen_width() && height == SCREEN_HEIGHT)
+				to->value |= JOURNAL_VIEW_SCREEN;
 			return;
 		}
 	}
@@ -7009,7 +8170,7 @@ static void *journal_resolve(const struct journal_object *object)
 		return NULL;
 	case _journal_object_device:
 		found = object->value == 0 ? (void *)&device.back_buffer : object->value == 1 ? (void *)&device.depth_buffer :
-			NULL;
+			object->value == 2 ? (void *)text_hires_atlas_object() : NULL;
 		break;
 	case _journal_object_bitmap:
 		found = journal.bitmaps ? journal.bitmaps->load(object->value, object->check) : NULL;
@@ -7030,7 +8191,8 @@ static void *journal_resolve(const struct journal_object *object)
 		found = journal_view(object);
 		break;
 	case _journal_object_memory:
-		if (platform_is_contiguous((const void *)(unsigned long)object->value) &&
+		/* (its header there and readable now before it is read: #1169) */
+		if (platform_contiguous_readable((const void *)(unsigned long)object->value, sizeof(D3DSurface)) &&
 			journal_object_check((const void *)(unsigned long)object->value) == object->check)
 			found = (void *)(unsigned long)object->value;
 		if (!found)
@@ -7079,20 +8241,12 @@ static void journal_capture(struct journal_state *state)
 	state->shader_constant_mode = (uint32_t)device.shader_constant_mode;
 	for (index = 0; index < 16; index++)
 	{
-		state->streams[index][0] = (uint32_t)device.streams[index].data;
-		state->streams[index][1] = (uint32_t)device.streams[index].stride;
+		journal_stream_keep((uint32_t)device.streams[index].data, state->streams[index]);
+		state->streams[index][2] = (uint32_t)device.streams[index].stride;
 	}
-	state->hdr_category = (uint32_t)hdr.category;
-	state->hdr_kind = (uint32_t)hdr.kind;
-	state->hdr_view = (uint32_t)hdr.view;
-	state->lights_environment = (uint32_t)dynamic_lights.environment;
-	state->lights_count = (uint32_t)dynamic_lights.count;
+	/* (the front end's own inputs, whole, whatever the settings: draw_inputs) */
+	state->inputs = inputs;
 	state->halos_count = (uint32_t)dynamic_lights.halos.count;
-	state->sky = (uint32_t)preparation.sky;
-	state->visibility = (uint32_t)device.visibility_test_active;
-	/* (display.ambient_occlusion "world"'s window, whatever the setting: a
-	draw's context in a recording of the manifest, prepare_draw) */
-	state->world_span = (uint32_t)world_ao.span;
 	memcpy(state->render_state, D3D__RenderState, sizeof(state->render_state));
 	memcpy(state->texture_state, D3D__TextureState, sizeof(state->texture_state));
 }
@@ -7183,25 +8337,27 @@ static void journal_operation(unsigned long op, const void *arguments, unsigned 
 /* the front end's state that a draw's pipeline is derived from under some
 settings and not under others (the HDR's tags, with display.hdr; the
 enhanced lights', with display.dynamic_lights "enhanced"; the window's
-span, with display.ambient_occlusion "world": world_ao_key), as three words: recording a map's preparation, a draw is
+span, with display.ambient_occlusion "world": world_ao_key; the effect's
+group, soft with display.soft_particles: soft_effect_key), as three words: recording a map's preparation, a draw is
 journaled where it is new in these or in its pipeline (preparation_seen),
 so that its record holds every draw a load under other settings tells
-apart; 0 otherwise */
-static void journal_settings_blind_of(unsigned long words[3], int hdr_category, int hdr_kind, BOOL hdr_view,
-	int lights, BOOL environment, int world_span)
+apart; and so recording the renderer's manifest (and the coverage beside
+it), so that a record's playback notes each draw it makes under some
+setting, not only those the settings now tell apart; 0 otherwise */
+static void journal_settings_blind_of(unsigned long words[3], const struct draw_inputs *of)
 {
-	words[0] = (unsigned long)hdr_category;
-	words[1] = (unsigned long)hdr_kind;
-	words[2] = (unsigned long)(hdr_view != 0) | (unsigned long)(lights > 0) << 1 |
-		(unsigned long)(environment != 0) << 2 | (unsigned long)world_span << 3;
+	words[0] = (unsigned long)of->hdr_category;
+	words[1] = (unsigned long)of->hdr_kind;
+	words[2] = (unsigned long)(of->hdr_view != 0) | (unsigned long)(of->lights_count > 0) << 1 |
+		(unsigned long)(of->lights_environment != 0) << 2 | (unsigned long)of->world_span << 3;
+	words[2] |= (unsigned long)(of->soft_group != 0) << 16;
 }
 
 static void journal_settings_blind(unsigned long words[3])
 {
 	words[0] = words[1] = words[2] = 0;
-	if (journal_recording)
-		journal_settings_blind_of(words, hdr.category, hdr.kind, hdr.view, dynamic_lights.count,
-			dynamic_lights.environment, world_ao.span);
+	if (journal_recording || xgpu_manifest_recording())
+		journal_settings_blind_of(words, &inputs);
 }
 
 static void journal_page(unsigned long page)
@@ -7223,7 +8379,8 @@ void halo_gpu_journal_texture(unsigned int tag_index, unsigned int bitmap_index)
 	if (!journal_recording || !journal_reserve(3))
 		return;
 	journal.words[journal.count++] = JOURNAL_TEXTURE;
-	journal.words[journal.count++] = tag_index;
+	journal.words[journal.count++] = journal.bitmaps && journal.bitmaps->keep ?
+		(uint32_t)journal.bitmaps->keep(tag_index) : tag_index;
 	journal.words[journal.count++] = bitmap_index;
 }
 
@@ -7285,8 +8442,13 @@ makes it 2, 3 and so on; its state's size is in it as well (5: the pages'
 runs in JOURNAL_PAGE_UNIT's units, not the platform's pages; 6: the world's
 window's span, world_span; 7: without the screen's ambient occlusion, its
 pre-pass, its flags and its operations; 8: world_span's
-WORLD_AO_SPAN_FOUND, the window found once a pixel) */
-#define JOURNAL_FORM 8
+WORLD_AO_SPAN_FOUND, the window found once a pixel; 9: the effect's soft
+group, the stages' texture regions and the high-res text's atlas as itself;
+10: a bitmap's tag as the record keeps it, halo_gpu_journal_bitmaps' keep;
+11: a view the screen's size played back at the screen's size now,
+JOURNAL_VIEW_SCREEN; 12: the front end's inputs whole, struct draw_inputs;
+13: a stream's memory by its geometry's name and offset, #1169) */
+#define JOURNAL_FORM 13
 
 unsigned int halo_gpu_journal_form(void)
 {
@@ -7338,20 +8500,21 @@ static void journal_restore(const struct journal_state *state)
 	device.program_address = state->program_address < VERTEX_PROGRAM_SLOTS ? state->program_address : 0;
 	device.program_slots[device.program_address] = program;
 	device.shader_constant_mode = (D3DSHADERCONSTANTMODE)state->shader_constant_mode;
+	journal_lost_streams = 0;
 	for (index = 0; index < 16; index++)
 	{
-		device.streams[index].data = state->streams[index][0];
-		device.streams[index].stride = state->streams[index][1];
+		BOOL lost;
+
+		device.streams[index].data = journal_stream_place(state->streams[index], &lost);
+		device.streams[index].stride = state->streams[index][2];
+		if (lost)
+			journal_lost_streams |= 1u << index;
 	}
-	hdr.category = (int)state->hdr_category;
-	hdr.kind = (int)state->hdr_kind;
-	hdr.view = state->hdr_view != 0;
-	dynamic_lights.environment = state->lights_environment != 0;
-	dynamic_lights.count = (int)state->lights_count;
+	inputs = state->inputs;
+	dynamic_lights.reach_count = -1;
+	dynamic_lights.model_reach_count = -1;
+	dynamic_lights.model_unreached = FALSE;
 	dynamic_lights.halos.count = (int)state->halos_count;
-	preparation.sky = state->sky;
-	device.visibility_test_active = state->visibility != 0;
-	world_ao.span = (int)state->world_span;
 }
 
 static void journal_play(unsigned long op, const struct journal_state *state)
@@ -7363,12 +8526,24 @@ static void journal_play(unsigned long op, const struct journal_state *state)
 	journal_restore(state);
 	switch (op)
 	{
+	/* (a draw whose vertices are not there now: skipped, unknown, #1169) */
 	case JOURNAL_DRAW:
+		if (!journal_streams_usable(state->start, journal_vertices(state->primitive, state->count)))
+		{
+			journal.unknown++;
+			break;
+		}
 		D3DDevice_DrawVertices((D3DPRIMITIVETYPE)state->primitive, state->start,
 			journal_vertices(state->primitive, state->count));
 		break;
 	case JOURNAL_DRAW_INDEXED:
 		device.base_vertex_index = state->base_vertex + state->minimum;
+		/* (its indices all 0: the one vertex at its base) */
+		if (!journal_streams_usable(device.base_vertex_index, 1))
+		{
+			journal.unknown++;
+			break;
+		}
 		D3DDevice_DrawIndexedVertices((D3DPRIMITIVETYPE)state->primitive,
 			journal_vertices(state->primitive, state->count), indices);
 		break;
@@ -7501,6 +8676,25 @@ static void journal_replay_texture(uint32_t tag_index, uint32_t bitmap_index)
 /* a run a segment at a time, as mirror_range uploads them */
 static void journal_replay_pages(unsigned long first, unsigned long end)
 {
+	/* (only the pages there and readable now: one let go since the record
+	was made is passed over, its draws, if any, skipped as they play) */
+	while (first < end && !platform_contiguous_readable((const void *)(PLATFORM_CONTIGUOUS_BASE +
+		first * MIRROR_PAGE_SIZE), MIRROR_PAGE_SIZE))
+		first++;
+	if (first < end)
+	{
+		unsigned long readable = first + 1;
+
+		while (readable < end && platform_contiguous_readable((const void *)(PLATFORM_CONTIGUOUS_BASE +
+			readable * MIRROR_PAGE_SIZE), MIRROR_PAGE_SIZE))
+			readable++;
+		if (readable < end)
+		{
+			journal_replay_pages(first, readable);
+			journal_replay_pages(readable, end);
+			return;
+		}
+	}
 	while (first < end)
 	{
 		unsigned long segment_end = (first * MIRROR_PAGE_SIZE / MIRROR_SEGMENT_SIZE + 1) *
@@ -7540,15 +8734,8 @@ int halo_gpu_journal_replay(const unsigned int *words, unsigned int count, const
 	}
 	saved.base_vertex_index = device.base_vertex_index;
 	memcpy(saved.attributes, device.attributes, sizeof(saved.attributes));
-	saved.hdr_category = hdr.category;
-	saved.hdr_kind = hdr.kind;
-	saved.hdr_view = hdr.view;
-	saved.lights_environment = dynamic_lights.environment;
-	saved.lights_count = dynamic_lights.count;
+	saved.inputs = inputs;
 	saved.halos_count = dynamic_lights.halos.count;
-	saved.sky = preparation.sky;
-	saved.visibility = device.visibility_test_active;
-	saved.world_span = world_ao.span;
 
 	journal_recording = FALSE;
 	journal.bitmaps = bitmaps;
@@ -7579,15 +8766,11 @@ int halo_gpu_journal_replay(const unsigned int *words, unsigned int count, const
 	device.immediate_active = FALSE;
 	device.immediate_count = 0;
 	device.immediate_written = 0;
-	hdr.category = saved.hdr_category;
-	hdr.kind = saved.hdr_kind;
-	hdr.view = saved.hdr_view;
-	dynamic_lights.environment = saved.lights_environment;
-	dynamic_lights.count = saved.lights_count;
+	inputs = saved.inputs;
+	dynamic_lights.reach_count = -1;
+	dynamic_lights.model_reach_count = -1;
+	dynamic_lights.model_unreached = FALSE;
 	dynamic_lights.halos.count = saved.halos_count;
-	preparation.sky = saved.sky;
-	device.visibility_test_active = saved.visibility;
-	world_ao.span = saved.world_span;
 	journal.bitmaps = NULL;
 	xgpu_backend_invalidate();
 	*unknown = (unsigned int)journal.unknown;

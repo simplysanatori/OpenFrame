@@ -1381,6 +1381,16 @@ in an OpenH1 game of several sub-steps a tick (`network_distributed.c`,
   datagram of the sub-step's live controls where one goes then, else in
   one of its own. A client player's names the client's tick the host's tick
   is running, as the tick's own state will.
+- What the host sends a machine as a sub-step ends leaves in one datagram
+  (split only where the next message or entry does not fit): the
+  forwarded input and live controls go with the sub-step's states whatever
+  the interval since the frame's own forward (that interval spaces only
+  datagrams of their own), and a tick's last sub-step's go first in the
+  tick's datagram, written and sent at once as the tick ends
+  (`distributed_forward_flush`'s occasions; held for the next frame where
+  no tick follows). Nothing waits for a later sub-step; a client's own
+  sub-steps already went so. The bytes of each message are unchanged
+  (`tools/harness/tests/test_substep_datagrams.py`).
 - A client notes where its copy of each other client's player was as each
   sub-step of its ticks but the last ended, by the same key as the tick's
   (`distributed_note_remote_positions`), and compares a sub-step's state
@@ -2634,15 +2644,21 @@ validation gates; native results do not establish browser compatibility.
      one whose timer starts once it bounces or rests, a weapon's own
      detonation; no line of sight); the target within a few world units of
      where the host had it at the tick the report was made at (a player's
-     unit or vehicle: the host keeps a second of where they were) or of
+     unit or vehicle: the host keeps where they were for as long as a
+     report may be old, and looks from that tick to now) or of
      where it is (more for a fast one; also for one that is no longer a
      player's, a body or a vehicle left);
      and no more reports than the weapon that deals them fires (its rate of
      fire and projectiles a shot, with a margin; an explosion's hits count
      as one, when its damage has a reach, and no object is hit twice by
      one, the explosions of each player's reports told apart on their
-     own). A report made more than three seconds ago (a burst of them held
-     back while the network was out) is refused. A report is paid for
+     own). The tick a report says it was made at is the client's word, so
+     it is believed only as far back as the host measures that client's
+     round trip and a second (three seconds at most): a report claiming an
+     older one (a burst of them held back while the network was out, or a
+     client choosing where its target was) is refused. A player slot taken
+     by another player starts afresh (the recent weapons, throws and trail
+     of the one before are not theirs). A report is paid for
      before the host looks through its history, so a flood of them costs
      the sender its hits. The damage is dealt as a client's own hit can
      be: only the flags such a hit has, area damage as the game deals that

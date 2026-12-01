@@ -469,6 +469,10 @@ ticks (and its jitter), as its players' input messages tell */
 real distributed_machine_round_trip_ticks(long machine_index);
 /* (a client) the host's latest tick it has had a message of, NONE for none */
 long distributed_latest_host_time(void);
+/* the clock a sender's ticks are checked by (the world gate's): this
+machine's own, moved by the offset the sender's stream last set; the host's
+of a client machine (machine_index), a client's of the host (NONE) */
+long distributed_sender_clock(long machine_index);
 /* (a client) how long the host takes to have this machine's players and
 tell it back, in ticks (0 before it is measured) */
 real distributed_own_round_trip_ticks(void);
@@ -635,7 +639,8 @@ void network_coop_client_tick(void);
 word network_coop_presentation_entry_size(void);
 void network_coop_handle_presentation(void const *entries, long host_time);
 word network_coop_event_entry_size(void);
-void network_coop_handle_events(void const *entries, short count);
+/* (host_time: the message's header's, the host's tick it was sent in) */
+void network_coop_handle_events(void const *entries, short count, long host_time);
 word network_coop_device_group_entry_size(void);
 void network_coop_handle_device_groups(void const *entries, short count);
 word network_coop_object_names_entry_size(void);

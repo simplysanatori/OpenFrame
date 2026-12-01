@@ -42,6 +42,8 @@ drive the controller.
 #include "port_config.h"
 #include "touch_input.h"
 #include "mouse_sensitivity.h"
+/* (halo_look_dead_zone_shape's HALO_LOOK_DEAD_ZONE_*, the game's too) */
+#include "halo_linux_source_fixups.h"
 /* port/linux/game/network_aim_assist.c */
 extern unsigned char network_aim_assist_block_mouse(void);
 #include "halo_keyboard.h"
@@ -195,8 +197,14 @@ static float mouse_sensitivity(void)
 
 /* the game's own dead zone of each stick, of 32767 (source/input/input_xbox.c) */
 #define STICK_DEAD_RANGE 9000
+/* the most input.look_vertical_sensitivity and input.stick_zoom_sensitivity
+take (multipliers) */
+#define LOOK_VERTICAL_SENSITIVITY_MAXIMUM 4.0f
 /* the most a stick's dead zone setting takes, in percent */
 #define STICK_DEAD_ZONE_MAXIMUM 50
+/* the most a stick's outer dead zone setting takes, in percent: with the
+inner's most (STICK_DEAD_ZONE_MAXIMUM), a fifth of the travel still between */
+#define STICK_OUTER_DEAD_ZONE_MAXIMUM 30
 
 /* each gamepad's player's settings: the local player of the gamepad's
 index (as controller_remap.c's ports are), their profile's; another
@@ -204,16 +212,26 @@ gamepad's config.toml's */
 #define PAD_PLAYERS 4
 #define PAD_PLAYER_SLOT(gamepad) ((gamepad) >= 0 && (gamepad) < PAD_PLAYERS ? (gamepad) : PAD_PLAYERS)
 
-/* the deflection a stick reads as none, of 32767, for the game's sticks
-(stick 0 the left, 1 the right) of a gamepad: its player's
-input.left_stick_dead_zone and input.right_stick_dead_zone as a
-percentage, else the game's own */
-short halo_stick_dead_range(short gamepad, short stick)
+void halo_stick_ranges(long percent, long outer, short *dead_range, short *live_range)
+{
+	*dead_range = percent < 0 || percent > STICK_DEAD_ZONE_MAXIMUM ? STICK_DEAD_RANGE : (short)(percent * 32767 / 100);
+	*live_range = outer <= 0 || outer > STICK_OUTER_DEAD_ZONE_MAXIMUM ? 32767 : (short)(32767 - outer * 32767 / 100);
+}
+
+/* a gamepad's sticks' dead zones (stick 0 the left, 1 the right), of 32767:
+the deflection read as none, its player's input.left_stick_dead_zone and
+input.right_stick_dead_zone as a percentage, else the game's own; and the one
+read as full, 32767 less input.left_stick_outer_dead_zone and
+input.right_stick_outer_dead_zone (none: the original's, full only at the rim) */
+static void stick_dead_zones(short gamepad, short ranges[2], short live_ranges[2])
 {
 	static const char *const settings[2] = { "input.left_stick_dead_zone", "input.right_stick_dead_zone" };
+	static const char *const outer_settings[2] =
+		{ "input.left_stick_outer_dead_zone", "input.right_stick_outer_dead_zone" };
 	static struct
 	{
 		short ranges[2];
+		short live_ranges[2];
 		unsigned long read_at;
 		int read;
 	} pads[PAD_PLAYERS + 1];
@@ -226,13 +244,57 @@ short halo_stick_dead_range(short gamepad, short stick)
 		pads[slot].read_at = config_changes();
 		for (index = 0; index < 2; index++)
 		{
-			long percent = config_player_integer(slot < PAD_PLAYERS ? slot : -1, settings[index]);
-
-			pads[slot].ranges[index] = percent < 0 || percent > STICK_DEAD_ZONE_MAXIMUM
-				? STICK_DEAD_RANGE : (short)(percent * 32767 / 100);
+			halo_stick_ranges(config_player_integer(slot < PAD_PLAYERS ? slot : -1, settings[index]),
+				config_player_integer(slot < PAD_PLAYERS ? slot : -1, outer_settings[index]),
+				&pads[slot].ranges[index], &pads[slot].live_ranges[index]);
 		}
 	}
-	return pads[slot].ranges[stick ? 1 : 0];
+	ranges[0] = pads[slot].ranges[0];
+	ranges[1] = pads[slot].ranges[1];
+	live_ranges[0] = pads[slot].live_ranges[0];
+	live_ranges[1] = pads[slot].live_ranges[1];
+}
+
+/* the deflection a gamepad's stick reads as none, of 32767 (stick_dead_zones) */
+short halo_stick_dead_range(short gamepad, short stick)
+{
+	short ranges[2], live_ranges[2];
+
+	stick_dead_zones(gamepad, ranges, live_ranges);
+	return ranges[stick ? 1 : 0];
+}
+
+/* the deflection from which a gamepad's stick reads as full, of 32767:
+32767, the rim, with no outer dead zone (stick_dead_zones) */
+short halo_stick_live_range(short gamepad, short stick)
+{
+	short ranges[2], live_ranges[2];
+
+	stick_dead_zones(gamepad, ranges, live_ranges);
+	return live_ranges[stick ? 1 : 0];
+}
+
+/* a gamepad's player's input.look_dead_zone_shape (HALO_LOOK_DEAD_ZONE_*):
+"auto", or anything it does not know, the aim style's own */
+int halo_look_dead_zone_shape(short gamepad)
+{
+	static struct
+	{
+		unsigned long read_at;
+		int read, shape;
+	} pads[PAD_PLAYERS + 1];
+	int slot = PAD_PLAYER_SLOT(gamepad);
+
+	if (!pads[slot].read || pads[slot].read_at != config_changes())
+	{
+		const char *shape = config_player_string(slot < PAD_PLAYERS ? slot : -1, "input.look_dead_zone_shape");
+
+		pads[slot].read = 1;
+		pads[slot].read_at = config_changes();
+		pads[slot].shape = !strcmp(shape, "axial") ? HALO_LOOK_DEAD_ZONE_AXIAL
+			: !strcmp(shape, "round") ? HALO_LOOK_DEAD_ZONE_ROUND : HALO_LOOK_DEAD_ZONE_AUTO;
+	}
+	return pads[slot].shape;
 }
 
 /* whether a gamepad's look turns the other way side to side (its player's
@@ -253,6 +315,79 @@ int halo_look_horizontal_inverted(short gamepad)
 		pads[slot].inverted = config_player_boolean(slot < PAD_PLAYERS ? slot : -1, "input.invert_look_horizontal");
 	}
 	return pads[slot].inverted;
+}
+
+/* a gamepad's player's input.look_vertical_sensitivity: the look stick's
+turn up and down times it (player_control.c's player_control_stick_look), 1
+the original's, half the side to side of each LOOK SENSITIVITY step */
+float halo_look_vertical_sensitivity(short gamepad)
+{
+	static struct
+	{
+		unsigned long read_at;
+		int read;
+		float scale;
+	} pads[PAD_PLAYERS + 1];
+	int slot = PAD_PLAYER_SLOT(gamepad);
+
+	if (!pads[slot].read || pads[slot].read_at != config_changes())
+	{
+		float scale = (float)config_player_real(slot < PAD_PLAYERS ? slot : -1, "input.look_vertical_sensitivity");
+
+		pads[slot].read = 1;
+		pads[slot].read_at = config_changes();
+		pads[slot].scale = scale > 0.0f && scale <= LOOK_VERTICAL_SENSITIVITY_MAXIMUM ? scale : 1.0f;
+	}
+	return pads[slot].scale;
+}
+
+/* a gamepad's player's input.stick_zoom_sensitivity: the look stick's turn
+zoomed in times it (player_control.c's player_control_stick_zoom_look), 1
+the original's, each zoom level's magnification dividing it */
+float halo_stick_zoom_sensitivity(short gamepad)
+{
+	static struct
+	{
+		unsigned long read_at;
+		int read;
+		float scale;
+	} pads[PAD_PLAYERS + 1];
+	int slot = PAD_PLAYER_SLOT(gamepad);
+
+	if (!pads[slot].read || pads[slot].read_at != config_changes())
+	{
+		float scale = (float)config_player_real(slot < PAD_PLAYERS ? slot : -1, "input.stick_zoom_sensitivity");
+
+		pads[slot].read = 1;
+		pads[slot].read_at = config_changes();
+		pads[slot].scale = scale > 0.0f && scale <= LOOK_VERTICAL_SENSITIVITY_MAXIMUM ? scale : 1.0f;
+	}
+	return pads[slot].scale;
+}
+
+/* a gamepad's player's input.rumble_strength, in percent: its motors'
+speeds times it at their write (input_xbox.c's input_port_write_rumble);
+100, the default, the game's own. The profile's VIBRATION still turns them
+off */
+unsigned long halo_rumble_strength(short gamepad)
+{
+	static struct
+	{
+		unsigned long read_at;
+		int read;
+		unsigned long percent;
+	} pads[PAD_PLAYERS + 1];
+	int slot = PAD_PLAYER_SLOT(gamepad);
+
+	if (!pads[slot].read || pads[slot].read_at != config_changes())
+	{
+		long percent = config_player_integer(slot < PAD_PLAYERS ? slot : -1, "input.rumble_strength");
+
+		pads[slot].read = 1;
+		pads[slot].read_at = config_changes();
+		pads[slot].percent = percent < 0 || percent > 100 ? 100 : (unsigned long)percent;
+	}
+	return pads[slot].percent;
 }
 
 /* radians of yaw and pitch for the mouse motion since the last call: each
@@ -372,6 +507,8 @@ static unsigned long chat_pad_bits(const XINPUT_GAMEPAD *pad)
 	if (pad->sThumbLY < -PUSHED) buttons |= 1UL << HALO_CHAT_PAD_STICK_DOWN;
 	if (pad->sThumbLX < -PUSHED) buttons |= 1UL << HALO_CHAT_PAD_STICK_LEFT;
 	if (pad->sThumbLX > PUSHED) buttons |= 1UL << HALO_CHAT_PAD_STICK_RIGHT;
+	if (pad->bAnalogButtons[XINPUT_GAMEPAD_WHITE] >= PRESSED) buttons |= 1UL << HALO_CHAT_PAD_LB;
+	if (pad->bAnalogButtons[XINPUT_GAMEPAD_BLACK] >= PRESSED) buttons |= 1UL << HALO_CHAT_PAD_RB;
 	return buttons;
 }
 
@@ -924,6 +1061,35 @@ void platform_text_field(int typing, int password)
 	platform_screen_keyboard(text_typing_field, typing && password);
 }
 
+/* the system's languages, the most wanted first, as SDL has them ("fr_FR
+de_CH en": a language, and its place where it has one), for the on-screen
+keyboard's automatic layout (keyboard.c); their count */
+int platform_locales(char *locales, int size)
+{
+	int count = 0, index, used = 0;
+	SDL_Locale **each = SDL_GetPreferredLocales(&count);
+
+	if (size > 0)
+		locales[0] = 0;
+	for (index = 0; each && index < count && size > 0; index++)
+	{
+		int written = snprintf(locales + used, (size_t)(size - used), "%s%s%s%s", used ? " " : "",
+			each[index]->language ? each[index]->language : "", each[index]->country ? "_" : "",
+			each[index]->country ? each[index]->country : "");
+
+		if (written < 0 || used + written >= size)
+		{
+			locales[used] = 0;
+			break;
+		}
+		used += written;
+	}
+	if (!each)
+		return 0;
+	SDL_free(each);
+	return count;
+}
+
 static void typing_gamepad(const struct platform_input_state *input, XINPUT_GAMEPAD *pad)
 {
 	const unsigned char *k = input->keys;
@@ -1097,7 +1263,7 @@ static const char *const binding_settings[NUMBER_OF_HALO_KEYBOARD_ACTIONS] =
 	"controls.flashlight", "controls.scoreboard", "controls.pause", "controls.screenshot",
 	"controls.report", "controls.push_to_talk", "controls.chat", "controls.team_chat", "controls.party_accept",
 	"controls.vote_yes", "controls.vote_no", "controls.clip", "controls.ping", "controls.walk",
-	"controls.spartan_link",
+	"controls.spartan_link", "controls.hide_hud",
 };
 
 static const struct
@@ -1369,6 +1535,39 @@ int halo_push_to_talk_held(void)
 			return 1;
 	}
 	return controller_remap_talk();
+}
+
+/* whether a binding setting's keys ("F5, Mouse 4", as the controls.*
+settings name them; unbound: "") are held now, read at each call: the
+practice keys' (port/linux/game/practice.c), which are not among the
+keyboard's actions (their bits are full) */
+int halo_named_binding_held(const char *setting)
+{
+	struct platform_input_state input;
+	const char *text = config_player_string(0, setting);
+	int slot;
+
+	if (!text || !*text)
+		return 0;
+	platform_input_read(&input, FALSE);
+	for (slot = 0; slot < MAXIMUM_BINDINGS && *text; slot++)
+	{
+		char name[64];
+		size_t length;
+
+		while (*text == ' ' || *text == ',')
+			text++;
+		length = strcspn(text, ",");
+		if (!length)
+			break;
+		snprintf(name, sizeof(name), "%.*s", (int)length, text);
+		while (*name && name[strlen(name) - 1] == ' ')
+			name[strlen(name) - 1] = 0;
+		if (input_held(&input, halo_input_from_name(name)))
+			return 1;
+		text += length;
+	}
+	return 0;
 }
 
 /* ---------- a Discord friend's ask to join (p2p_discord.c) */
@@ -2554,6 +2753,16 @@ void halo_test_input_pump(struct platform_input_state *state, unsigned char *but
 	test_latency.mouse_played = test_latency.pressed;
 }
 
+/* debug.test_input read again at the next reading (halo_test_input_reread) */
+static int test_input_generation;
+
+/* the built-in benchmark's (port/linux/game/benchmark.c): debug.test_input,
+set for the run, read again */
+void halo_test_input_reread(void)
+{
+	test_input_generation++;
+}
+
 static void test_input_gamepad(XINPUT_GAMEPAD *pad)
 {
 	static const WORD digital[] =
@@ -2589,11 +2798,13 @@ static void test_input_gamepad(XINPUT_GAMEPAD *pad)
 	if (network_chat_keyboard_open() && network_chat_controller() == 0)
 		return;
 
-	if (!checked)
+	if (checked != test_input_generation + 1)
 	{
 		const char *setting = config_string("debug.test_input");
 
-		checked = 1;
+		checked = test_input_generation + 1;
+		seed = -1;
+		looking = walking = pad_test = 0;
 		if (!strncmp(setting, "menu:", 5))
 		{
 			snprintf(test_input_menu, sizeof(test_input_menu), "%s", setting + 5);
@@ -3023,25 +3234,63 @@ static void vr_gamepad_heard(SDL_Gamepad *gamepad)
 }
 #endif
 
-/* the back paddles held (controller_remap_paddles' bits: the left, the
-right, the second left, the second right; a Steam Deck's L4, R4, L5, R5),
-which only a custom layout's actions take (Button Remapping) */
+/* the extra buttons held (controller_remap_paddles' bits: the back paddles,
+the left, the right, the second left, the second right, a Steam Deck's L4,
+R4, L5, R5; the touchpad's click; misc1 to misc6), which only a custom
+layout's actions take (Button Remapping); a Valve pad's Quick Access button
+and its touches never (controller_extras_reserved) */
 static unsigned int sdl_gamepad_paddles(SDL_Gamepad *gamepad, const struct gamepad_taps *taps)
 {
-	static const SDL_GamepadButton paddles[4] =
+	static const SDL_GamepadButton paddles[CONTROLLER_REMAP_EXTRAS] =
 	{
 		SDL_GAMEPAD_BUTTON_LEFT_PADDLE1, SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1,
 		SDL_GAMEPAD_BUTTON_LEFT_PADDLE2, SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2,
+		SDL_GAMEPAD_BUTTON_TOUCHPAD, SDL_GAMEPAD_BUTTON_MISC1, SDL_GAMEPAD_BUTTON_MISC2,
+		SDL_GAMEPAD_BUTTON_MISC3, SDL_GAMEPAD_BUTTON_MISC4, SDL_GAMEPAD_BUTTON_MISC5,
+		SDL_GAMEPAD_BUTTON_MISC6,
 	};
 	unsigned int held = 0;
 	int index;
 
-	for (index = 0; gamepad && index < 4; index++)
+	for (index = 0; gamepad && index < CONTROLLER_REMAP_EXTRAS; index++)
 	{
 		if (gamepad_button_down(gamepad, taps, paddles[index]))
 			held |= 1u << index;
 	}
+#ifndef HALO_GUEST
+	if (held)
+		held &= ~controller_extras_reserved(SDL_GetGamepadVendor(gamepad), SDL_GetGamepadProduct(gamepad));
+#endif
 	return held;
+}
+
+/* each port's controller's own sticks as last read (halo_controller_stick):
+the left's x and y, the right's, as XInput has them (up positive), before
+the keyboard, the mouse, the touch controls, the scripted player and VR are
+merged into the port's reading; none without a controller */
+static SHORT controller_sticks[PORT_COUNT][4];
+
+static void controller_sticks_read(int port, SDL_Gamepad *gamepad)
+{
+	static const SDL_GamepadAxis axes[4] =
+	{
+		SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY,
+	};
+	int index;
+
+	if (port < 0 || port >= PORT_COUNT)
+		return;
+	for (index = 0; index < 4; index++)
+		controller_sticks[port][index] = gamepad ? stick(SDL_GetGamepadAxis(gamepad, axes[index]), index & 1) : 0;
+}
+
+void halo_controller_stick(short port, short which, short *x, short *y)
+{
+	*x = *y = 0;
+	if (port < 0 || port >= PORT_COUNT || which < 0 || which > 1)
+		return;
+	*x = controller_sticks[port][which * 2];
+	*y = controller_sticks[port][which * 2 + 1];
 }
 
 /* ---------- gyro aiming and the flick stick (gyro_aim.h)
@@ -3099,6 +3348,8 @@ static struct
 	int button;
 	struct gyro_aim_settings aim;
 	int flick_stick;
+	/* the flick's time, seconds (input.flick_stick_time) */
+	float flick_seconds;
 } gyro_settings;
 
 static void gyro_settings_read(void)
@@ -3127,8 +3378,13 @@ static void gyro_settings_read(void)
 	if (!(gyro_settings.aim.vertical_sensitivity > 0.0f))
 		gyro_settings.aim.vertical_sensitivity = 1.0f;
 	gyro_settings.aim.player_space = strcmp(config_string("input.gyro_space"), "local") != 0;
-	gyro_settings.aim.smoothing = config_boolean("input.gyro_smoothing");
+	gyro_settings.aim.smoothing = gyro_aim_smoothing(config_string("input.gyro_smoothing"), 1.0f);
 	gyro_settings.flick_stick = config_boolean("input.flick_stick");
+	gyro_settings.flick_seconds = (float)config_real("input.flick_stick_time");
+	if (!(gyro_settings.flick_seconds >= 0.0f))
+		gyro_settings.flick_seconds = FLICK_STICK_SECONDS;
+	else if (gyro_settings.flick_seconds > FLICK_STICK_SECONDS_MOST)
+		gyro_settings.flick_seconds = FLICK_STICK_SECONDS_MOST;
 }
 
 #define GYRO_DEVICES 8
@@ -3616,7 +3872,7 @@ static void flick_port_update(int port, const XINPUT_GAMEPAD *pad)
 	if (seconds < 0.0 || seconds > 0.1)
 		seconds = 0.0;
 	flick_ports[port].pending += flick_stick_update(&flick_ports[port].stick, pad->sThumbRX / 32767.0f,
-		pad->sThumbRY / 32767.0f, (float)seconds);
+		pad->sThumbRY / 32767.0f, (float)seconds, gyro_settings.flick_seconds);
 }
 
 /* input.flick_stick (input_abstraction.c: with the default stick layout,
@@ -3854,6 +4110,7 @@ DWORD WINAPI XInputGetState(HANDLE device, PXINPUT_STATE state)
 	split_players = pc_menu_split_players() != 0;
 	count = sdl_gamepads(gamepads);
 	controller_device_update((short)port, port_gamepad(gamepads, count, port));
+	controller_sticks_read(port, port_gamepad(gamepads, count, port));
 	/* Keep physical remapping separate from the keyboard and touch controls. */
 	memset(&physical, 0, sizeof(physical));
 	/* (what was pressed and let go of since the last reading counts once,
@@ -4094,6 +4351,16 @@ DWORD WINAPI XInputDebugInitKeyboardQueue(PXINPUT_DEBUG_KEYQUEUE_PARAMETERS para
 	return ERROR_SUCCESS;
 }
 
+/* the character of the keystroke XInputDebugGetKeystroke gave last (the
+Xbox's has its ASCII alone): source/input/input_xbox.c keeps it with its key
+(#1134) */
+static unsigned short keystroke_character_given;
+
+unsigned short platform_keystroke_character(void)
+{
+	return keystroke_character_given;
+}
+
 DWORD WINAPI XInputDebugGetKeystroke(PXINPUT_DEBUG_KEYSTROKE keystroke)
 {
 	struct platform_keystroke next;
@@ -4121,6 +4388,7 @@ DWORD WINAPI XInputDebugGetKeystroke(PXINPUT_DEBUG_KEYSTROKE keystroke)
 			keystroke->VirtualKey = next.virtual_key;
 			keystroke->Ascii = next.ascii;
 			keystroke->Flags = next.flags;
+			keystroke_character_given = next.character;
 			return ERROR_SUCCESS;
 		}
 	}

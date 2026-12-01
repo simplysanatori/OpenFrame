@@ -73,9 +73,13 @@ display's (both), for tests and for the replay, which has no window.
 
 display.gamma: into a BGRA8 layer, where the setting is not 1, the
 presentation draws the frame with its curve (each channel raised to one
-over the setting: xgpu_metal_post_shaders.h's) in place of the plain copy,
-so that it costs no pass of its own; the loading screen's colours are
-curved alike. An EDR layer is never curved: paper white is its brightness.
+over the setting: the frame's last pass, xgpu_metal_post_shaders.h's) in
+place of the plain copy, so that it costs no pass of its own, and dithers
+it to 8 bits after the curve (#1108); a half-float frame (display.hdr "on"
+over an SDR layer) is drawn so too, dithered, at gamma 1. An 8-bit frame
+at gamma 1 is copied as it is: it is the layer's codes already. The
+loading screen's colours are curved alike. An EDR layer is never curved:
+paper white is its brightness; its half floats need no dither.
 
 HALO_METAL_STATS=<seconds> logs the pacing that often: the link's
 refreshes, the frames presented, the intervals between the times the
@@ -183,9 +187,15 @@ static struct
 	id<MTLRenderPipelineState> edr_pipeline, loading_edr_pipeline;
 	/* display.gamma: the presentation with its curve, into an SDR layer
 	(nil: none), and the setting (a float's bits; 0 or 1: none) */
-	id<MTLRenderPipelineState> gamma_pipeline;
+	id<MTLRenderPipelineState> sdr_pipeline;
 	_Atomic uint32_t gamma;
 	_Atomic int hdr_active, hdr_mode, hdr_paper_white_nits, hdr_paper_white, hdr_ui_nits;
+	/* display.hdr_sdr_curve's setting (XGPU_HDR_SDR_CURVE_*) */
+	_Atomic int hdr_sdr_curve;
+	/* display.hdr_peak_nits's (#1122; 0 the system's) */
+	_Atomic int hdr_peak_nits;
+	/* display.hdr_gamut's (#1124: 1 expanded) */
+	_Atomic int hdr_gamut;
 	_Atomic uint32_t edr_potential, edr_current;
 	BOOL layer_edr;
 	uint32_t edr_ticks;
@@ -395,6 +405,21 @@ void host_metal_hdr_state(int active, int mode, int paper_white_nits, int paper_
 	atomic_store(&presentation.hdr_ui_nits, ui_nits > 0 ? ui_nits : 0);
 }
 
+void host_metal_hdr_sdr_curve(int curve)
+{
+	atomic_store(&presentation.hdr_sdr_curve, curve);
+}
+
+void host_metal_hdr_gamut(int expanded)
+{
+	atomic_store(&presentation.hdr_gamut, expanded != 0);
+}
+
+void host_metal_hdr_peak_nits(int nits)
+{
+	atomic_store(&presentation.hdr_peak_nits, nits > 0 ? nits : 0);
+}
+
 /* the layer is EDR's while the frame is drawn in HDR and the display has
 headroom at all (an SDR panel's dimmed white has some: display.hdr "on") */
 static BOOL edr_wanted(void)
@@ -411,6 +436,15 @@ void host_metal_hdr_frame(struct xgpu_hdr_frame *frame)
 
 	if (presentation.edr_override > 0.0f && !presentation.window)
 		current = presentation.edr_override;
+	/* (a peak of the player's, over EDR's white: no more than the layer
+	shows, which clips past its headroom) */
+	if (atomic_load(&presentation.hdr_peak_nits) > 0)
+	{
+		float peak = xgpu_hdr_peak_headroom(atomic_load(&presentation.hdr_peak_nits), current, XGPU_HDR_EDR_WHITE_NITS);
+
+		if (peak < current)
+			current = peak;
+	}
 	memset(frame, 0, sizeof(*frame));
 	frame->mode = atomic_load(&presentation.hdr_mode);
 	frame->output = XGPU_HDR_OUTPUT_SDR;
@@ -426,6 +460,10 @@ void host_metal_hdr_frame(struct xgpu_hdr_frame *frame)
 		if (paper_white > current)
 			paper_white = current;
 		frame->output = XGPU_HDR_OUTPUT_EXTENDED_LINEAR;
+		frame->sdr_curve = xgpu_hdr_sdr_curve_of(atomic_load(&presentation.hdr_sdr_curve), 1);
+		/* (display.hdr_gamut: EDR's colour space is Display P3's, #1124) */
+		frame->gamut = atomic_load(&presentation.hdr_gamut);
+		frame->gamut_target = 0.0f;
 		frame->paper_white = paper_white;
 		frame->peak = current / paper_white;
 		/* (the UI's white, no brighter than the display either) */
@@ -445,7 +483,7 @@ static float gamma_power(void)
 {
 	float gamma = bits_float(atomic_load(&presentation.gamma));
 
-	return gamma > 0.0f && gamma != 1.0f && presentation.gamma_pipeline ? 1.0f / gamma : 0.0f;
+	return gamma > 0.0f && gamma != 1.0f && presentation.sdr_pipeline ? 1.0f / gamma : 0.0f;
 }
 
 /* a colour's channel (the frame's values) as an EDR drawable takes it:
@@ -462,22 +500,29 @@ static float edr_value(id<CAMetalDrawable> drawable, float value)
 	return xgpu_hdr_linear(value) * (frame.output == XGPU_HDR_OUTPUT_SDR ? 1.0f : frame.paper_white * frame.ui);
 }
 
+/* the layer's colour space: extended linear sRGB for EDR, else sRGB. Never
+none: a layer without one is not colour matched, so a wide-gamut (P3)
+display would show the frame's sRGB in its own, wider gamut, oversaturated */
+static void layer_space_set(BOOL edr)
+{
+	CGColorSpaceRef space = CGColorSpaceCreateWithName(edr ? kCGColorSpaceExtendedLinearSRGB : kCGColorSpaceSRGB);
+
+	presentation.layer.colorspace = space;
+	CGColorSpaceRelease(space);
+}
+
 /* (the presentation thread, before it draws into the drawable) the layer
 made EDR's or SDR's as the frame wants: the next drawables are */
 static void layer_hdr_choose(void)
 {
 	BOOL wanted = edr_wanted();
-	CGColorSpaceRef space;
 
 	if (wanted == presentation.layer_edr)
 		return;
 	presentation.layer_edr = wanted;
-	space = wanted ? CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB) : NULL;
 	presentation.layer.wantsExtendedDynamicRangeContent = wanted;
 	presentation.layer.pixelFormat = wanted ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
-	presentation.layer.colorspace = space;
-	if (space)
-		CGColorSpaceRelease(space);
+	layer_space_set(wanted);
 	host_logf(HOST_LOG_INFO, "metal: the window's layer: %s", wanted ? "EDR (half floats, extended linear sRGB)" : "SDR");
 }
 
@@ -827,6 +872,17 @@ uint64_t host_metal_loading(void *context, const struct loading_presentation_fra
 	return presentation.refresh_rate > 0.0f ? (uint64_t)(1e9 / presentation.refresh_rate) : 16666667ull;
 }
 
+/* the picture is shown smaller than it is (supersampling) by other than 1
+or 2 each way: the last pass scales it down by its area (#1117) */
+static BOOL area_scaled(id<MTLTexture> picture, MTLViewport viewport)
+{
+	double width = (double)picture.width, height = (double)picture.height;
+	BOOL across = width <= viewport.width + 0.5 || fabs(width - 2.0 * viewport.width) <= 0.5;
+	BOOL down = height <= viewport.height + 0.5 || fabs(height - 2.0 * viewport.height) <= 0.5;
+
+	return (width > viewport.width + 0.5 || height > viewport.height + 0.5) && !(across && down);
+}
+
 /* A picture drawn into the viewport, as the drawable's layer wants it. */
 static void present_draw(id<MTLRenderCommandEncoder> encoder, id<CAMetalDrawable> drawable, id<MTLTexture> picture,
 	MTLViewport viewport)
@@ -846,27 +902,47 @@ static void present_draw(id<MTLRenderCommandEncoder> encoder, id<CAMetalDrawable
 		uniforms.metrics[1] = (float)viewport.originY;
 		uniforms.metrics[2] = 1.0f / (float)viewport.width;
 		uniforms.metrics[3] = 1.0f / (float)viewport.height;
+		uniforms.bounds[0] = (float)picture.width;
+		uniforms.bounds[1] = (float)picture.height;
+		uniforms.bounds[2] = uniforms.bounds[3] = 1.0f;
+		uniforms.window[2] = 1.0f;
 		uniforms.hdr[0] = frame.output == XGPU_HDR_OUTPUT_SDR ? 1.0f : frame.paper_white;
 		uniforms.hdr[1] = frame.output == XGPU_HDR_OUTPUT_SDR ? 1.0f : frame.peak;
 		uniforms.hdr[2] = (float)XGPU_HDR_OUTPUT_EXTENDED_LINEAR;
 		uniforms.hdr[3] = frame.output == XGPU_HDR_OUTPUT_SDR ? 1.0f : frame.ui;
+		uniforms.window[0] = (float)frame.sdr_curve;
+		uniforms.window[3] = frame.output == XGPU_HDR_OUTPUT_SDR ? 0.0f : frame.black;
+		uniforms.gamut[0] = frame.output != XGPU_HDR_OUTPUT_SDR && frame.gamut ? 1.0f : 0.0f;
+		uniforms.gamut[1] = frame.gamut_target;
 		[encoder setRenderPipelineState:presentation.edr_pipeline];
 		[encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:XGPU_METAL_BUFFER_DRAW_UNIFORMS];
 		[encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 	}
-	else if (drawable.texture.pixelFormat == MTLPixelFormatBGRA8Unorm && gamma_power() > 0.0f)
+	else if (drawable.texture.pixelFormat == MTLPixelFormatBGRA8Unorm && presentation.sdr_pipeline &&
+		(gamma_power() > 0.0f || picture.pixelFormat == MTLPixelFormatRGBA16Float ||
+		picture.pixelFormat == MTLPixelFormatRGBA16Unorm || area_scaled(picture, viewport)))
 	{
-		/* display.gamma: the frame curved as it is drawn into the SDR
-		layer (no pass of its own: this is the frame's last) */
+		/* display.gamma, or a half-float or 16-bit frame (display.hdr "on"
+		over SDR, display.output_depth): the frame curved and dithered to 8
+		bits as it is drawn into the SDR layer (no pass of its own: this is
+		the frame's last, #1108); a frame larger than the viewport, scaled
+		down by its area there (#1117) */
 		struct xgpu_metal_post_uniforms uniforms;
+		float power = gamma_power();
 
 		memset(&uniforms, 0, sizeof(uniforms));
 		uniforms.metrics[0] = (float)viewport.originX;
 		uniforms.metrics[1] = (float)viewport.originY;
 		uniforms.metrics[2] = 1.0f / (float)viewport.width;
 		uniforms.metrics[3] = 1.0f / (float)viewport.height;
-		uniforms.bounds[0] = gamma_power();
-		[encoder setRenderPipelineState:presentation.gamma_pipeline];
+		uniforms.bounds[0] = (float)picture.width;
+		uniforms.bounds[1] = (float)picture.height;
+		uniforms.bounds[2] = uniforms.bounds[3] = 1.0f;
+		uniforms.hdr[0] = uniforms.hdr[1] = uniforms.hdr[3] = 1.0f;
+		uniforms.hdr[2] = (float)XGPU_HDR_OUTPUT_SDR;
+		uniforms.window[1] = 255.0f;
+		uniforms.window[2] = power > 0.0f ? power : 1.0f;
+		[encoder setRenderPipelineState:presentation.sdr_pipeline];
 		[encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:XGPU_METAL_BUFFER_DRAW_UNIFORMS];
 		[encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 	}
@@ -2321,6 +2397,7 @@ int host_metal_window_open(uint32_t window)
 	presentation.layer = (__bridge CAMetalLayer *)SDL_Metal_GetLayer(presentation.view);
 	presentation.layer.device = xgpu_metal_device();
 	presentation.layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+	layer_space_set(NO);
 	/* (read back for HALO_LOADING_CAPTURE_DIR's pictures of the screen:
 	loading_screen_capture) */
 	presentation.layer.framebufferOnly = !getenv("HALO_LOADING_CAPTURE_DIR");
@@ -2392,15 +2469,15 @@ int host_metal_window_open(uint32_t window)
 	if (!presentation.edr_pipeline)
 		host_logf(HOST_LOG_WARN, "metal: no HDR presentation (%s): the window stays SDR",
 			error ? error.localizedDescription.UTF8String : "its functions");
-	/* display.gamma: the presentation into an SDR layer with its curve
-	(tools/vulkan_post_shaders.py's GLSL: xgpu_metal_post_shaders.h) */
+	/* display.gamma and the dither: the presentation into an SDR layer by
+	the frame's last pass (xgpu_hdr.c's GLSL: xgpu_metal_post_shaders.h) */
 	error = nil;
 	descriptor = xgpu_metal_present_descriptor();
 	descriptor.vertexFunction = post_function(XGPU_METAL_POST_VERTEX);
-	descriptor.fragmentFunction = post_function(XGPU_METAL_POST_GAMMA);
-	presentation.gamma_pipeline = descriptor.vertexFunction && descriptor.fragmentFunction ?
+	descriptor.fragmentFunction = post_function(XGPU_METAL_POST_HDR_ENCODE);
+	presentation.sdr_pipeline = descriptor.vertexFunction && descriptor.fragmentFunction ?
 		[xgpu_metal_device() newRenderPipelineStateWithDescriptor:descriptor error:&error] : nil;
-	if (!presentation.gamma_pipeline)
+	if (!presentation.sdr_pipeline)
 		host_logf(HOST_LOG_WARN, "metal: no display.gamma (%s): the frame is shown as drawn",
 			error ? error.localizedDescription.UTF8String : "its functions");
 	display_hdr_read();

@@ -138,6 +138,17 @@ enum
 /* every stage's texture looked at again (stream.textures_dirty) */
 #define TEXTURES_ALL 15u
 
+/* (debug.pass_times, the performance overlay) the graphics settings whose
+passes are labeled by them (xgpu_vulkan_pass_owner): display.anti_aliasing
+(FXAA, SMAA, MSAA's resolve), display.panini, display.ambient_occlusion's
+pre-pass, and the frame's last pass (its composition, encoding, present) */
+#define PASS_OWNER_FXAA "FXAA"
+#define PASS_OWNER_SMAA "SMAA"
+#define PASS_OWNER_MSAA_RESOLVE "MSAA RESOLVE"
+#define PASS_OWNER_PANINI "PANINI"
+#define PASS_OWNER_AO "AO"
+#define PASS_OWNER_FINAL "FINAL PASS"
+
 struct stream_target
 {
 	struct xgpu_vulkan_image *image;
@@ -245,13 +256,16 @@ static struct
 	int uniforms_set, uniforms_dirty;
 	/* (the constant depth bias the uniforms were made with) */
 	float depth_bias;
-	/* the uniforms uploaded have the VR effects' views (effect_views), for
+	/* the uniforms uploaded have the VR effects' views (effect_views: 1,
+	the eyes'; 2, a flat screen's one), for
 	the projection as it is; and the views, made for the projection, the
 	screen conversion, the viewport, the depth range and the eyes as they
 	are (effect_valid), and the conversion's uniforms they were made for */
 	int uniforms_effect, effect_valid;
 	float effect_unproject[4][4][4], effect_eye[4][4];
 	float effect_scale[4], effect_offset[4], effect_screen_offset;
+	/* (and made for a flat screen's one view: effect_views) */
+	int effect_flat;
 	float constants[192][4];
 	/* the registers set since the constants were last uploaded, and those
 	that upload has (bit n of word n / 64: c[n], from c[-96]) */
@@ -497,7 +511,8 @@ static struct xgpu_vulkan_image *target_image_make(const struct stream_target *t
 	memset(&description, 0, sizeof(description));
 	description.type = target->layers > 1 ? XGPU_VULKAN_IMAGE_2D_ARRAY : XGPU_VULKAN_IMAGE_2D;
 	description.format = target->depth ? XGPU_VULKAN_FORMAT_D24S8 :
-		target->format == XGPU_VULKAN_FORMAT_RGBA16F ? XGPU_VULKAN_FORMAT_RGBA16F : XGPU_VULKAN_FORMAT_BGRA8;
+		target->format == XGPU_VULKAN_FORMAT_RGBA16F || target->format == XGPU_VULKAN_FORMAT_RGBA16 ? target->format :
+		XGPU_VULKAN_FORMAT_BGRA8;
 	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET;
 	if (description.format == XGPU_VULKAN_FORMAT_RGBA16F)
 		description.usage |= XGPU_VULKAN_USAGE_INPUT;
@@ -539,7 +554,8 @@ static void stream_target_create(void *context, const struct xgpu_stream_target_
 	target->layers = record->layers ? record->layers : 1;
 	target->depth = record->depth != 0;
 	target->format = record->format == XGPU_FORMAT_RGBA16F && stream.capabilities.color_read && !target->depth ?
-		XGPU_VULKAN_FORMAT_RGBA16F : XGPU_VULKAN_FORMAT_BGRA8;
+		XGPU_VULKAN_FORMAT_RGBA16F : record->format == XGPU_FORMAT_RGBA16 && stream.capabilities.deep_sdr &&
+		!target->depth ? XGPU_VULKAN_FORMAT_RGBA16 : XGPU_VULKAN_FORMAT_BGRA8;
 	target->image = target_image_make(target, 0);
 	if (!target->image)
 	{
@@ -700,7 +716,11 @@ static void stream_target_multisample(void *context, const struct xgpu_stream_ta
 static void stream_target_resolve(void *context, uint32_t number)
 {
 	(void)context;
+	/* (debug.pass_times: display.anti_aliasing's MSAA, its resolve where
+	it is no part of the pass before it) */
+	xgpu_vulkan_pass_owner(PASS_OWNER_MSAA_RESOLVE);
 	target_resolve(target_get(number));
+	xgpu_vulkan_pass_owner(NULL);
 }
 
 /* the images draws go to: the targets' multisampled attachments where the
@@ -780,7 +800,7 @@ static void stream_set_targets(void *context, const struct xgpu_stream_set_targe
 
 static void stream_clear(void *context, const struct xgpu_stream_clear *record)
 {
-	uint32_t parts = record->flags & 0x7f;
+	uint32_t parts = record->flags & 0xff;
 	uint64_t before;
 
 	(void)context;
@@ -959,7 +979,7 @@ static struct xgpu_vulkan_image *feedback_copy(uint32_t number, struct stream_ta
 		memset(&made, 0, sizeof(made));
 		made.type = target->layers > 1 ? XGPU_VULKAN_IMAGE_2D_ARRAY : XGPU_VULKAN_IMAGE_2D;
 		made.format = source->format;
-		made.usage = XGPU_VULKAN_USAGE_SAMPLED;
+		made.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_COPIED;
 		made.width = target->width;
 		made.height = target->height;
 		made.depth_or_layers = target->layers;
@@ -1018,7 +1038,7 @@ static struct xgpu_vulkan_image *composite_get(const struct host_render_texture_
 		memset(&made, 0, sizeof(made));
 		made.type = layers > 1 ? XGPU_VULKAN_IMAGE_2D_ARRAY : XGPU_VULKAN_IMAGE_2D;
 		made.format = format;
-		made.usage = XGPU_VULKAN_USAGE_SAMPLED;
+		made.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_COPIED;
 		made.width = stage->width;
 		made.height = stage->height;
 		made.depth_or_layers = layers;
@@ -1389,8 +1409,9 @@ reading and writing its target as a storage image (xgpu_spirv_options
 interlock), where the device's reads are not in rasterization order and
 the draw can take its depth and stencil tests before its shader: it writes
 neither, nor replaces its depth. Not a VR effect's nor a view of several
-eyes' (the VR mode draws SDR). Else its triangles over the same pixel are
-unordered (docs/hdr.md, "ceiling"). */
+eyes' (the VR mode draws SDR); a flat screen's soft effect's
+(display.soft_particles) can be, its fade before the blend. Else its
+triangles over the same pixel are unordered (docs/hdr.md, "ceiling"). */
 static int interlocked(const struct xgpu_stream_pipeline_define *definition)
 {
 	const struct xgpu_stream_pipeline_key *key = &definition->key;
@@ -1398,7 +1419,8 @@ static int interlocked(const struct xgpu_stream_pipeline_define *definition)
 
 	if (key->color_format != XGPU_FORMAT_RGBA16F || !stream.capabilities.color_read ||
 		!XGPU_HDR_SHADER_BLENDS(key->pixel.hdr) || stream.capabilities.raster_order ||
-		!stream.capabilities.pixel_interlock || key->views > 1 || key->pixel.vr_effect)
+		!stream.capabilities.pixel_interlock || key->views > 1 ||
+		(key->pixel.vr_effect && key->views != XGPU_MULTIVIEW_NONE))
 		return 0;
 	if (key->depth_test && key->depth_write)
 		return 0;
@@ -1588,9 +1610,11 @@ static int stream_pipeline(void *context, uint32_t id, const struct xgpu_stream_
 	pipeline->cull_front = key->cull_front;
 	pipeline->fill = key->fill;
 	pipeline->depth_bias = key->depth_bias;
-	/* (the targets' formats: XGPU_FORMAT_NONE, _BGRA8, _D24S8, _RGBA16F) */
+	/* (the targets' formats: XGPU_FORMAT_NONE, _BGRA8, _D24S8, _RGBA16F,
+	_RGBA16) */
 	pipeline->color_format = key->color_format == XGPU_FORMAT_BGRA8 ? XGPU_VULKAN_FORMAT_BGRA8 :
 		key->color_format == XGPU_FORMAT_RGBA16F && stream.capabilities.color_read ? XGPU_VULKAN_FORMAT_RGBA16F :
+		key->color_format == XGPU_FORMAT_RGBA16 && stream.capabilities.deep_sdr ? XGPU_VULKAN_FORMAT_RGBA16 :
 		XGPU_VULKAN_FORMAT_NONE;
 	/* (display.hdr: a tag that blends in the shader, which reads the pixel
 	it draws over: the pipeline's blending off) */
@@ -1651,19 +1675,36 @@ eyes', or foveated the eyes' peripheries and insets, as the uniforms' eye
 corrections and insets have them (host_vulkan_vr_uniforms, made first), for
 a projection (c[-96] to c[-93], c[-38], c[-37]) and the screen conversion,
 in the viewport and depth range drawn with; their clip transforms into
-clip (NULL: not wanted). The count made. */
+clip (NULL: not wanted). flat: a flat screen's one view instead
+(display.soft_particles), the game's own. The count made. */
 static int effect_views(const struct xgpu_spirv_uniforms *to, const float projection[6][4], const float scale[4],
-	const float offset[4], float screen_offset, float (*unproject)[4][4], float (*eye)[4], float (*clip)[4][4])
+	const float offset[4], float screen_offset, int flat, float (*unproject)[4][4], float (*eye)[4], float (*clip)[4][4])
 {
-#ifdef HALO_VR
 	struct xgpu_vulkan_effects_view made;
-	int foveated = host_vulkan_vr_foveated(), view, count = 0;
 	float depth_range[2];
+#ifdef HALO_VR
+	int foveated = host_vulkan_vr_foveated(), view, count = 0;
+#endif
 
 	depth_range[0] = stream.dynamic.depth_range[0] >= 0.0f && stream.dynamic.depth_range[0] <= 1.0f ?
 		stream.dynamic.depth_range[0] : 0.0f;
 	depth_range[1] = stream.dynamic.depth_range[1] >= 0.0f && stream.dynamic.depth_range[1] <= 1.0f ?
 		stream.dynamic.depth_range[1] : 1.0f;
+	/* (a flat screen's, display.soft_particles: one view, the game's own,
+	no eye's correction nor inset) */
+	if (flat)
+	{
+		(void)to;
+		if (!xgpu_vulkan_effects_view(projection, scale, offset, screen_offset, NULL, NULL, stream.dynamic.viewport,
+			depth_range, &made))
+			return 0;
+		memcpy(unproject[0], made.unproject, sizeof(made.unproject));
+		memcpy(eye[0], made.eye, sizeof(made.eye));
+		if (clip)
+			memcpy(clip[0], made.clip, sizeof(made.clip));
+		return 1;
+	}
+#ifdef HALO_VR
 	for (view = 0; view < (foveated ? 4 : 2); view++)
 	{
 		if (!xgpu_vulkan_effects_view(projection, scale, offset, screen_offset, to->eye_correction[foveated ? view >> 1 :
@@ -1678,13 +1719,6 @@ static int effect_views(const struct xgpu_spirv_uniforms *to, const float projec
 	return count;
 #else
 	(void)to;
-	(void)projection;
-	(void)scale;
-	(void)offset;
-	(void)screen_offset;
-	(void)unproject;
-	(void)eye;
-	(void)clip;
 	return 0;
 #endif
 }
@@ -1726,12 +1760,14 @@ static int uniforms_update(const struct stream_pipeline *entry)
 {
 	uint64_t serial = xgpu_vulkan_serial();
 	int effect = entry->effect;
+	/* (display.soft_particles: a flat screen's effect, of no views) */
+	int effect_flat = effect && stream.definition && stream.definition->key.views == XGPU_MULTIVIEW_NONE;
 	/* (the constant depth bias, reversed depth's: the pipeline's and the
 	dynamic state's) */
 	float depth_bias = XGPU_VULKAN_REVERSED_DEPTH && stream.definition ?
 		xgpu_reversed_depth_bias(stream.definition->key.depth_bias, stream.dynamic.depth_bias[1]) : 0.0f;
 
-	if (effect && !stream.uniforms_effect)
+	if (effect && stream.uniforms_effect != 1 + effect_flat)
 		stream.uniforms_dirty = 1;
 	if (depth_bias != stream.depth_bias)
 	{
@@ -1800,7 +1836,7 @@ static int uniforms_update(const struct stream_pipeline *entry)
 			/* (made again only where what they are made of changed) */
 			if (!stream.effect_valid || memcmp(stream.effect_scale, from->viewport_scale, sizeof(stream.effect_scale)) ||
 				memcmp(stream.effect_offset, from->viewport_offset, sizeof(stream.effect_offset)) ||
-				stream.effect_screen_offset != from->screen_offset)
+				stream.effect_screen_offset != from->screen_offset || stream.effect_flat != effect_flat)
 			{
 				float projection[6][4];
 
@@ -1809,15 +1845,16 @@ static int uniforms_update(const struct stream_pipeline *entry)
 				memset(stream.effect_unproject, 0, sizeof(stream.effect_unproject));
 				memset(stream.effect_eye, 0, sizeof(stream.effect_eye));
 				effect_views(to, (const float (*)[4])projection, from->viewport_scale, from->viewport_offset,
-					from->screen_offset, stream.effect_unproject, stream.effect_eye, NULL);
+					from->screen_offset, effect_flat, stream.effect_unproject, stream.effect_eye, NULL);
 				memcpy(stream.effect_scale, from->viewport_scale, sizeof(stream.effect_scale));
 				memcpy(stream.effect_offset, from->viewport_offset, sizeof(stream.effect_offset));
 				stream.effect_screen_offset = from->screen_offset;
+				stream.effect_flat = effect_flat;
 				stream.effect_valid = 1;
 			}
 			memcpy(to->effect_unproject, stream.effect_unproject, sizeof(to->effect_unproject));
 			memcpy(to->effect_eye, stream.effect_eye, sizeof(to->effect_eye));
-			stream.uniforms_effect = 1;
+			stream.uniforms_effect = 1 + effect_flat;
 		}
 		stream.uniforms_dirty = 0;
 		stream.uniforms_uploaded = serial;
@@ -2110,7 +2147,10 @@ static int effect_textures(struct xgpu_vulkan_texture textures[4])
 	sampler.mip = XGPU_VULKAN_MIP_NONE;
 	sampler.address[0] = sampler.address[1] = sampler.address[2] = XGPU_VULKAN_ADDRESS_CLAMP;
 	sampler.anisotropy = 1;
-	textures[XGPU_SPIRV_EFFECT_DEPTH_BINDING].kind = XGPU_VULKAN_IMAGE_2D_ARRAY;
+	/* (a flat screen's, display.soft_particles: its one layer, as the
+	shader samples it: xgpu_spirv.c's effect_depth_arrayed) */
+	textures[XGPU_SPIRV_EFFECT_DEPTH_BINDING].kind = stream.definition &&
+		stream.definition->key.views == XGPU_MULTIVIEW_NONE ? XGPU_VULKAN_IMAGE_2D : XGPU_VULKAN_IMAGE_2D_ARRAY;
 	textures[XGPU_SPIRV_EFFECT_DEPTH_BINDING].sampler = xgpu_vulkan_sampler(&sampler);
 	textures[XGPU_SPIRV_EFFECT_DEPTH_BINDING].image = NULL;
 	if (depth && depth->depth)
@@ -2829,7 +2869,7 @@ static int glow_constants(const struct xgpu_stream_dynamic_lights_halos *record,
 	float clip[4][4][4], forward[3], length, near_point[4], ahead = 0.0f;
 	const float (*unproject)[4] = (const float (*)[4])uniforms->effect_unproject[0];
 	int views = effect_views(uniforms, (const float (*)[4])record->projection, record->viewport_scale,
-		record->viewport_offset, record->screen_offset, uniforms->effect_unproject, uniforms->effect_eye, clip), view, row,
+		record->viewport_offset, record->screen_offset, 0, uniforms->effect_unproject, uniforms->effect_eye, clip), view, row,
 		axis;
 
 	if (!views)
@@ -3018,6 +3058,8 @@ static void stream_anti_aliasing_prepare(void *context, uint32_t smaa)
 	frames; queued as a map is prepared; logged if they cannot be; for
 	display.hdr's half floats too, while the frames are HDR) */
 	(void)xgpu_vulkan_post_prepare(smaa != 0, XGPU_VULKAN_FORMAT_BGRA8, stream.preparing);
+	if (stream.capabilities.deep_sdr)
+		(void)xgpu_vulkan_post_prepare(smaa != 0, XGPU_VULKAN_FORMAT_RGBA16, stream.preparing);
 	if (stream.hdr_active)
 		(void)xgpu_vulkan_post_prepare(smaa != 0, XGPU_VULKAN_FORMAT_RGBA16F, stream.preparing);
 }
@@ -3042,7 +3084,9 @@ static void stream_anti_alias(void *context, const struct xgpu_stream_anti_alias
 	if (target->multisampled)
 		return;
 	target->written++;
+	xgpu_vulkan_pass_owner(record->smaa ? PASS_OWNER_SMAA : PASS_OWNER_FXAA);
 	xgpu_vulkan_post_anti_alias(record->smaa != 0, target->image, 0, record->corners);
+	xgpu_vulkan_pass_owner(NULL);
 	/* (the stream's targets again, for what follows) */
 	targets_bind();
 }
@@ -3069,11 +3113,13 @@ static void stream_panini(void *context, const struct xgpu_stream_panini *record
 		(void)xgpu_vulkan_post_panini_prepare(target->format, xgpu_vulkan_image_description(into)->samples, 1);
 		return;
 	}
+	xgpu_vulkan_pass_owner(PASS_OWNER_PANINI);
 	target_resolve(target);
 	target->written++;
 	if (xgpu_vulkan_post_panini(target->image, into, 0, record->corners, record->projection) &&
 		into == target->multisampled)
 		target->unresolved = 1;
+	xgpu_vulkan_pass_owner(NULL);
 	/* (the stream's targets again, for what follows) */
 	targets_bind();
 }
@@ -3379,6 +3425,8 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 		xgpu_vulkan_world_ao_set_pixels(NULL);
 		if (!target || !prepass_shaders() || !prepass_tables())
 			return;
+		/* (debug.pass_times: the pre-pass's draws and its pass, to the END) */
+		xgpu_vulkan_pass_owner(PASS_OWNER_AO);
 		prepass.inputs = prepass_image(prepass.inputs, XGPU_VULKAN_FORMAT_RGBA32_UINT, target->width, target->height);
 		prepass.depth = prepass_image(prepass.depth, XGPU_VULKAN_FORMAT_D24S8, target->width, target->height);
 		if (!prepass.inputs || !prepass.depth)
@@ -3455,6 +3503,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 				xgpu_vulkan_world_ao_set_pixels(prepass.pixels);
 			}
 		}
+		xgpu_vulkan_pass_owner(NULL);
 		targets_bind();
 		return;
 	}
@@ -3462,6 +3511,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 	if (prepass.active)
 	{
 		prepass.active = 0;
+		xgpu_vulkan_pass_owner(NULL);
 		targets_bind();
 	}
 	xgpu_vulkan_world_ao_set_pixels(NULL);
@@ -3488,6 +3538,42 @@ static void stream_gamma(void *context, uint32_t gamma)
 	(void)context;
 	memcpy(&value, &gamma, sizeof(value));
 	xgpu_vulkan_gamma(value);
+}
+
+/* display.render_scale: the core's present scales a smaller frame up
+sharply */
+static void stream_sharp_upscale(void *context, uint32_t sharp)
+{
+	(void)context;
+	xgpu_vulkan_sharp_upscale(sharp != 0);
+}
+
+/* debug.timings: the passes timed (xgpu_vulkan_pass_times_follow) */
+static void stream_pass_times(void *context, uint32_t frames)
+{
+	(void)context;
+	xgpu_vulkan_pass_times_follow((int)frames);
+}
+
+/* display.hdr_gamut: the encoding's gamut */
+static void stream_hdr_gamut(void *context, uint32_t value)
+{
+	(void)context;
+	xgpu_vulkan_hdr_gamut((int)value);
+}
+
+/* display.hdr_peak_nits: the encoding's peak */
+static void stream_hdr_peak_nits(void *context, uint32_t value)
+{
+	(void)context;
+	xgpu_vulkan_hdr_peak_nits((int)value);
+}
+
+/* display.hdr_sdr_curve: the encoding's SDR curve */
+static void stream_hdr_sdr_curve(void *context, uint32_t curve)
+{
+	(void)context;
+	xgpu_vulkan_hdr_sdr_curve((int)curve);
 }
 
 static void stream_hdr(void *context, const struct xgpu_stream_hdr *record)
@@ -3529,9 +3615,10 @@ static void stream_tone_map(void *context, const struct xgpu_stream_tone_map *re
 	xgpu_vulkan_hdr_frame(&frame);
 	hdr[0] = (float)frame.mode;
 	hdr[1] = frame.peak;
-	/* (the view's light over the UI's white) */
+	/* (the view's light over the UI's white; the display's full-frame
+	peak, 0 none) */
 	hdr[2] = frame.ui;
-	hdr[3] = 0.0f;
+	hdr[3] = frame.full_frame;
 	target->written++;
 	if (color_image == target->multisampled)
 		target->unresolved = 1;
@@ -3579,7 +3666,10 @@ static void stream_frame_end(void *context)
 	(void)context;
 	world_make_some();
 	prepass.twins_made = 0;
+	xgpu_vulkan_pass_owner(PASS_OWNER_MSAA_RESOLVE);
 	target_resolve(back_buffer);
+	/* (debug.pass_times: the frame's composition, encoding and present) */
+	xgpu_vulkan_pass_owner(PASS_OWNER_FINAL);
 #ifdef HALO_VR
 	/* (the headset shows the frames: the window, hidden, is not presented
 	to, which could wait for a display that never takes a frame) */
@@ -3590,6 +3680,7 @@ static void stream_frame_end(void *context)
 	}
 #endif
 	xgpu_vulkan_frame_end(back_buffer ? back_buffer->image : NULL, present_window);
+	xgpu_vulkan_pass_owner(NULL);
 	/* (debug.load_trace: each frame's end on the render thread, whose
 	spacing tools/load_benchmark.py reads as the frames' times after a load) */
 	if (stream.trace_frames)
@@ -3669,6 +3760,12 @@ static void stream_wait(void *context, uint64_t fence)
 	xgpu_vulkan_wait(fence);
 }
 
+static int stream_fence_ready(void *context, uint64_t fence)
+{
+	(void)context;
+	return xgpu_vulkan_fence_ready(fence);
+}
+
 static void stream_initialize(void *context, struct xgpu_stream_capabilities *capabilities)
 {
 	(void)context;
@@ -3677,8 +3774,15 @@ static void stream_initialize(void *context, struct xgpu_stream_capabilities *ca
 	capabilities->largest_target = (int32_t)stream.capabilities.largest_target;
 	capabilities->most_samples = (int32_t)stream.capabilities.samples;
 	capabilities->most_anisotropy = (int32_t)stream.capabilities.anisotropy;
-	/* (visibility counts from occlusion queries, not the pixel shaders) */
-	capabilities->sample_counting = 0;
+	/* (visibility counts from occlusion queries, not the pixel shaders, but
+	where the device's queries are the costlier) */
+	capabilities->sample_counting = stream.capabilities.shader_visibility != 0;
+	if (capabilities->sample_counting)
+		xgpu_vulkan_visibility_count_samples(1);
+	capabilities->cutout_prepass = (uint8_t)((stream.capabilities.alpha_test_drop ? 1 : 0) |
+		(stream.capabilities.cutout_prepass ? 2 : 0));
+	capabilities->clear_alone = stream.capabilities.clear_alone != 0;
+	capabilities->draw_bounds = stream.capabilities.draw_bounds != 0;
 	capabilities->bgra_vertex_colors = 1;
 	capabilities->base_vertex = 1;
 	capabilities->sample_mask = 1;
@@ -3692,6 +3796,15 @@ static void stream_initialize(void *context, struct xgpu_stream_capabilities *ca
 	capabilities->hdr = stream.capabilities.color_read != 0;
 	/* (display.ambient_occlusion "ray_traced": xgpu_vulkan_rt.c) */
 	capabilities->ray_queries = stream.capabilities.ray_queries != 0;
+	/* (display.output_depth: RGBA16's 16-bit channels) */
+	capabilities->deep_sdr = stream.capabilities.deep_sdr != 0;
+	/* (display.soft_particles: the VR effects' soft fade in a draw of no
+	views, the depth target sampled where it is, in a pass that writes none
+	of it: effect_textures. Not Android's: a phone's tile GPU would store
+	and load its tiles at each such pass) */
+#ifndef __ANDROID__
+	capabilities->soft_effects = 1;
+#endif
 	snprintf(capabilities->device, sizeof(capabilities->device), "%s", stream.capabilities.device);
 }
 
@@ -3793,6 +3906,10 @@ const struct host_render_backend *xgpu_vulkan_stream_backend(void)
 		backend.open = stream_open;
 		backend.fence = stream_fence;
 		backend.wait = stream_wait;
+		/* (else the render thread waits for each frame's fence:
+		HALO_VULKAN_FENCE_WAIT) */
+		if (stream.capabilities.completion_told && xgpu_vulkan_completion_notify(host_render_stream_gpu_completed))
+			backend.fence_ready = stream_fence_ready;
 		backend.initialize = stream_initialize;
 		backend.target_create = stream_target_create;
 		backend.target_delete = stream_target_delete;
@@ -3840,6 +3957,11 @@ const struct host_render_backend *xgpu_vulkan_stream_backend(void)
 		backend.tone_map = stream_tone_map;
 		backend.picture_top = stream_picture_top;
 		backend.gamma = stream_gamma;
+		backend.sharp_upscale = stream_sharp_upscale;
+		backend.hdr_sdr_curve = stream_hdr_sdr_curve;
+		backend.hdr_peak_nits = stream_hdr_peak_nits;
+		backend.hdr_gamut = stream_hdr_gamut;
+		backend.pass_times = stream_pass_times;
 		backend.panini = stream_panini;
 		/* display.ambient_occlusion "world" (#578, docs/world-ao.md): the
 		field's 3D image (XGPU_SPIRV_BINDING_WORLD_SDF) and the window's block
