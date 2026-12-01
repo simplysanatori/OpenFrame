@@ -501,6 +501,10 @@ static struct
 	real_point3d watching_host_position;
 	real_vector3d watching_host_forward;
 	long heard_time;
+	/* the host fade last started here, by its start time; none until the
+	first presentation played (fade_known), as a fade begun at the game's
+	first tick, time 0, is one too */
+	boolean fade_known;
 	long fade_start_time;
 	/* the host's presentations as they arrived, by the host's tick; the
 	newest tick heard and the tick last played (nothing is played until
@@ -3376,6 +3380,18 @@ void network_coop_note_object_effect(
 	event->value = marker_index;
 }
 
+/* A client that has not played the host's presentation yet doesn't know
+whether a cutscene is starting: as a map starts, or after a revert, it would
+show its own player's view, spectating the host, for the ticks before the
+host's first presentation arrives, then cut to the cutscene. The screen is
+held black meanwhile, as the original holds a cutscene's start; the host's
+fade takes over with the first presentation played. */
+boolean network_coop_presentation_pending(
+	void)
+{
+	return coop_client() && !coop_presentation.playing;
+}
+
 boolean network_coop_skip_offered(
 	void)
 {
@@ -3510,8 +3526,8 @@ void network_coop_reverted(
 		game_state_port_restamp_revert_time();
 		hs_runtime_port_shift_sleep_times(ticks);
 	}
-	/* (the dropships' riders kept are of the game state reverted from) */
-	coop_enemies_reset();
+	/* (the extra enemies' waits and the dropships' riders kept are the
+	reverted state's: game_state.c's after_load, coop_enemies.c) */
 	network_distributed_reverted();
 	error(_error_silent, "co-op: reverted %ld ticks, clock kept at %ld", ticks, now);
 	event_new(_coop_event_reverted);
@@ -3604,9 +3620,11 @@ looked for each sixth tick, comes a tick sooner) */
 void network_coop_tick_end(
 	void)
 {
+	/* (a local campaign's BIGGER BATTLES' too: coop_enemies.c, nothing
+	without them) */
+	coop_enemies_update();
 	if (!coop_host())
 		return;
-	coop_enemies_update();
 	coop_pickups_update();
 	coop_vehicles_update();
 }
@@ -4124,7 +4142,7 @@ static void client_presentation_apply(
 	}
 
 	/* start each new fade, backdated to when the host started it */
-	if (presentation->fade_start_time != coop_presentation.fade_start_time)
+	if (!coop_presentation.fade_known || presentation->fade_start_time != coop_presentation.fade_start_time)
 	{
 		real_rgb_color color;
 
@@ -4135,6 +4153,7 @@ static void client_presentation_apply(
 			TEST_FLAG(presentation->flags, _presentation_fading_out_bit),
 			game_time_get() - presentation->fade_elapsed);
 		coop_presentation.fade_start_time = presentation->fade_start_time;
+		coop_presentation.fade_known = TRUE;
 	}
 
 	skip_vote.offered = TEST_FLAG(presentation->flags, _presentation_skippable_bit);

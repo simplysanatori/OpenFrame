@@ -64,8 +64,13 @@ structure's 3D BSP, from which a pixel finds its cluster
 #include "structures/structures.h"
 #include "structures/structure_bsp_definitions.h"
 #include "physics/bsp3d.h"
+#include "tag_files/tag_groups.h"
 #include "light_sources.h"
+#include "rt_shadows.h"
+#include "world_rt.h"
 
+#include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -75,6 +80,7 @@ int config_boolean(const char *name);
 void platform_log(const char *format, ...);
 /* port/linux/src (the computer's clock) */
 unsigned long long platform_shared_clock_microseconds(void);
+void dynamic_lights_clusters(long rasterizer_light_index, short count, short const *clusters);
 /* port/linux/game/door_portals.c */
 short door_portals_clusters_in_sphere(short cluster_index, real_point3d const *position, real radius,
 	short maximum_count, short *clusters);
@@ -90,6 +96,19 @@ static struct
 	real brightness[MAXIMUM_LIGHTS_PER_WINDOW];
 	/* (debug.dynamic_lights_log: where the game placed it, at the tick) */
 	real_point3d tick_position[MAXIMUM_LIGHTS_PER_WINDOW];
+	/* display.shadows "ray_traced": its object's owner among the ray-traced
+	scene's instances (its ultimate parent's: a muzzle flash's the unit
+	holding the weapon; dynamic_lights_owner), which its shadows' rays leave
+	out; 0 none */
+	unsigned long owners[MAXIMUM_LIGHTS_PER_WINDOW];
+	/* what it is from frame to frame (DYNAMIC_LIGHTS_KEY_*: its light's
+	handle, a copy's, an own light's; 0 not known), and the object it is
+	on (NONE none) */
+	unsigned long long keys[MAXIMUM_LIGHTS_PER_WINDOW];
+	long objects[MAXIMUM_LIGHTS_PER_WINDOW];
+	/* a glow standing in for what the lightmap lights (light_sources.c's
+	baked: no shadow) */
+	boolean baked[MAXIMUM_LIGHTS_PER_WINDOW];
 	struct halo_dynamic_light lights[MAXIMUM_LIGHTS_PER_WINDOW];
 	unsigned long frame;
 	/* each light whose clusters were noted (dynamic_lights_clusters; one
@@ -97,12 +116,31 @@ static struct
 	that reach it */
 	boolean clusters_noted[MAXIMUM_LIGHTS_PER_WINDOW];
 	unsigned int cluster_masks[HALO_DYNAMIC_LIGHTS_CLUSTERS][4];
+	/* the frame's copies of the game's lights on their other markers
+	(dynamic_lights_copy): whose copy (its rasterizer light), where */
+	struct
+	{
+		long rasterizer_light_index;
+		real_point3d position;
+		real_vector3d axis;
+	} copies[MAXIMUM_LIGHTS_PER_WINDOW];
+	short copy_count;
 	/* the structure whose BSP the renderer has (dynamic_lights_world) */
 	void const *world_nodes;
 	long world_node_count;
 	void const *world_leaves;
 	long world_leaf_count;
 } dynamic_lights;
+
+/* a light's key (dynamic_lights.keys): the game's (its light's handle), a
+copy of one on another marker, or one of the port's own (light_sources.c's
+key, which has its kind in its top byte, 1 to 3) */
+#define DYNAMIC_LIGHTS_KEY_GAME (4ull << 56)
+#define DYNAMIC_LIGHTS_KEY_COPY (5ull << 56)
+/* the flashlight on the models: how much farther it reaches than its
+radius, and how much brighter (its color, the game's 0 to 1) */
+#define DYNAMIC_LIGHTS_FLASHLIGHT_REACH 2.0f
+#define DYNAMIC_LIGHTS_FLASHLIGHT_BRIGHTNESS 1.8f
 
 typedef char dynamic_lights_clusters_fit[HALO_DYNAMIC_LIGHTS_CLUSTERS >= MAXIMUM_CLUSTERS_PER_STRUCTURE ? 1 : -1];
 typedef char dynamic_lights_lights_fit[HALO_DYNAMIC_LIGHTS_MAXIMUM >= MAXIMUM_LIGHTS_PER_WINDOW ? 1 : -1];
@@ -123,6 +161,35 @@ void dynamic_lights_note(
 	dynamic_lights.cone_scale[rasterizer_light_index] = cone_scale;
 	dynamic_lights.cone_offset[rasterizer_light_index] = cone_offset;
 	dynamic_lights.tick_position[rasterizer_light_index] = *tick_position;
+	dynamic_lights.objects[rasterizer_light_index] = NONE;
+}
+
+/* a rasterizer light just submitted: the object it is on (NONE none),
+whose collision meshes do not shadow it (display.shadows "ray_traced") */
+void dynamic_lights_owner(
+	long rasterizer_light_index,
+	long object_index)
+{
+	if (rasterizer_light_index < 0 || rasterizer_light_index >= MAXIMUM_LIGHTS_PER_WINDOW)
+		return;
+	/* (an object freed before its light: no owner, none climbed to) */
+	if (object_index != NONE && !object_try_and_get(object_index))
+		object_index = NONE;
+	dynamic_lights.owners[rasterizer_light_index] = object_index != NONE && rt_shadows_on() ?
+		world_rt_owner(object_get_ultimate_parent(object_index)) : 0;
+	dynamic_lights.objects[rasterizer_light_index] = object_index;
+}
+
+/* a rasterizer light just submitted: the game's light it is (its handle),
+which dynamic_lights_shadowed knows it by from frame to frame */
+void dynamic_lights_identify(
+	long rasterizer_light_index,
+	long light_handle)
+{
+	if (rasterizer_light_index < 0 || rasterizer_light_index >= MAXIMUM_LIGHTS_PER_WINDOW)
+		return;
+	dynamic_lights.keys[rasterizer_light_index] = DYNAMIC_LIGHTS_KEY_GAME |
+		((unsigned long long)(unsigned long)light_handle & 0xffffffffull);
 }
 
 /* a rasterizer light just submitted: drawn brighter than the rasterizer's
@@ -134,6 +201,79 @@ void dynamic_lights_brighten(
 	if (rasterizer_light_index < 0 || rasterizer_light_index >= MAXIMUM_LIGHTS_PER_WINDOW)
 		return;
 	dynamic_lights.brightness[rasterizer_light_index] = scale;
+}
+
+/* what each of count lights is given of one light's color for the count of
+them to be as bright as the one: shared in linear light, as the renderer
+adds them (it takes each color to the power 2.2), not in the game's gamma,
+where three of a third each would be a quarter as bright */
+real dynamic_lights_share(
+	short count)
+{
+	return count > 1 ? powf((real)count, -1.0f / 2.2f) : 1.0f;
+}
+
+/* a rasterizer light just submitted: drawn again at another of its
+markers (a lens-flare-only light's, object_lights.c: its flare is drawn on
+each, a Banshee's two wings, a Ghost's three running lights), with its
+color, reach and flags, the marker's forward its axis; each copy reaches
+the clusters its sphere floods into from where it is */
+void dynamic_lights_copy(
+	long rasterizer_light_index,
+	real_point3d const *position,
+	real_vector3d const *axis)
+{
+	if (rasterizer_light_index < 0 || rasterizer_light_index >= MAXIMUM_LIGHTS_PER_WINDOW ||
+		dynamic_lights.copy_count >= MAXIMUM_LIGHTS_PER_WINDOW)
+	{
+		return;
+	}
+	dynamic_lights.copies[dynamic_lights.copy_count].rasterizer_light_index = rasterizer_light_index;
+	dynamic_lights.copies[dynamic_lights.copy_count].position = *position;
+	dynamic_lights.copies[dynamic_lights.copy_count].axis = *axis;
+	dynamic_lights.copy_count++;
+}
+
+/* the frame's copies (dynamic_lights_copy) after the game's count of
+lights, in the room they leave; the count of all */
+static long dynamic_lights_copies(
+	long count)
+{
+	long game_count = count;
+	short copy_index;
+
+	for (copy_index = 0; copy_index < dynamic_lights.copy_count && count < MAXIMUM_LIGHTS_PER_WINDOW; copy_index++)
+	{
+		struct halo_dynamic_light *out = &dynamic_lights.lights[count];
+		real_point3d const *position = &dynamic_lights.copies[copy_index].position;
+		short clusters[MAXIMUM_CLUSTERS_PER_STRUCTURE];
+		short cluster_count;
+		struct location location;
+
+		if (dynamic_lights.copies[copy_index].rasterizer_light_index >= game_count)
+			continue;
+		scenario_location_from_point(&location, position);
+		if (location.cluster_index == NONE)
+			continue;
+		*out = dynamic_lights.lights[dynamic_lights.copies[copy_index].rasterizer_light_index];
+		dynamic_lights.owners[count] = dynamic_lights.owners[dynamic_lights.copies[copy_index].rasterizer_light_index];
+		dynamic_lights.objects[count] = dynamic_lights.objects[dynamic_lights.copies[copy_index].rasterizer_light_index];
+		dynamic_lights.keys[count] = dynamic_lights.keys[dynamic_lights.copies[copy_index].rasterizer_light_index] ?
+			DYNAMIC_LIGHTS_KEY_COPY | ((unsigned long long)(copy_index + 1) << 32) |
+			(dynamic_lights.keys[dynamic_lights.copies[copy_index].rasterizer_light_index] & 0xffffffffull) : 0;
+		out->position[0] = position->x;
+		out->position[1] = position->y;
+		out->position[2] = position->z;
+		out->axis[0] = dynamic_lights.copies[copy_index].axis.i;
+		out->axis[1] = dynamic_lights.copies[copy_index].axis.j;
+		out->axis[2] = dynamic_lights.copies[copy_index].axis.k;
+		cluster_count = door_portals_clusters_in_sphere(location.cluster_index, position, out->radius,
+			MAXIMUM_CLUSTERS_PER_STRUCTURE, clusters);
+		dynamic_lights_clusters(count, MIN(cluster_count, MAXIMUM_CLUSTERS_PER_STRUCTURE), clusters);
+		count++;
+	}
+	dynamic_lights.copy_count = 0;
+	return count;
 }
 
 /* a rasterizer light just submitted: the clusters it reaches (count less
@@ -299,6 +439,10 @@ static long dynamic_lights_sources(
 		out->cone_scale = 0.0f;
 		out->cone_offset = 1.0f;
 		out->flags = source->halo ? HALO_DYNAMIC_LIGHT_HALO | HALO_DYNAMIC_LIGHT_PROJECTILE : 0;
+		dynamic_lights.owners[count] = 0;
+		dynamic_lights.objects[count] = NONE;
+		dynamic_lights.keys[count] = source->key;
+		dynamic_lights.baked[count] = source->baked;
 		dynamic_lights_clusters(count, MIN(cluster_count, MAXIMUM_CLUSTERS_PER_STRUCTURE), clusters);
 		if (!(dynamic_lights.frame % 72) && source_index < 4 && config_boolean("debug.dynamic_lights_log"))
 		{
@@ -321,6 +465,9 @@ static long dynamic_lights_sources(
 	}
 	return count;
 }
+
+static void dynamic_lights_shadowed(long count);
+long dynamic_lights_bounce(struct halo_dynamic_light *lights, long count);
 
 /* the frame's lights (rasterizer_lights, as lights_preprocess_scene
 submitted them) to the renderer */
@@ -359,6 +506,17 @@ void dynamic_lights_submit(
 		out->cone_scale = dynamic_lights.cone_scale[light_index];
 		out->cone_offset = dynamic_lights.cone_offset[light_index];
 		out->flags = dynamic_lights.flags[light_index];
+		/* (the flashlight on the models it lights, as bright as the game's
+		model lighting has it: the enhanced lights' falloff fades out
+		toward the radius, where the game's spotlight is near its full
+		strength; its gel lights the structure in the game's own pass) */
+		if ((out->flags & HALO_DYNAMIC_LIGHT_FLASHLIGHT) && (out->flags & HALO_DYNAMIC_LIGHT_MODELS_ONLY))
+		{
+			out->radius *= DYNAMIC_LIGHTS_FLASHLIGHT_REACH;
+			out->color[0] *= DYNAMIC_LIGHTS_FLASHLIGHT_BRIGHTNESS;
+			out->color[1] *= DYNAMIC_LIGHTS_FLASHLIGHT_BRIGHTNESS;
+			out->color[2] *= DYNAMIC_LIGHTS_FLASHLIGHT_BRIGHTNESS;
+		}
 		if (logged < 4 && (out->flags & HALO_DYNAMIC_LIGHT_PROJECTILE) && config_boolean("debug.dynamic_lights_log"))
 		{
 			logged++;
@@ -405,7 +563,11 @@ void dynamic_lights_submit(
 			dynamic_lights.cluster_masks[cluster][light_index >> 5] |= 1u << (light_index & 31);
 	}
 	dynamic_lights_world();
-	total = dynamic_lights_sources(count);
+	total = dynamic_lights_sources(dynamic_lights_copies(count));
+	dynamic_lights_shadowed(total);
+	memset(dynamic_lights.keys, 0, sizeof(dynamic_lights.keys));
+	memset(dynamic_lights.baked, 0, sizeof(dynamic_lights.baked));
+	total = dynamic_lights_bounce(dynamic_lights.lights, total); /* (dynamic_lights_bounce.c) */
 	halo_dynamic_lights_set(dynamic_lights.lights, (int)total, camera, right_axis, up_axis,
 		(unsigned int const (*)[4])dynamic_lights.cluster_masks);
 	memset(dynamic_lights.cluster_masks, 0, sizeof(dynamic_lights.cluster_masks));
@@ -417,6 +579,8 @@ void dynamic_lights_submit(
 		dynamic_lights.cone_scale[light_index] = 0.0f;
 		dynamic_lights.cone_offset[light_index] = 1.0f;
 		dynamic_lights.brightness[light_index] = 0.0f;
+		dynamic_lights.owners[light_index] = 0;
+		dynamic_lights.objects[light_index] = NONE;
 		dynamic_lights.tick_position[light_index] = rasterizer_lights.lights[light_index].position;
 	}
 }
@@ -444,6 +608,24 @@ static struct
 	real radius;
 	real intensity;
 } lights_drawn[MAXIMUM_LIGHTS_PER_MAP];
+
+/* a light's part of the view (dynamic_lights_rank): its intensity times how
+wide its reach looks from the camera, far lower wholly behind the camera's
+plane (forward: the camera's, unit length) */
+static real dynamic_lights_score(real_point3d const *position, real radius, real intensity,
+	real_vector3d const *forward)
+{
+	real_vector3d offset;
+	real distance, score;
+
+	radius = radius > 1.0e-3f ? radius : 1.0e-3f;
+	vector_from_points3d(&render.camera.position, position, &offset);
+	distance = magnitude3d(&offset);
+	score = intensity * radius / (distance > radius ? distance : radius);
+	if (dot_product3d(&offset, forward) < -(radius + RANK_BEHIND_MARGIN))
+		score *= RANK_BEHIND_SCALE;
+	return score;
+}
 
 static int rank_compare(void const *a, void const *b)
 {
@@ -511,8 +693,7 @@ void dynamic_lights_rank(long *lights, short count,
 	for (index = 0; index < count; index++)
 	{
 		real_point3d position;
-		real_vector3d offset;
-		real radius = 0.0f, intensity = 0.0f, distance, score;
+		real radius = 0.0f, intensity = 0.0f;
 		long drawn = DATUM_INDEX_TO_ABSOLUTE_INDEX(lights[index]);
 
 		if (drawn < MAXIMUM_LIGHTS_PER_MAP && lights_drawn[drawn].light == lights[index])
@@ -527,17 +708,244 @@ void dynamic_lights_rank(long *lights, short count,
 			if (!(intensity > 0.0f))
 				intensity = 1.0f;
 		}
-		radius = radius > 1.0e-3f ? radius : 1.0e-3f;
-		vector_from_points3d(&render.camera.position, &position, &offset);
-		distance = magnitude3d(&offset);
-		score = intensity * radius / (distance > radius ? distance : radius);
-		if (dot_product3d(&offset, &forward) < -(radius + RANK_BEHIND_MARGIN))
-			score *= RANK_BEHIND_SCALE;
-		entries[index].score = score;
+		entries[index].score = dynamic_lights_score(&position, radius, intensity, &forward);
 		entries[index].index = index;
 	}
 	qsort(entries, count, sizeof(*entries), rank_compare);
 	for (index = 0; index < count; index++)
 		ranked[index] = lights[entries[index].index];
 	memcpy(lights, ranked, count * sizeof(*lights));
+}
+
+/* ---------- which lights cast shadows (display.shadows "ray_traced")
+
+docs/dynamic-shadows-plan.md, stage 1: of the frame's lights as they go to
+the renderer (the game's, their copies and the port's own), at most
+HALO_DYNAMIC_LIGHTS_SHADOWED cast shadows, those whose shadows show:
+
+- a flashlight that is on, always (the first slot: a unit's own light, its
+  cone on what it points at), once the structure's light from it, its
+  gel's in the game's own pass, reads the shadows; until then it lights
+  only the models here, and casts none (its trace, out to its reach on
+  every pixel, cost 2 ms a frame at 1080p on a Radeon 8060S for a shadow
+  seen on the models alone);
+- else a light that reaches SHADOWED_LEAST_RADIUS or more and has lasted
+  SHADOWED_LEAST_AGE (an explosion, a fire, a lamp, a large charged shot,
+  the port's own larger lights). A plasma bolt, a needle or a muzzle flash
+  reaches 1.5 to 2 world units for a few frames: its shadow is a speck on
+  a surface it barely lights, gone before it is seen, and takes a slot;
+- not a light that lights only the models (a lamp's gel, which the game's
+  own pass draws on the structure), nor a glow of the port's own standing
+  in for what the lightmap lights (a powerup's, a teleporter's: Prisoner's
+  overshield took a slot and drew a speckled shadow at the feet), nor a
+  light out of reach or dark;
+- by the same part of the view dynamic_lights_rank ranks the lights by, a
+  light chosen last frame counted SHADOWED_KEEP times as much (a light
+  keeps its shadow until another clearly passes it: no flicker between two
+  alike).
+
+None qualifying, none is chosen and the renderer draws no pass. Each with
+its disk's radius, the size of what glows (a projectile's small, a
+flashlight's a point at the weapon; an explosion's or a fire's larger, by
+its reach), and its owner, whose collision meshes the rays leave out (a
+flashlight's unit). The renderer traces them by ray queries where it has
+them (xgpu.h's XGPU_DYNAMIC_LIGHTS_SHADOWED); none where the setting is off
+(and with HALO_LIGHT_SHADOWS_OFF=1, for measuring). */
+#define SHADOWED_DISK_PROJECTILE 0.05f
+#define SHADOWED_DISK_FLASHLIGHT 0.03f
+#define SHADOWED_DISK_SCALE 0.05f
+#define SHADOWED_DISK_LEAST 0.1f
+#define SHADOWED_DISK_MOST 0.5f
+/* (world units; seconds of game time; how much more a light chosen last
+frame counts; a flashlight's score past any other's) */
+#define SHADOWED_LEAST_RADIUS 3.0f
+#define SHADOWED_LEAST_AGE 0.1f
+#define SHADOWED_KEEP 1.5f
+#define SHADOWED_FLASHLIGHT_SCORE 1000.0f
+
+/* the lights that qualified last frame, by key, and since when (seconds);
+those chosen */
+static struct
+{
+	struct
+	{
+		unsigned long long key;
+		real since;
+	} seen[2][MAXIMUM_LIGHTS_PER_WINDOW];
+	int seen_count[2];
+	int current;
+	unsigned long long chosen[HALO_DYNAMIC_LIGHTS_SHADOWED];
+	int chosen_count;
+} shadowed_history;
+
+/* the lights of count (each one's key, 0 not known; baked: a glow
+standing in for the lightmap's light) to shadow at now (seconds), into indices with
+their scores, most first; how many (at most HALO_DYNAMIC_LIGHTS_SHADOWED).
+It keeps what it chose and how long each has lasted for the next frame */
+static int dynamic_lights_shadow_pick(struct halo_dynamic_light const *lights, unsigned long long const *keys,
+	boolean const *baked, long count, real now, real_vector3d const *forward, int *indices, real *scores)
+{
+	int last = shadowed_history.current, next = !last;
+	int chosen = 0, slot, seen;
+	long light_index;
+
+	shadowed_history.seen_count[next] = 0;
+	for (light_index = 0; light_index < count; light_index++)
+	{
+		struct halo_dynamic_light const *light = &lights[light_index];
+		real intensity = MAX(light->color[0], MAX(light->color[1], light->color[2]));
+		boolean flashlight = (light->flags & HALO_DYNAMIC_LIGHT_FLASHLIGHT) != 0;
+		unsigned long long key = keys[light_index];
+		real_point3d position;
+		real score, since = now;
+
+		if (!(light->radius > 0.0f) || !(intensity > 0.0f) || (light->flags & HALO_DYNAMIC_LIGHT_MODELS_ONLY))
+			continue;
+		if (!flashlight && (light->radius < SHADOWED_LEAST_RADIUS || baked[light_index]))
+			continue;
+		/* (how long it has lasted: since it first qualified) */
+		if (key)
+		{
+			for (seen = 0; seen < shadowed_history.seen_count[last]; seen++)
+			{
+				if (shadowed_history.seen[last][seen].key == key)
+				{
+					since = MIN(shadowed_history.seen[last][seen].since, now);
+					break;
+				}
+			}
+			if (shadowed_history.seen_count[next] < MAXIMUM_LIGHTS_PER_WINDOW)
+			{
+				shadowed_history.seen[next][shadowed_history.seen_count[next]].key = key;
+				shadowed_history.seen[next][shadowed_history.seen_count[next]++].since = since;
+			}
+		}
+		if (!flashlight && now - since < SHADOWED_LEAST_AGE)
+			continue;
+		position.x = light->position[0];
+		position.y = light->position[1];
+		position.z = light->position[2];
+		score = dynamic_lights_score(&position, light->radius, intensity, forward);
+		for (slot = 0; key && slot < shadowed_history.chosen_count; slot++)
+		{
+			if (shadowed_history.chosen[slot] == key)
+			{
+				score *= SHADOWED_KEEP;
+				break;
+			}
+		}
+		if (flashlight)
+			score += SHADOWED_FLASHLIGHT_SCORE;
+		/* (kept the highest first; the earlier among equals) */
+		for (slot = chosen; slot > 0 && scores[slot - 1] < score; slot--)
+		{
+			if (slot < HALO_DYNAMIC_LIGHTS_SHADOWED)
+			{
+				scores[slot] = scores[slot - 1];
+				indices[slot] = indices[slot - 1];
+			}
+		}
+		if (slot >= HALO_DYNAMIC_LIGHTS_SHADOWED)
+			continue;
+		scores[slot] = score;
+		indices[slot] = (int)light_index;
+		if (chosen < HALO_DYNAMIC_LIGHTS_SHADOWED)
+			chosen++;
+	}
+	shadowed_history.current = next;
+	shadowed_history.chosen_count = chosen;
+	for (slot = 0; slot < chosen; slot++)
+		shadowed_history.chosen[slot] = keys[indices[slot]];
+	return chosen;
+}
+
+static void dynamic_lights_shadowed(long count)
+{
+	int indices[HALO_DYNAMIC_LIGHTS_SHADOWED];
+	float disks[HALO_DYNAMIC_LIGHTS_SHADOWED];
+	unsigned long owners[HALO_DYNAMIC_LIGHTS_SHADOWED];
+	real scores[HALO_DYNAMIC_LIGHTS_SHADOWED];
+	real_vector3d forward = render.camera.forward;
+	int chosen = 0, slot;
+	long light_index;
+	/* (HALO_LIGHT_SHADOWS_OFF=1, measuring: none chosen, the rest as it is) */
+	static int off = -1;
+
+	if (off < 0)
+		off = getenv("HALO_LIGHT_SHADOWS_OFF") != NULL;
+	if (off || !rt_shadows_on())
+	{
+		halo_dynamic_lights_shadowed(NULL, NULL, NULL, 0);
+		return;
+	}
+	if (normalize3d(&forward) <= 0.0f)
+		forward.i = forward.j = forward.k = 0.0f;
+	chosen = dynamic_lights_shadow_pick(dynamic_lights.lights, dynamic_lights.keys, dynamic_lights.baked, count,
+		render_interpolation_game_time_sec(game_time_get()), &forward, indices, scores);
+	for (slot = 0; slot < chosen; slot++)
+	{
+		struct halo_dynamic_light const *light = &dynamic_lights.lights[indices[slot]];
+		real disk = light->radius * SHADOWED_DISK_SCALE;
+
+		disks[slot] = (light->flags & HALO_DYNAMIC_LIGHT_FLASHLIGHT) ? SHADOWED_DISK_FLASHLIGHT :
+			(light->flags & HALO_DYNAMIC_LIGHT_PROJECTILE) ? SHADOWED_DISK_PROJECTILE :
+			disk < SHADOWED_DISK_LEAST ? SHADOWED_DISK_LEAST : disk > SHADOWED_DISK_MOST ? SHADOWED_DISK_MOST : disk;
+		owners[slot] = dynamic_lights.owners[indices[slot]];
+	}
+	/* (HALO_LIGHT_SHADOWS_VIEW, checking: the chosen and the rest, once a
+	second, and each frame the chosen change) */
+	{
+		static int view = -1;
+		static unsigned long long said, said_keys[HALO_DYNAMIC_LIGHTS_SHADOWED];
+		static int said_count;
+		unsigned long long now = platform_shared_clock_microseconds();
+		boolean changed = chosen != said_count;
+
+		if (view < 0)
+			view = getenv("HALO_LIGHT_SHADOWS_VIEW") && strcmp(getenv("HALO_LIGHT_SHADOWS_VIEW"), "0") ? 1 : 0;
+		for (slot = 0; view && !changed && slot < chosen; slot++)
+			changed = said_keys[slot] != dynamic_lights.keys[indices[slot]];
+		if (view && (now - said >= 1000000 || changed))
+		{
+			char line[4096];
+			int at = snprintf(line, sizeof(line), "light shadows: frame %lu: %d of %ld lights shadowed",
+				dynamic_lights.frame, chosen, count);
+
+			said = now;
+			said_count = chosen;
+			for (slot = 0; slot < chosen; slot++)
+				said_keys[slot] = dynamic_lights.keys[indices[slot]];
+			for (light_index = 0; light_index < count && at > 0 && at < (int)sizeof(line); light_index++)
+			{
+				struct halo_dynamic_light const *light = &dynamic_lights.lights[light_index];
+				struct object_datum *object = dynamic_lights.objects[light_index] != NONE ?
+					object_try_and_get(dynamic_lights.objects[light_index]) : NULL;
+				char const *name = object ? tag_get_name(object->definition_index) : NULL;
+				char const *slash = name ? strrchr(name, '\\') : NULL;
+
+				for (slot = 0; slot < chosen && indices[slot] != (int)light_index; slot++)
+					;
+				at += snprintf(line + at, sizeof(line) - (size_t)at, "; %s%ld%s%s%s at %.2f %.2f %.2f r %.2f "
+					"key %llx%s%s", slot < chosen ? "[" : "", light_index, slot < chosen ? "]" : "",
+					(light->flags & HALO_DYNAMIC_LIGHT_FLASHLIGHT) ? " flashlight" :
+					(light->flags & HALO_DYNAMIC_LIGHT_PROJECTILE) ? " projectile" : "",
+					(light->flags & HALO_DYNAMIC_LIGHT_MODELS_ONLY) ? " models" : "",
+					(double)light->position[0], (double)light->position[1], (double)light->position[2],
+					(double)light->radius, dynamic_lights.keys[light_index], name ? " on " : "",
+					name ? (slash ? slash + 1 : name) : "");
+				if (slot < chosen && at > 0 && at < (int)sizeof(line))
+					at += snprintf(line + at, sizeof(line) - (size_t)at, " score %.3f disk %.2f owner %lu",
+						(double)scores[slot], (double)disks[slot], owners[slot]);
+				if (object && at > 0 && at < (int)sizeof(line))
+					at += snprintf(line + at, sizeof(line) - (size_t)at, " type %d", (int)object->object.type);
+			}
+			platform_log("%s", line);
+		}
+	}
+	if (chosen && !(dynamic_lights.frame % 72) && config_boolean("debug.dynamic_lights_log"))
+	{
+		platform_log("dynamic lights: frame %lu: %d shadowed, the first light %d disk %.2f owner %lu",
+			dynamic_lights.frame, chosen, indices[0], (double)disks[0], owners[0]);
+	}
+	halo_dynamic_lights_shadowed(indices, disks, owners, chosen);
 }

@@ -136,8 +136,8 @@ def test_post_shaders(tmp_path):
     modules = sorted(name for name in arrays if name.endswith(("_vert", "_frag")))
     # (and display.temporal_aa's motion resolve and debug.motion_vectors' view;
     # the loading screen's sharp frame, its caption and its picture; the MSAA
-    # resolve's mean of the samples' light, #1227)
-    assert modules == ["clear_frag", "fxaa_frag", "hdr_encode_frag", "hdr_tone_map_frag", "hdr_tone_map_ms_frag",
+    # resolve's mean of the samples' light, #1227; display.contact_shadows' pass)
+    assert modules == ["clear_frag", "contact_shadows_frag", "fxaa_frag", "hdr_encode_frag", "hdr_tone_map_frag", "hdr_tone_map_ms_frag",
                        "loading_caption_frag", "loading_frag", "loading_picture_frag", "motion_resolve_frag", "motion_view_frag", "panini_frag", "post_vert", "resolve_light_frag", "rotate_frag", "smaa_blend_frag", "smaa_edges_frag",
                        "smaa_weights_frag"]
     validator = shutil.which("spirv-val")
@@ -242,7 +242,7 @@ def test_only_the_texture_stages_that_changed_are_looked_up_again(tmp_path):
 #include "xgpu_stream.h"
 typedef uint64_t VkSampler;
 #define VK_NULL_HANDLE 0
-#define TEXTURES_ALL 15u
+#define TEXTURES_ALL ((1u << XGPU_STREAM_TEXTURE_STAGES) - 1)
 #define D3DFORMAT_FORMAT_MASK 0x0000ff00u
 #define D3DFORMAT_FORMAT_SHIFT 8
 enum { _source_none, _source_texture, _source_target };
@@ -259,16 +259,16 @@ struct xgpu_vulkan_texture { struct xgpu_vulkan_image *image; VkSampler sampler;
 struct stream_target { struct xgpu_vulkan_image *image; };
 static struct
 {
-    struct host_render_texture_stage stages[4];
-    uint8_t border[4];
+    struct host_render_texture_stage stages[XGPU_STREAM_TEXTURE_STAGES];
+    uint8_t border[XGPU_STREAM_TEXTURE_STAGES];
     unsigned int textures_dirty;
     int feedback_bound, uniforms_dirty;
     uint32_t textures_serial, color, depth, samples, views, base;
     int hud_group, preparing;
-    struct xgpu_vulkan_texture textures[4];
-    struct xgpu_stream_sampler sampler_from[4];
-    uint8_t sampler_axes[4], sampler_valid[4];
-    VkSampler sampler_made[4];
+    struct xgpu_vulkan_texture textures[XGPU_STREAM_TEXTURE_STAGES];
+    struct xgpu_stream_sampler sampler_from[XGPU_STREAM_TEXTURE_STAGES];
+    uint8_t sampler_axes[XGPU_STREAM_TEXTURE_STAGES], sampler_valid[XGPU_STREAM_TEXTURE_STAGES];
+    VkSampler sampler_made[XGPU_STREAM_TEXTURE_STAGES];
 } stream;
 static struct xgpu_vulkan_image images[4];
 static unsigned looked_up[4], samplers, binds;
@@ -293,11 +293,12 @@ static const struct xgpu_vulkan_image_description *xgpu_vulkan_image_description
 static void targets_bind(void) { binds++; }
 static void prepass_prepare(void) { }
 static void rt_shadows_prepare(void) { }
+static void contact_shadows_prepare(void) { }
 #define XGPU_VULKAN_CLEAR_COLOR 1
 #define XGPU_VULKAN_CLEAR_ALPHA 2
 static int xgpu_vulkan_clear_prepare(int parts) { (void)parts; return 1; }
 """ + set_textures + bind + set_targets + r"""
-static void set(struct host_render_texture_stage stages[4])
+static void set(struct host_render_texture_stage stages[XGPU_STREAM_TEXTURE_STAGES])
 {
     memset(looked_up, 0, sizeof(looked_up));
     stream_set_textures(NULL, stages);
@@ -306,7 +307,8 @@ static void set(struct host_render_texture_stage stages[4])
 
 int main(void)
 {
-    struct host_render_texture_stage stages[4];
+    /* (the four stages, then a model's material maps: none here) */
+    struct host_render_texture_stage stages[XGPU_STREAM_TEXTURE_STAGES];
     int index;
 
     memset(stages, 0, sizeof(stages));
@@ -357,11 +359,12 @@ int main(void)
         memset(&targets, 0, sizeof(targets));
         targets.color = 7;
         stream_set_targets(NULL, &targets);
-        assert(stream.color == 7 && !stream.textures_dirty);
+        /* (the material maps' stages, none here, are looked at again too) */
+        assert(stream.color == 7 && !(stream.textures_dirty & 15u));
         stages[3].stage.source = _source_target;
         set(stages);
         stream_set_targets(NULL, &targets);
-        assert(stream.textures_dirty == 8u);
+        assert((stream.textures_dirty & 15u) == 8u);
         stages[3].stage.source = _source_texture;
         set(stages);
     }
@@ -378,3 +381,18 @@ int main(void)
     subprocess.run([_native_cc(), "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
                     f"-I{ROOT / 'port/linux/src'}", str(source), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
+
+
+def test_gpu_choice(tmp_path):
+    """#1269: a discrete GPU before an integrated one listed first, the
+    monitor's adapter among equals, then memory; display.gpu's index and
+    name, and its fallback to auto (port/linux/vulkan/tests/gpu_choose_test.c,
+    the real xgpu_vulkan_gpu.c; no Vulkan headers needed)."""
+    cc = os.environ.get("CC") or shutil.which("clang") or shutil.which("cc")
+    if not cc:
+        pytest.skip("needs a C compiler")
+    binary = tmp_path / "gpu_choose"
+    subprocess.run([cc, "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror",
+                    str(ROOT / "port/linux/vulkan/tests/gpu_choose_test.c"), "-o", str(binary)], check=True)
+    run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stdout + run.stderr

@@ -42,8 +42,10 @@ port/linux/README.md.
 temporal_metalfx before device: a guest and a host of 23 and 24 would read
 each other's device and temporal_metalfx out of place. 25: each frame's
 own GPU time (xgpu_stream_gpu_frames) after the pipelines' states, which a
-host of 24 would not write and a guest of 24 has no room for */
-#define XGPU_STREAM_VERSION 25
+host of 24 would not write and a guest of 24 has no room for. 26:
+CONTACT_SHADOWS (display.contact_shadows), which a host of 25 would refuse
+as a record it does not know */
+#define XGPU_STREAM_VERSION 26
 #define XGPU_STREAM_LOADING_ART_BYTES (640u * 480u * 4u)
 /* and the picture at its own size after it, where there is one (loading_art.h's LOADING_ART_SOURCE_BYTES) */
 #define XGPU_STREAM_LOADING_ART_SOURCE_BYTES (1600u * 1200u * 4u)
@@ -353,6 +355,10 @@ enum
 	/* display.shadows "ray_traced": a window's casters' shadows
 	(xgpu_backend_rt_shadows) */
 	XGPU_STREAM_RT_SHADOWS,
+	/* display.contact_shadows: a window's casters' contact shadows, from
+	the depth (xgpu_backend_contact_shadows; RT_SHADOWS' record: of no
+	casters, in play, the light taken before the classic receivers) */
+	XGPU_STREAM_CONTACT_SHADOWS,
 	XGPU_STREAM_RECORD_TYPES,
 };
 
@@ -945,7 +951,12 @@ resource_format its pixels' kind (XGPU_IMAGE_*: RGBA, 4 bytes each),
 resource_size a serial that
 changes with its pixels (no two images have the same), data its first
 level's pixels, width by height, rows from the first; the host makes its
-levels (levels of them) from the first. */
+levels (levels of them) from the first. A stage's source on the wire:
+none, an Xbox texture, a render target (xgpu_backend.h's XGPU_SOURCE_*, the
+same values: xgpu_stream_encode.c checks them) or an image */
+#define XGPU_STREAM_SOURCE_NONE 0
+#define XGPU_STREAM_SOURCE_TEXTURE 1
+#define XGPU_STREAM_SOURCE_TARGET 2
 #define XGPU_STREAM_SOURCE_IMAGE 3
 
 struct xgpu_stream_texture_stage
@@ -968,7 +979,13 @@ struct xgpu_stream_texture_level
 
 /* the stages whose bits are set in changed follow, in order, each an
 xgpu_stream_texture_stage and its level_count levels; the others are as
-they were */
+they were. Past the four stages, a model's material maps
+(XGPU_STREAM_MATERIAL_STAGE: its normal map, then its occlusion, roughness
+and metalness map; xgpu.h's XGPU_TEXTURE_MODES_MATERIAL), images
+(XGPU_STREAM_SOURCE_IMAGE) or none, which only the draws whose pixel key
+asks for them sample: a backend without them leaves them out */
+#define XGPU_STREAM_MATERIAL_STAGE 4
+#define XGPU_STREAM_TEXTURE_STAGES 6
 struct xgpu_stream_set_textures
 {
 	uint32_t header;
@@ -1456,7 +1473,8 @@ struct xgpu_stream_dynamic_lights_halos
 /* xgpu_backend.h's struct xgpu_rt_shadows but its casters, which follow
 (count of them, 32 bytes each: the sphere, the direction's x and y, the
 darkness's and owners' words); color and depth 0 (and count 0) while a map
-is prepared: the pass's pipeline made for its targets */
+is prepared: the pass's pipeline made for its targets; CONTACT_SHADOWS'
+record too */
 #define XGPU_STREAM_RT_SHADOWS_CASTERS 96
 struct xgpu_stream_rt_shadow_caster
 {
@@ -1683,15 +1701,111 @@ WORLD_AO_MESH: a mesh (a bottom-level acceleration structure, built once):
 its id (1 to XGPU_STREAM_WORLD_AO_MESHES - 1) and count triangles, nine
 floats each (each corner's x, y, z in the mesh's own space, the front faces
 counterclockwise seen from outside), at data (size: count * 36); id 0 lets
-go of every mesh (a map's end). An id is given once a map */
+go of every mesh (a map's end). An id is given once a map. Its kind
+(XGPU_WORLD_AO_MESH_*): those triangles; (_RELEASE, no data) that id's
+mesh let go of alone (a level's collision mesh once its render mesh is in
+the scene: docs/rt-plan/1-geometry.md); (_INDEXED) a mesh as drawn, with
+what a ray's hit reads of it (struct xgpu_world_rt_mesh, below), count its
+triangles; (_TEXTURES, id 0) the textures' slots its materials name
+(struct xgpu_world_rt_texture, count of them); (_SKINNED) a skinned mesh,
+an indexed one's data in its model's default pose with each vertex's
+skinning after it (count vertex_count of two words: its nodes, the first
+in the low byte, the second in the next, each below
+XGPU_WORLD_RT_POSE_NODES; its first node's weight, a float of 0 to 1),
+which has no structure of its own: each object of it traces its own,
+skinned by its pose and refit; or (_POSES, id 0) the frame's poses (struct
+xgpu_world_rt_pose, count of them), which its instances name (their pad:
+a pose's index plus one). */
 #define XGPU_STREAM_WORLD_AO_MESHES 4096u
 #define XGPU_STREAM_WORLD_AO_MESH_TRIANGLES (1u << 20)
+#define XGPU_WORLD_AO_MESH_TRIANGLES 0u
+#define XGPU_WORLD_AO_MESH_RELEASE 1u
+#define XGPU_WORLD_AO_MESH_INDEXED 2u
+#define XGPU_WORLD_AO_MESH_TEXTURES 3u
+#define XGPU_WORLD_AO_MESH_SKINNED 4u
+#define XGPU_WORLD_AO_MESH_POSES 5u
+
+/* An indexed mesh's data (docs/rt-plan/1-geometry.md, "Per-hit data"):
+this header, then its vertices' positions (vertex_count of three floats,
+the mesh's own space), its triangles' corners (triangle_count of three
+uint32_t, each below vertex_count, the front faces counterclockwise seen
+from outside), its vertices' attributes (struct xgpu_world_rt_vertex),
+each triangle's material (a uint16_t of the map's, below
+XGPU_WORLD_RT_MATERIALS; padded to four bytes) and the materials it is the
+first to name (material_count of struct xgpu_world_rt_material). Its first
+opaque_count triangles are opaque (the structure's geometry 0, which stops
+a ray at once); the rest alpha-tested (geometry 1: a ray's candidate
+there is taken only where the material's alpha map passes its cutoff) */
+#define XGPU_WORLD_RT_VERTICES (1u << 20)
+#define XGPU_WORLD_RT_MATERIALS 4096u
+#define XGPU_WORLD_RT_TEXTURES 512u
+struct xgpu_world_rt_mesh
+{
+	uint32_t vertex_count, triangle_count, opaque_count, material_count;
+	uint32_t pad[4];
+};
+/* a vertex's attributes (24 bytes): its texture coordinates (the base
+map's, unscaled), its normal and tangent (octahedral, two snorm16: x low),
+its lightmap coordinates (the level's: two snorm16, as its compressed
+lightmap vertex has them; 0 a model's) and flags (XGPU_WORLD_RT_VERTEX_*) */
+#define XGPU_WORLD_RT_VERTEX_BITANGENT_NEGATIVE 1u
+struct xgpu_world_rt_vertex
+{
+	float uv[2];
+	uint32_t normal, tangent, lightmap_uv, flags;
+};
+/* a material (64 bytes, sixteen words, read so by the shaders: the hit
+table's records, xgpu_vulkan_rt.c): its index among the map's, its
+shader's type (shaders.c's _shader_type_*) and flags
+(XGPU_WORLD_RT_MATERIAL_*), the cutoff its alpha map's alpha must pass,
+that map's texture slot and the scale of the coordinates it is sampled at;
+then its maps' slots (0 none): base, detail (with its scale),
+multipurpose, bump, the mods' material maps (normal; occlusion, roughness
+and metalness: docs/mods.md "Material maps"), the lightmap page; and its
+self-illumination colour (RGBA8, R low). Later stages (reflections, path
+tracing) read the rest */
+#define XGPU_WORLD_RT_MATERIAL_ALPHA_TESTED 1u
+#define XGPU_WORLD_RT_MATERIAL_TWO_SIDED 2u
+#define XGPU_WORLD_RT_MATERIAL_TRANSPARENT 4u
+struct xgpu_world_rt_material
+{
+	uint32_t index, kind, flags;
+	float alpha_cutoff;
+	uint32_t alpha_map;
+	float alpha_scale[2];
+	uint32_t base_map, detail_map;
+	float detail_scale;
+	uint32_t multipurpose_map, bump_map, normal_map, orm_map, lightmap;
+	uint32_t self_illumination;
+};
+/* a texture's slot (1 to XGPU_WORLD_RT_TEXTURES - 1) and what it is: an
+Xbox texture (stage's source XGPU_SOURCE_TEXTURE, its header's guest
+address) or an image (XGPU_STREAM_SOURCE_IMAGE), as a draw's stage
+describes it; source XGPU_SOURCE_NONE empties the slot */
+struct xgpu_world_rt_texture
+{
+	uint32_t slot, pad;
+	struct xgpu_stream_texture_stage stage;
+};
+/* a skinned object's pose: its skinned mesh, its owner, its nodes, its
+key (the object's: the structure the backend keeps skinned for it), each
+node's
+skinning transform (row-major 3x4: the model's space into the instance's,
+the game's skinned vertex programs' blend of two of them) */
+#define XGPU_WORLD_RT_POSES 512u
+#define XGPU_WORLD_RT_POSE_NODES 64u
+struct xgpu_world_rt_pose
+{
+	uint32_t mesh, owner, node_count, key;
+	float transforms[XGPU_WORLD_RT_POSE_NODES][3][4];
+};
 struct xgpu_stream_world_ao_mesh
 {
 	uint32_t header;
 	uint32_t id, count;
 	uint32_t data, size;
-	uint32_t pad[3];
+	uint32_t kind;
+	uint32_t pad[2];
 };
 
 /* WORLD_AO_INSTANCES: the frame's instances of the meshes (a top-level
@@ -1706,6 +1820,12 @@ the structure's facing either way, an object's front faces alone) */
 #define XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM 4096u
 #define XGPU_WORLD_AO_INSTANCE_STRUCTURE 1u
 #define XGPU_WORLD_AO_INSTANCE_OBJECT 2u
+/* (with debug.rt_render_geometry) the first-person weapon and hands, drawn
+in a view of their own (no ray from the world's pixels meets them: their
+own mask bit, which the passes' rays leave out), and the local player's
+own body in first person, which casts shadows and nothing else sees */
+#define XGPU_WORLD_AO_INSTANCE_FIRST_PERSON 4u
+#define XGPU_WORLD_AO_INSTANCE_PLAYER 8u
 #define XGPU_WORLD_AO_INSTANCE_OWNERS (1u << 24)
 struct xgpu_world_ao_instance
 {
@@ -1738,6 +1858,11 @@ XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_world_ao_cascades, 40);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_motion, 16 + 16 + 64 + 16 + 16);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_temporal_pass, sizeof(struct xgpu_motion_pass));
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_world_ao_mesh, 32);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_mesh, 32);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_vertex, 24);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_material, 64);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_texture, 80);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_pose, 16 + 64 * 48);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_ao_instance, 64);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_world_ao_instances, 16);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_pipeline_stand_in, 12);

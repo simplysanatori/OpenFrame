@@ -25,14 +25,23 @@ offset and value against the file and against what the game reads), or
 that does not fit what the map's tags ask of the tag it replaces, is said
 and left out, and the map's tag played. mods_enable false gives every tag
 back until mods_enable true, or until the map changes.
+
+The built-in HD effects (display.hd_effects: port/linux/src/hd_effects.h)
+are bitmap tag files played the same way (mod_bitmaps.c), under the mods,
+with them or without: mods_enable false leaves them, the setting alone turns
+them off (mods_builtins_update, each frame). So is what the player imported
+from MCC (display.mcc_import: port/linux/src/mcc_import.h): its bitmaps,
+their material maps and its sounds, each under a mod's file of the same tag.
 */
 
 /* ---------- headers */
 
 #include "cseries.h"
+#include "cache/cache_files.h"
 #include "cache/texture_cache.h"
 #include "main/console.h"
 #include "mods.h"
+#include "mod_materials.h"
 #include "mcc_cache.h"
 
 #include <stdlib.h>
@@ -41,6 +50,7 @@ back until mods_enable true, or until the map changes.
 /* the game's (port) */
 char *tag_get_name(long tag_index);
 int config_boolean(char const *key);
+char *getenv(char const *name);
 
 /* the host consumes queued draws before their textures or models change */
 void xgpu_backend_consume(void);
@@ -65,6 +75,10 @@ static struct
 {
 	boolean map_loaded;
 	boolean enabled;
+	/* the built-in HD effects played on the map (not the menus' pictures'),
+	and hd_effects_changes and mcc_import_changes when they last were */
+	boolean builtins;
+	unsigned long builtin_changes[2];
 	boolean loose_sounds_enabled;
 	char map_name[64];
 	unsigned long kept_bytes;
@@ -96,6 +110,7 @@ static void mods_update(
 	mods_globals.bitmap_count = mod_bitmaps_update(remove_all, at_load);
 	mods_globals.sound_count = mod_sounds_update(remove_all, at_load);
 	mods_globals.model_count = mod_models_update(remove_all, at_load);
+	mod_materials_update(remove_all, at_load);
 	/* (the texture cache's size follows the mods' bitmaps: as the map
 	loads, mods_tags_loaded) */
 	if (!at_load)
@@ -259,6 +274,61 @@ long mods_bitmap_count(
 	return mods_globals.bitmap_count + mod_bitmaps_waiting_count();
 }
 
+/* the built-ins' changes: the HD effects' and the MCC import's, each with
+whether it is on in its lowest bit */
+static void builtin_changes_now(
+	unsigned long changes[2])
+{
+	changes[0] = hd_effects_changes();
+	changes[1] = mcc_import_changes();
+}
+
+static boolean builtins_on(
+	unsigned long const changes[2])
+{
+	return (changes[0] & 1) || (changes[1] & 1);
+}
+
+boolean mods_builtins_played(
+	void)
+{
+	unsigned long changes[2];
+
+	builtin_changes_now(changes);
+	return mods_globals.map_loaded && mods_globals.builtins && builtins_on(changes);
+}
+
+void mods_builtins_update(
+	void)
+{
+	unsigned long changes[2];
+	boolean remove_all;
+
+	if (!mods_globals.map_loaded || !mods_globals.builtins)
+		return;
+	builtin_changes_now(changes);
+	if (changes[0] == mods_globals.builtin_changes[0] && changes[1] == mods_globals.builtin_changes[1])
+		return;
+	/* (turned on in a map whose effects were never made: made now) */
+	if ((changes[0] & 1) && hd_effects_wanted())
+	{
+		hd_effects_build_now(cache_files_map_directory());
+		changes[0] = hd_effects_changes();
+	}
+	remove_all = !mods_globals.enabled || !port_mods_played();
+	xgpu_backend_consume();
+	mods_globals.bitmap_count = mod_bitmaps_update(remove_all, FALSE);
+	/* (the import's material maps and sounds follow its switch and files) */
+	if (changes[1] != mods_globals.builtin_changes[1])
+	{
+		mod_materials_update(remove_all, FALSE);
+		mods_globals.sound_count = mod_sounds_update(remove_all, FALSE);
+	}
+	mods_globals.builtin_changes[0] = changes[0];
+	mods_globals.builtin_changes[1] = changes[1];
+	texture_cache_size_for_map();
+}
+
 void mods_structure_bsp_read(
 	short structure_bsp_index,
 	struct structure_bsp const *structure_bsp)
@@ -302,6 +372,28 @@ void mods_tags_loaded(
 	with one would be cached as the map's own; as mods_enable false, until
 	the map changes) */
 	mods_globals.enabled = !menu_pictures_stock_maps();
+	mods_globals.builtins = mods_globals.enabled;
+	/* (the HD effects, made as the game starts, made now if this map came
+	first: a run that starts in a map, hd_effects.h) */
+	if (mods_globals.builtins && hd_effects_wanted())
+		hd_effects_build_now(cache_files_map_directory());
+	/* (a test run's import from MCC, once, before the map's tags are played:
+	HALO_MCC_IMPORT names the preview meshes, "all" for every one, and
+	HALO_MCC_IMPORT_VOICES=1 imports the dialogue too) */
+	{
+		static boolean imported;
+		char const *only = getenv("HALO_MCC_IMPORT");
+
+		if (mods_globals.builtins && only && *only && !imported)
+		{
+			char const *voices = getenv("HALO_MCC_IMPORT_VOICES");
+
+			imported = TRUE;
+			mcc_import_now(cache_files_map_directory(), strcmp(only, "all") ? only : NULL,
+				voices && *voices == '1');
+		}
+	}
+	builtin_changes_now(mods_globals.builtin_changes);
 	mods_globals.loose_sounds_enabled = mods_globals.enabled && config_boolean("audio.loose_sounds") != 0;
 	csstrncpy(mods_globals.map_name, map_name ? map_name : "", sizeof(mods_globals.map_name) - 1);
 	mods_globals.map_name[sizeof(mods_globals.map_name) - 1] = 0;
@@ -313,6 +405,16 @@ void mods_tags_loaded(
 	if (mods_globals.enabled && (port_mods_played() || mods_globals.loose_sounds_enabled))
 	{
 		mods_update(FALSE, TRUE);
+	}
+	/* (the built-ins, with no mods played) */
+	else if (mods_globals.builtins && builtins_on(mods_globals.builtin_changes))
+	{
+		mods_globals.bitmap_count = mod_bitmaps_update(TRUE, TRUE);
+		if (mods_globals.builtin_changes[1] & 1)
+		{
+			mod_materials_update(TRUE, TRUE);
+			mods_globals.sound_count = mod_sounds_update(TRUE, TRUE);
+		}
 	}
 	/* (the map's textures and the mods' bitmaps known, the texture cache
 	takes the map's size: xbox_texture_cache.c) */
@@ -329,10 +431,12 @@ static void mods_let_go(
 	xgpu_backend_consume();
 	mod_sounds_tags_unloaded();
 	mod_bitmaps_tags_unloaded();
+	mod_materials_tags_unloaded();
 	mod_models_tags_unloaded(give_back);
 	mod_strings_tags_unloaded();
 	mods_globals.map_loaded = FALSE;
 	mods_globals.enabled = FALSE;
+	mods_globals.builtins = FALSE;
 	mods_globals.loose_sounds_enabled = FALSE;
 	mods_globals.map_name[0] = 0;
 	mods_globals.kept_bytes = 0;

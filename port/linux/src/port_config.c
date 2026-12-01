@@ -330,8 +330,11 @@ static const struct config_setting config_settings[] =
 		_platform_all,
 		"Smoothing of jagged edges, which the Xbox did not have: \"off\"; \"fxaa\"\n"
 		"or \"smaa\" smooth the 3D view once it is drawn (the HUD and menus stay\n"
-		"sharp); \"msaa2x\", \"msaa4x\" or \"msaa8x\" draw with that many samples\n"
-		"a pixel. Each combines with display.supersampling." GRAPHICS_CHOOSES },
+		"sharp); \"msaa2x\" or \"msaa4x\" draw with that many samples a pixel.\n"
+		"On a computer \"smaa\" looks as good as MSAA for much less of the GPU,\n"
+		"and display.temporal_aa better still; MSAA is best on phones and in VR.\n"
+		"An older version's \"msaa8x\" is read as \"msaa4x\". Each combines with\n"
+		"display.supersampling." GRAPHICS_CHOOSES },
 	{ "display.temporal_aa", _config_string, TEMPORAL_AA_DEFAULT, "HALO_TEMPORAL_AA", _environment_value, _platform_all,
 		"A temporal technique over the 3D view, at any render scale (the native\n"
 		"one too): \"off\"; \"fsr\", AMD FSR 3.1's upscaler (Vulkan: Linux,\n"
@@ -444,6 +447,15 @@ static const struct config_setting config_settings[] =
 		"With display.lowered_reticle, how far below the middle the reticle\n"
 		"is, in percent of the view's height (0 to 30); 10 is about Halo 2's\n"
 		"and Halo 3's.", _scope_player },
+	{ "display.headshot_indicator", _config_boolean, "false", "HALO_HEADSHOT_INDICATOR", _environment_value,
+		_platform_all,
+		"A red dot in the stock pistol's and sniper rifle's reticle when the\n"
+		"shot, bent by the game's autoaim, would hit the aim assist's target's\n"
+		"head (red reticle or not), as later Halo games draw it,\n"
+		"in place of the sniper rifle's own; only with display.high_res_hud,\n"
+		"whose reticles have it. Not on a map's own weapons or reticles. Only\n"
+		"this machine's view changes. A network game's host may forbid it\n"
+		"(network.allow_headshot_indicator).", _scope_player },
 	{ "display.viewmodel_visible", _config_boolean, "true", "HALO_VIEWMODEL_VISIBLE", _environment_value, _platform_all,
 		"Draw the first-person weapon, hands and what is attached to them.\n"
 		"Off, they are not drawn; firing, animation, sound and lights go on.", _scope_player },
@@ -454,6 +466,17 @@ static const struct config_setting config_settings[] =
 		"waypoints, scopes, message icons) from the high-res assets: Aerocatia's\n"
 		"and Jessie's art from Halo PC Restored, 4x the maps' bitmaps;\n"
 		"false draws the maps' own bitmaps." },
+	{ "display.hd_effects", _config_boolean, "true", "HALO_HD_EFFECTS", _environment_value, _platform_all,
+		"Draw stock effects sharper (for now the Assault Rifle's first-person\n"
+		"muzzle flash): redrawn at 4x from your own maps' bitmaps, once, and\n"
+		"kept in the data folder's hd_effects (port/linux/src/hd_effects.h).\n"
+		"A mod's bitmap of the same effect is drawn instead; a map's own or\n"
+		"modded effect is left as it is. false draws the maps' own bitmaps." },
+	{ "display.mcc_import", _config_boolean, "true", "HALO_MCC_IMPORT_ON", _environment_value, _platform_desktop,
+		"Draw and play what Import from MCC built from your own MCC install\n"
+		"(sharper weapon and vehicle textures, their material maps, MCC's\n"
+		"clearer English dialogue), kept in the data folder's mcc_import. A\n"
+		"mod's file of the same tag wins. false plays the maps' own." },
 	{ "display.spartan_link", _config_string, "\"medium\"", "HALO_SPARTAN_LINK", _environment_value, _platform_all,
 		"The Spartan link: live feeds of your living teammates' views beside\n"
 		"the motion tracker, each with their name, shield and distance, shown\n"
@@ -461,6 +484,14 @@ static const struct config_setting config_settings[] =
 		"Co-op and team games only (not Pro 2v2, nor a team game whose host\n"
 		"turned it off: game.spartan_link). \"small\", \"medium\" or \"large\"\n"
 		"feeds; \"off\": the key does nothing." },
+	{ "display.spartan_link_position", _config_string, "\"bottom\"", "HALO_SPARTAN_LINK_POSITION", _environment_value,
+		_platform_all,
+		"Where the Spartan link's feeds are (display.spartan_link): \"bottom\",\n"
+		"in a row beside the motion tracker; \"top\", hung from the view's top\n"
+		"edge between the HUD's panels." },
+	{ "display.spartan_link_stats", _config_boolean, "true", "HALO_SPARTAN_LINK_STATS", _environment_value, _platform_all,
+		"The teammate's name, shield and health under each Spartan link feed\n"
+		"(display.spartan_link); false, the feeds alone." },
 	{ "display.spartan_link_shown", _config_boolean, "false", "HALO_SPARTAN_LINK_SHOWN", _environment_value, _platform_all,
 		"Whether the Spartan link is shown (display.spartan_link): the key\n"
 		"turns it on and off and it stays so from game to game, each player\n"
@@ -508,6 +539,11 @@ static const struct config_setting config_settings[] =
 		"edges, with none of the classic shadows' work on the processor; where\n"
 		"the GPU and its Vulkan driver have ray queries (\"classic\" elsewhere,\n"
 		"Metal included). docs/world-ao.md, \"Ray-traced shadows\"." },
+	{ "display.contact_shadows", _config_boolean, "true", "HALO_CONTACT_SHADOWS", _environment_value, _platform_all,
+		"Small, sharp shadows where the objects meet the level (under their\n"
+		"feet, against a wall), found from the depth on the GPU, beside the\n"
+		"classic shadows; not drawn where display.shadows \"ray_traced\" is\n"
+		"(its rays find the same contact). Vulkan; Metal draws none yet." },
 	{ "display.menus", _config_string, "\"pc\"", "HALO_MENUS", _environment_value, _platform_all,
 		"The menus: \"pc\" for the PC version's main menu (port/assets/menus,\n"
 		"and a menus folder here for your own), \"xbox\" for the Xbox's." },
@@ -682,6 +718,13 @@ static const struct config_setting config_settings[] =
 		"darker), \"srgb\" (a Mac's), or \"auto\": sRGB on macOS and iOS, 2.2\n"
 		"elsewhere. Only the shadows differ: colors from code 51 up are the\n"
 		"same in both." },
+	{ "display.gpu", _config_string, "\"auto\"", "HALO_GPU", _environment_value, _platform_desktop,
+		"Which GPU the game draws with (Vulkan: Windows, Linux). \"auto\" takes a\n"
+		"discrete GPU before an integrated one, then the one the window's monitor\n"
+		"is plugged into, then the one with the most video memory. Else a number\n"
+		"(0 is the first GPU halo.log lists as \"vulkan: GPU 0 of ...\") or a part\n"
+		"of a GPU's name, such as \"nvidia\" or \"RTX 5070\". The game uses it\n"
+		"the next time it starts. Not in VR, whose headset's software chooses." },
 	{ "display.output_depth", _config_string, "\"auto\"", "HALO_OUTPUT_DEPTH", _environment_value, _platform_all,
 		"The SDR picture's depth: \"10\" draws it in 16 bits a channel and shows it\n"
 		"on a 10-bit display at 10 bits, else at 8 with a fine dither, so fog\n"
@@ -1501,10 +1544,11 @@ static const struct config_setting config_settings[] =
 		"does: the same input as a controller's, in every game. Crouched, the\n"
 		"slower of the two. On foot only; controllers and the touch controls\n"
 		"have their sticks.", _scope_keyboard },
-	{ "input.walk_speed", _config_string, "\"tracker\"", "HALO_WALK_SPEED", _environment_value, _platform_all,
-		"How fast the keys walk: \"tracker\", as fast as a player can go and\n"
-		"stay off the enemies' motion trackers (the map's threshold, the\n"
-		"player's speeds); or a percentage of the full speed, 10 to 90.", _scope_keyboard },
+	{ "input.walk_speed", _config_string, "\"50\"", "HALO_WALK_SPEED", _environment_value, _platform_all,
+		"How fast the keys walk: a percentage of the full speed, 10 to 90 (50\n"
+		"by default: half a run, faster than a crouch); or \"tracker\", as fast\n"
+		"as a player can go and stay off the enemies' motion trackers (the\n"
+		"map's threshold, the player's speeds: about 14% of a run).", _scope_keyboard },
 	{ "input.mouse_sensitivity", _config_real, "5.73", "HALO_MOUSE_SENSITIVITY", _environment_value, _platform_desktop,
 		"How far the view turns for the mouse's movement, on " CONFIG_MOUSE_MARK " scale:\n"
 		"0.022 degrees a count of the mouse times this, with no acceleration,\n"
@@ -1547,6 +1591,14 @@ static const struct config_setting config_settings[] =
 		"(audio.hit_sounds, each player's own). false forbids them, for your\n"
 		"players and an OpenH1 game's clients (the game's settings carry it,\n"
 		"read in the lobby); a Legacy game's clients cannot be told." },
+	{ "network.allow_headshot_indicator", _config_boolean, "false", "HALO_NET_ALLOW_HEADSHOT_INDICATOR",
+		_environment_value, _platform_all,
+		"Host: whether the players of your games may see their headshot\n"
+		"indicator (display.headshot_indicator, each player's own). Off unless\n"
+		"the host turns it on, as vehicle hijacking is. true allows it, for\n"
+		"your players and an OpenH1 game's clients (the game's settings carry\n"
+		"it, read in the lobby). A Legacy host cannot say, so its clients\n"
+		"show none." },
 	{ "network.predict_hits", _config_boolean, "true", "HALO_NET_PREDICT_HITS", _environment_value, _platform_all,
 		"Client of a GOAT H1 game: show your hits on other players at once\n"
 		"(the shield's flare and break, the flinch, the death), before the\n"
@@ -1752,6 +1804,13 @@ static const struct config_setting config_settings[] =
 	{ "controls.zoom_out", _config_string, "\"\"", "HALO_KEY_ZOOM_OUT", _environment_value, _platform_all,
 		"Zooming the scope out a step, as MCC does, to no zoom at all. \"Wheel\n"
 		"Down\" zooms out with the mouse's wheel. Unbound by default.", _scope_keyboard },
+	{ "controls.vehicle_secondary", _config_string, "\"Mouse Right\"", "HALO_KEY_VEHICLE_SECONDARY",
+		_environment_value, _platform_all,
+		"Firing a vehicle's second weapon (the Scorpion's machine gun, the\n"
+		"Banshee's fuel rod), as Halo PC's right click did, and a controller's\n"
+		"left trigger does. In such a seat these keys do only this; elsewhere\n"
+		"what else they are bound to (Zoom's right click). Throw Grenade fires\n"
+		"it too.", _scope_keyboard },
 	{ "controls.switch_weapon", _config_string, "\"Wheel, 1\"", "HALO_KEY_SWITCH_WEAPON", _environment_value,
 		_platform_all,
 		"Switching weapons.", _scope_keyboard },
@@ -1892,6 +1951,19 @@ static const struct config_setting config_settings[] =
 		"of this computer's reads it as its map begins; in a network game the\n"
 		"host's decides, read in the lobby; a Legacy game, and OpenCE's\n"
 		"players, always walk over (OpenCE's way)." },
+	{ "game.scenario_help", _config_boolean, "false", "HALO_SCENARIO_HELP", _environment_value, _platform_all,
+		"The campaign's help screens, which pause the game the first time a\n"
+		"player drives a Scorpion or a Banshee on Normal (the levels' scripts'\n"
+		"display_scenario_help). false: not shown, the scripts going on as if\n"
+		"they had been and closed; true: shown, as the Xbox and Halo PC did." },
+	{ "campaign.bigger_battles", _config_string, "\"off\"", "HALO_BIGGER_BATTLES", _environment_value, _platform_all,
+		"The campaign's battles, solo, split screen and co-op this computer\n"
+		"hosts: \"2x\" or \"3x\" makes each squad of enemies a level places that\n"
+		"many times as large, after co-op's EXTRA ENEMIES grew it (the two\n"
+		"multiply; on Legendary half as many of these extras); \"off\": the\n"
+		"original's. Read as a level begins; a loaded save keeps the size it was\n"
+		"played at. Settings > Interface > Campaign, and BATTLE in the co-op\n"
+		"host's lobby." },
 	{ "game.spartan_link", _config_boolean, "true", "HALO_GAME_SPARTAN_LINK", _environment_value, _platform_all,
 		"Hosting a team game: whether its players may show their Spartan link\n"
 		"(display.spartan_link); false, nobody's shows in it. Co-op always\n"
@@ -1899,10 +1971,12 @@ static const struct config_setting config_settings[] =
 		"lobby's and Host Controls' SPARTAN LINK change it); a Legacy game's\n"
 		"OpenCE players have none." },
 	{ "game.vehicle_hijack", _config_boolean, "false", "HALO_VEHICLE_HIJACK", _environment_value, _platform_all,
-		"Halo 2's boarding: a player beside an enemy's Ghost, Warthog or landed\n"
-		"Banshee holds the action button to leap at the seat, throw the rider\n"
-		"out and take it (never the Scorpion, a turret or a passenger's seat;\n"
-		"never an ally). The campaign and multiplayer alike. A game of this\n"
+		"Halo 2's boarding: a player near an enemy's Ghost, Warthog or low or\n"
+		"hovering Banshee, standing or passing them, holds the action button to\n"
+		"leap at the seat, throw the rider out and take it; on the Scorpion they\n"
+		"ride its top and beat on the hatch (melee) until the driver dies (never\n"
+		"a turret or a passenger's seat; never an ally; never a vehicle coming\n"
+		"at them). The campaign and multiplayer alike. A game of this\n"
 		"computer's reads it as its map begins; in a network game the host's\n"
 		"decides, read in the lobby (Host Controls' VEHICLE HIJACKING changes\n"
 		"it during a game); a Legacy game never hijacks (OpenCE's way)." },
@@ -2023,6 +2097,15 @@ static const struct config_setting config_settings[] =
 		"of the walls and models, through the walls' bump maps, gliding with\n"
 		"the bolt between ticks, brighter in its core and fading softly, with\n"
 		"a glow about each plasma bolt, and lighting your own weapon and hands." GRAPHICS_CHOOSES },
+	{ "display.dynamic_light_bounce", _config_boolean, "false", "HALO_DYNAMIC_LIGHT_BOUNCE", _environment_value,
+		_platform_all,
+		"With display.dynamic_lights \"enhanced\": the strongest plasma bolts,\n"
+		"explosions, muzzle flashes and rockets light the walls near them, and\n"
+		"those walls send a little of that light on in their own color (a\n"
+		"blue bolt's spill on a red wall turns purple). Found with a few rays\n"
+		"through the level on the CPU, so it works on any graphics card. The\n"
+		"level's own light already has its bounce baked in. Only the drawing\n"
+		"changes." },
 	{ "display.ambient_occlusion", _config_string, GRAPHICS_AMBIENT_OCCLUSION, "HALO_AMBIENT_OCCLUSION",
 		_environment_value, _platform_all,
 		"Ambient occlusion, which the Xbox did not have: the ambient light of\n"
@@ -2119,6 +2202,9 @@ static const struct config_setting config_settings[] =
 		"Workshop items. Empty uses automatic discovery: Windows registry, Linux\n"
 		"Steam/XDG hints, usual folders and their libraries. Windows paths use single\n"
 		"quotes: 'D:\\Steam'." },
+	{ "paths.mcc", _config_string, "\"\"", "HALO_MCC_ROOT", _environment_value, _platform_desktop,
+		"The Halo MCC install's folder (the one holding MCC and halo1) that\n"
+		"Import from MCC reads. Empty finds it in Steam's libraries." },
 	{ "game.mcc_campaigns", _config_boolean, "true", "HALO_MCC_CAMPAIGNS", _environment_value, _platform_all,
 		"Use explicit MCC campaign manifests for mission discovery, ordering and\n"
 		"progression. Reopen the map list after changing this." },
@@ -2824,6 +2910,12 @@ static const struct config_setting config_settings[] =
 	{ "debug.spartan_link_open", _config_boolean, "false", "HALO_SPARTAN_LINK_OPEN", _environment_value, _platform_all,
 		"Open every local player's Spartan link as each game starts, without the\n"
 		"key (its tests: port/linux/game/spartan_link.c)." },
+	{ "debug.spartan_link_feed_rate", _config_integer, "0", "HALO_SPARTAN_LINK_FEED_RATE", _environment_value,
+		_platform_all,
+		"How often each Spartan link feed is drawn: 0 every frame, as the\n"
+		"screen is; else that many times a second, the feeds in turn, one a frame\n"
+		"at most, each image turned to its teammate's look between\n"
+		"(port/linux/game/spartan_link.c)." },
 	{ "debug.spartan_link_log", _config_boolean, "false", "HALO_SPARTAN_LINK_LOG", _environment_value, _platform_all,
 		"Log each Spartan link feed's camera as it is drawn (the tick, the local\n"
 		"player, the teammate, through their eyes, where it looks from and along,\n"
@@ -2855,17 +2947,20 @@ static const struct config_setting config_settings[] =
 		"wheel, the first player is dropped onto the vehicle's top to ride it, and\n"
 		"each frame logs where their view and the vehicle are drawn." },
 	{ "debug.network_test_hijack", _config_string, "\"\"", "HALO_NETWORK_TEST_HIJACK", _environment_value, _platform_all,
-		"\"<seconds>[:watch|:client]\": that many seconds into an automated test\n"
+		"\"<seconds>[:watch|:client][:empty][:moving][:vehicle=<name>]\", rounds\n"
+		"separated by \";\" (eight seconds apart at least): that many seconds into an automated test\n"
 		"game the host seats an enemy (a bot, else a split screen's second\n"
 		"player, else the campaign's nearest enemy that can drive it) in the\n"
 		"Ghost nearest the first player (or the vehicle\n"
-		"debug.network_test_vehicle_seat names; a campaign level's made first)\n"
-		"and holds it still a while; a second on it stands its own player (a\n"
+		"debug.network_test_vehicle_seat names, or the round's :vehicle=; a campaign\n"
+		"level's made first) and holds it still a while (:moving: drives it past the\n"
+		"jacker, stood two units ahead, at 4.5 units a second); a second on it stands its own player (a\n"
 		"split screen's first) at the driver's entrance, to hijack it, and the\n"
 		"other players off to its side, facing it (:client: another machine's\n"
 		"player jacks; :watch, a client's own: it watches). The jacker holds the\n"
 		"action button as debug.test_input's script says. Each machine saves a\n"
-		"frame a tick (hijack<tick>.bmp) from 1 second on to 7, and six\n"
+		"frame a tick (hijack<tick>.bmp, a later round's hijack<round>_<tick>.bmp)\n"
+		"from 1 second on to 7, and six\n"
 		"seconds on logs who drives it and where its riders went\n"
 		"(vehicle_hijack.c). Empty never." },
 	{ "debug.network_test_vehicle_seat", _config_string, "\"\"", "HALO_NETWORK_TEST_VEHICLE_SEAT", _environment_value,
@@ -3659,6 +3754,12 @@ static const struct config_setting config_settings[] =
 	{ "debug.world_scene_log", _config_boolean, "false", "HALO_WORLD_SCENE_LOG", _environment_value, _platform_all,
 		"With display.ambient_occlusion \"world\", log the world scene's counts\n"
 		"(the level's triangles, the objects drawn, the lights) now and then." },
+	{ "debug.rt_render_geometry", _config_boolean, "false", "HALO_RT_RENDER_GEOMETRY", _environment_value, _platform_all,
+		"With display.ambient_occlusion or display.shadows \"ray_traced\", the\n"
+		"level traced as it is drawn (its render triangles, the alpha-tested\n"
+		"ones' rays tested by their alpha), not as its collision geometry,\n"
+		"from the frame after the level's first; for checking\n"
+		"(docs/rt-plan/1-geometry.md)." },
 	{ "debug.world_scene_dump", _config_boolean, "false", "HALO_WORLD_SCENE_DUMP", _environment_value, _platform_all,
 		"With display.ambient_occlusion \"world\", write each level BSP's\n"
 		"collision triangles to the data folder as it loads, to look at in a\n"
@@ -3998,6 +4099,9 @@ static const struct
 	medium one; a file's true or false read as these words too) */
 	{ "input.gyro_smoothing", "true", "medium" },
 	{ "input.gyro_smoothing", "false", "off" },
+	/* (MSAA's 8 samples, gone: twice 4x's work for edges no smoother to
+	see, where SMAA or a temporal technique does better for less) */
+	{ "display.anti_aliasing", "msaa8x", "msaa4x" },
 	{ NULL, NULL, NULL },
 };
 
@@ -5424,7 +5528,7 @@ static const struct
 	{ "display.benchmark_pacing", { "uncapped", "settings", NULL }, NULL },
 	{ "display.benchmark_player", { "bot", "scripted", NULL }, NULL },
 	{ "display.resolution_scaling", { "native", "original", NULL }, NULL },
-	{ "display.anti_aliasing", { "off", "fxaa", "smaa", "ssaa2x", "msaa2x", "msaa4x", "msaa8x", NULL }, NULL },
+	{ "display.anti_aliasing", { "off", "fxaa", "smaa", "ssaa2x", "msaa2x", "msaa4x", NULL }, NULL },
 	{ "display.ambient_occlusion", { "off", "world", "ray_traced", NULL }, "off" },
 	{ "display.temporal_aa", { "off", "fsr", "dlss", "metalfx", NULL }, "off" },
 	{ "display.shadows", { "classic", "ray_traced", NULL }, "classic" },
@@ -5439,6 +5543,7 @@ static const struct
 	{ "display.hud_button_style_ps", { "ps_classic", "ps_gems", "ps_dark_gems", "ps_modern", NULL }, NULL },
 	{ "display.hud_button_style_switch", { "switch_classic", "switch_gems", "switch_modern", NULL }, NULL },
 	{ "display.spartan_link", { "small", "medium", "large", "off", NULL }, NULL },
+	{ "display.spartan_link_position", { "bottom", "top", NULL }, NULL },
 	{ "display.menus", { "pc", "xbox", NULL }, NULL },
 	{ "display.menu_engine", { "classic", "new", NULL }, NULL },
 	{ "display.menu_cursor", { "off", "small", "medium", "large", "extra_large", NULL }, "medium" },
@@ -5498,6 +5603,7 @@ static const struct
 	{ "network.shield_effects", { "stock", "glow", "light_show", "overshield", "glow_overshield",
 		"light_show_overshield", "players", NULL }, NULL },
 	{ "network.coop_enemies_mode", { "none", "per_player", "multiplier", NULL }, NULL },
+	{ "campaign.bigger_battles", { "off", "2x", "3x", NULL }, NULL },
 	{ "streamer.slurs", { "off", "severe", "strong", "mild", NULL }, NULL },
 	{ "streamer.swearing", { "off", "severe", "strong", "mild", NULL }, NULL },
 	{ "streamer.insults", { "off", "severe", "strong", "mild", NULL }, NULL },

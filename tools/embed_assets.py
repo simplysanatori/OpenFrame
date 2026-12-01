@@ -22,7 +22,8 @@ writes OUTPUT.c with each PNG and the bitmap it stands for (its tag, index
 and checksum of its pixels, from port/assets/hud/layout.json,
 port/assets/titles/titles.json and port/assets/buttons/buttons.json), the
 fonts and their tags from port/assets/fonts/fonts.json, the menu files
-listed in port/assets/menus/menus.json, the icon and the picture, as
+listed in port/assets/menus/menus.json, the HD effects' list
+(port/assets/effects/effects.json: numbers only), the icon and the picture, as
 port/linux/src/hud_hires.h, text_hires.h, menu_files.h and sdl_platform.c
 declare them. The builds generate it (hud_assets_build, called by
 tools/android_build.py, which the other guest builds share), so the assets
@@ -44,6 +45,9 @@ from typing import Any, List
 ROOT = Path(__file__).resolve().parent.parent
 HUD_ASSETS = Path("port/assets/hud")
 LAYOUT = HUD_ASSETS / "layout.json"
+# the headshot indicator's copies of a texture, by their names' ending, and
+# their variant (hud_hires.h's HUD_HIRES_VARIANT_*)
+VARIANTS = (("__dotless", 1), ("__dot", 2))
 CE_LAYOUT = HUD_ASSETS / "ce_layout.json"
 MCC_LAYOUT = HUD_ASSETS / "mcc_layout.json"
 CE_STOCK = HUD_ASSETS / "ce_stock.json"
@@ -74,6 +78,13 @@ PICTURE_MAPS = PICTURE_ASSETS / "maps.json"
 # the bitmaps of ui.map whose frames a pose may draw
 PICTURE_BITMAPS = {"sp_levels": "ui\\shell\\bitmaps\\sp_levels", "mp_map_grafix": "ui\\shell\\bitmaps\\mp_map_grafix"}
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+# the HD effects, numbers only: each stock bitmap the game redraws from the
+# player's maps (port/linux/src/hd_effects.h)
+EFFECT_LIST = Path("port/assets/effects/effects.json")
+EFFECT_RECIPES = {"flash": 1}
+# the MCC import's fits of our models onto MCC's preview meshes, numbers only (port/linux/src/mcc_import_bake.h;
+# tools/mcc_preview_bake.py --fits-out makes it)
+MCC_FIT_LIST = Path("port/assets/mcc_import/mcc_import.json")
 
 
 def font_files() -> List[str]:
@@ -96,6 +107,14 @@ def textures() -> List[tuple]:
                                    (CONTROLLER_ASSETS, CONTROLLER_LIST, True)):
         if (ROOT / listing).is_file():
             result += [(folder, asset, title) for asset in json.loads((ROOT / listing).read_text())["assets"]]
+            # (the copies with the reticle's middle dot taken out or put in,
+            # where tools/hud_assets.py made them, for the headshot indicator:
+            # hud_hires.h, variant)
+            if listing == LAYOUT:
+                result += [(folder, dict(asset, name=f"{asset['name']}{suffix}", variant=variant, sprites=[]), title)
+                           for asset in json.loads((ROOT / listing).read_text())["assets"]
+                           for suffix, variant in VARIANTS
+                           if (ROOT / folder / f"{asset['name']}{suffix}.png").is_file()]
     return result
 
 
@@ -306,6 +325,50 @@ def picture_lines() -> List[str]:
     return lines
 
 
+def effect_lines() -> List[str]:
+    """The HD effects' table (hd_effects.h)."""
+    effects = json.loads((ROOT / EFFECT_LIST).read_text())["effects"] if (ROOT / EFFECT_LIST).is_file() else []
+    lines = ['#include "hd_effects.h"', "", "const struct hd_effect_embedded hd_effects_embedded[] =", "{"]
+    for effect in effects:
+        if effect["recipe"] not in EFFECT_RECIPES:
+            sys.exit(f"{EFFECT_LIST}: {effect['name']}: no recipe {effect['recipe']!r}")
+        lines.append(f'\t{{ {c_string(effect["name"])}, {c_string(effect["tag"])}, {EFFECT_RECIPES[effect["recipe"]]}, '
+                     f'{effect["scale"]}, {effect["smallest"]}, 0x{effect["crc"]:08x}u, '
+                     f'{c_string(" ".join(effect["maps"]))} }},')
+    if not effects:
+        lines.append("\t{ 0 },")
+    lines.append("};")
+    lines.append(f"const unsigned int hd_effects_embedded_count = {len(effects)};")
+    lines.append("")
+    return lines
+
+
+def mcc_fit_lines() -> List[str]:
+    """The MCC import's fits' table (mcc_import_bake.h): a row per model."""
+    meshes = json.loads((ROOT / MCC_FIT_LIST).read_text())["meshes"] if (ROOT / MCC_FIT_LIST).is_file() else []
+    lines = ['#include "mcc_import_bake.h"', "", "const struct mcc_import_fit mcc_import_fits[] =", "{"]
+    count = 0
+
+    def numbers(values):
+        return ", ".join(repr(float(value)) for value in values)
+
+    for mesh in meshes:
+        for model in mesh["models"]:
+            if len(model["rotation"]) != 9 or len(model["shift"]) != 3:
+                sys.exit(f"{MCC_FIT_LIST}: {mesh['mesh']}: {model['model']}: a rotation of 9 and a shift of 3 numbers")
+            lines.append(f'\t{{ {c_string(mesh["mesh"])}, {c_string(mesh["fallback"])}, {int(mesh["vertices"])}, '
+                         f'{int(mesh["triangles"])}, {c_string(model["model"])}, {c_string(model["map"])}, '
+                         f'{float(model["scale"])!r}, {{ {numbers(model["rotation"])} }}, '
+                         f'{{ {numbers(model["shift"])} }}, {float(model["near"])!r} }},')
+            count += 1
+    if not count:
+        lines.append("\t{ 0 },")
+    lines.append("};")
+    lines.append(f"const unsigned int mcc_import_fit_count = {count};")
+    lines.append("")
+    return lines
+
+
 def hud_asset_inputs() -> List[Path]:
     """The files the generated source is made from."""
     inputs = [listing for listing in (LAYOUT, CE_LAYOUT, MCC_LAYOUT, CE_STOCK, CUSTOM_EDITION_HUD, TITLE_LIST, BUTTON_LIST, CONTROLLER_LIST, FONT_LIST, MENU_LIST)
@@ -318,6 +381,8 @@ def hud_asset_inputs() -> List[Path]:
             *([LOADING_SOURCE] if (ROOT / LOADING_SOURCE).is_file() else []),
             *([MENU_CURSOR] if (ROOT / MENU_CURSOR).is_file() else []),
             *([PICTURE_MAPS] if (ROOT / PICTURE_MAPS).is_file() else []), *picture_poses(),
+            *([EFFECT_LIST] if (ROOT / EFFECT_LIST).is_file() else []),
+            *([MCC_FIT_LIST] if (ROOT / MCC_FIT_LIST).is_file() else []),
             *(path for path in [VECTOR_BAKE_TOOL, *VECTOR_BAKE_SOURCES, *VECTOR_BAKE_HEADERS] if (ROOT / path).is_file())]
 
 
@@ -464,12 +529,13 @@ def main() -> None:
         # (a Custom Edition map's stock bitmap it is drawn for too, and that
         # bitmap's first level as the Custom Edition loader leaves it)
         ce = custom_edition.get((asset["tag"], asset["bitmap"]), {})
-        if ce.get("replacement", asset["name"]) != asset["name"]:
+        if ce.get("replacement", asset["name"]) != asset["name"] or asset.get("variant"):
             ce = {}
         table.append(f'\t{{ "{tag}", {asset["bitmap"]}, {width}, {height}, 0x{asset["crc"]:08x}u, {coverage}, '
                      f'{point_threshold}, {int(title)}, 0x{sprites:x}u, '
                      f'{f"cells{index}" if cells else "0"}, {len(cells)}, '
-                     f'{int(bool(ce))}, {int(asset.get("ce_only", False))}, {ce.get("width", 0)}, {ce.get("height", 0)}, '
+                     f'{int(bool(ce))}, {int(asset.get("ce_only", False))}, '
+                     f'{asset.get("variant", 0)}, {ce.get("width", 0)}, {ce.get("height", 0)}, '
                      f'{ce.get("size", 0)}, 0x{ce.get("crc", 0):08x}u, {offset}u, {len(data)} }},')
     lines.append("const struct hud_hires_embedded hud_hires_embedded[] =")
     lines.append("{")
@@ -572,6 +638,8 @@ def main() -> None:
     lines.append(f"const unsigned long platform_loading_source_size = {len(data)};")
     lines.append("")
     lines.extend(picture_lines())
+    lines.extend(effect_lines())
+    lines.extend(mcc_fit_lines())
     # the assets' file, its size and CRC-32 in its header too
     struct.pack_into("<I", assets.data, 8, len(assets.data))
     lines.append('#include "embedded_assets.h"')

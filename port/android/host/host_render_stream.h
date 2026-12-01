@@ -126,6 +126,9 @@ struct host_render_backend
 	/* display.shadows "ray_traced" (xgpu_stream.h's RT_SHADOWS: the decoder
 	has checked its casters are inside the record); none: no shadows */
 	void (*rt_shadows)(void *context, const struct xgpu_stream_rt_shadows *record);
+	/* display.contact_shadows (xgpu_stream.h's CONTACT_SHADOWS: RT_SHADOWS'
+	record, checked the same); none: no contact shadows */
+	void (*contact_shadows)(void *context, const struct xgpu_stream_rt_shadows *record);
 	void (*world_ao_cascades)(void *context, const struct xgpu_stream_world_ao_cascades *record);
 	/* display.ambient_occlusion "ray_traced" (xgpu_stream.h's WORLD_AO_MESH,
 	_INSTANCES: the decoder has checked their sizes, not the instances'
@@ -151,7 +154,9 @@ struct host_render_backend
 	screenshot is read with read_target */
 	int (*read_target_halves)(void *context, uint32_t target, uint32_t width, uint32_t height, uint16_t **halves);
 
-	void (*set_textures)(void *context, const struct host_render_texture_stage stages[4]);
+	/* (the four stages, then the material maps': XGPU_STREAM_TEXTURE_STAGES,
+	which a backend may leave out) */
+	void (*set_textures)(void *context, const struct host_render_texture_stage stages[XGPU_STREAM_TEXTURE_STAGES]);
 
 	void (*set_constants)(void *context, const struct xgpu_stream_constants *record);
 	void (*vertex_program)(void *context, const struct xgpu_stream_vertex_program *record);

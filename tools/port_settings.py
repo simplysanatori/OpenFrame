@@ -1025,7 +1025,13 @@ DRAW_DISTANCES = Slider(1024, 10000, 1, 1024, 10000, whole=True,
 RENDER_RESOLUTIONS = [("XBOX 640X480", "original")] + \
     [(f"{round(factor * 100)}%", f"{factor:g}") for factor in (0.25, 0.5, 0.75)] + [("FULL", "1")] + \
     [(f"{round(factor * 100)}%", f"{factor:g}") for factor in (1.25, 1.5, 1.75, 2)]
-ANTI_ALIASING_HELP = "Smooths jagged edges. FXAA and SMAA cost little; {} sharper and {} more of the graphics card."
+# (Best: a computer's SMAA, as good as MSAA's samples at a fraction of their
+# cost there, and its Upscaler's better still; MSAA 2x on a phone's tile GPU,
+# and in the headset, whose eyes have no pass over the view: port_config.c's
+# GRAPHICS_ANTI_ALIASING)
+ANTI_ALIASING_HELP = ("Smooths jagged edges. On a computer SMAA looks as good as MSAA for much less of the graphics "
+                      "card, and an Upscaler (Frame Rate & Sync) can look better still. MSAA is best on phones and "
+                      "in VR.")
 # (STRONG & WORSE: its row's spinner's 140 units, STRONG AND WORSE did not fit)
 STREAMER_LEVELS = [("OFF", "off"), ("SEVERE", "severe"), ("STRONG & WORSE", "strong"), ("MILD & WORSE", "mild")]
 # (display.subtitles_language: MCC's eleven, and the game's; short for the
@@ -1094,7 +1100,7 @@ KEY_BINDINGS = ("controls_setup", "controls_settings_screen")
 # Key Bindings: the keyboard and mouse's actions, in groups (the order of
 # port/linux/game/menu_functions.c's table of them), and its rows for a
 # group's actions (the most a group has), each its action's two bindings
-CONTROL_GROUPS = ["MOVEMENT", "WEAPONS", "ACTIONS", "COMMUNICATION"]
+CONTROL_GROUPS = ["MOVEMENT", "WEAPONS", "ACTIONS", "COMMUNICATION", "VEHICLES"]
 CONTROL_ROWS = 9
 CONTROL_COMMAND_ROWS = {f"command_{n}" for n in range(1, CONTROL_ROWS + 1)}
 # (an action's row: its name, then its two bindings' columns, to the row's end)
@@ -1107,6 +1113,9 @@ STREAMING = ("interface_settings/streaming", "streaming_screen")
 # (Interface's SPARTAN LINK: display.spartan_link_shown and display.spartan_link,
 # port/linux/game/spartan_link.c)
 SPARTAN_LINK = ("interface_settings/spartan_link", "spartan_link_screen")
+# (Interface's CAMPAIGN: campaign.bigger_battles, port/linux/game/coop_enemies.c;
+# the campaign's gameplay, a page of its own outside Online)
+CAMPAIGN_PAGE = ("interface_settings/campaign", "campaign_screen")
 # (Online's multiplayer rules, the host's choice in a network game, a page of
 # their own once Online had no room for VEHICLE HIJACKING)
 GAMEPLAY = ("network_setup/gameplay", "gameplay_screen")
@@ -1164,7 +1173,7 @@ REMAP_HANDLERS = ['<on event="x" run="port controller clear"/>',
 # hdr_display_show's, the display's peak
 SETTINGS_STATUS_ROWS = {"discord_account", "link_status", "link_unlink",
                         *(f"link_master_{n}" for n in range(1, 5)), "hdr_display",
-                        "viewmodel_weapon_reset", "gyro_found", "gyro_calibrate", "clear_caches",
+                        "viewmodel_weapon_reset", "gyro_found", "gyro_calibrate", "clear_caches", "mcc_import_now", "mcc_import_remove",
                         "layout_controller", "layout_export", "layout_files", "layout_bindings",
                         "remap_player", "remap_group", *(f"pad_{n}" for n in range(1, REMAP_ROWS + 1))}
 # the rows whose labels menu_functions.c writes (a master server's host): the
@@ -1261,7 +1270,7 @@ PAGES = {
              "white and the HUD are, and the display's peak.", None, "brightness_settings"),
             ("ADVANCED GRAPHICS ›", None, _page_screen(*ADVANCED),
              "Render resolution, anti-aliasing, texture filtering, model detail, shadows, the lighting and the "
-             "shields' glow, smooth motion and the tick rate.", None),
+             "shields' glow, and smooth motion.", None),
         ],
     },
     "audio_settings": {
@@ -1446,8 +1455,8 @@ PAGES = {
             ("STREAMER MODE ›", None, _page_screen(*STREAMER),
              "Hides offensive words in names and text from other players, maps and mods, as stars.", None),
             ("GAMEPLAY ›", None, _page_screen(*GAMEPLAY),
-             "Multiplayer's rules: how weapons are picked up, and vehicle hijacking. Online: the host's choice.",
-             None),
+             "The game's rules: how weapons are picked up, vehicle hijacking, the view while dead, the tick rate "
+             "and the animations.", None),
             # (port/linux/game/map_share.c: this machine's part in another's
             # game)
             (SECTION, "MAP SHARING"),
@@ -1468,7 +1477,7 @@ PAGES = {
     },
     "interface_settings": {
         "screen": "interface_settings_screen", "tab": "INTERFACE",
-        "about": "The HUD, the players' names, the scoreboard and the chat.",
+        "about": "The HUD, the players' names, the scoreboard, the chat and the campaign.",
         "rows": [
             (SECTION, "HUD"),
             ("HIGH-RES HUD", "display.high_res_hud", ON_OFF,
@@ -1490,6 +1499,9 @@ PAGES = {
             ("STREAMING & SPEEDRUN ›", None, _page_screen(*STREAMING),
              "A state file for stream overlays, an on-screen input display, the match timer, and practice keys "
              "for speedrunners.", None),
+            # (the campaign's own gameplay, outside Online: BIGGER BATTLES)
+            ("CAMPAIGN ›", None, _page_screen(*CAMPAIGN_PAGE),
+             "The campaign's battles: every enemy squad two or three times as large.", None),
             (SECTION, "MULTIPLAYER"),
             ("PLAYER NAMES", "display.player_names",
              [("ALL", "all"), ("ALLIES", "allies"), ("ENEMIES", "enemies"), ("NONE", "none")],
@@ -1501,10 +1513,6 @@ PAGES = {
              "A team game's scoreboard: a column for each team, or every player in order of score.", None),
             ("SCOREBOARD PANEL", "display.scoreboard_background", ON_OFF,
              "Draws a dark panel behind the scoreboard, for clearer text.", None),
-            # (port/linux/game/dead_spectate.c: co-op and team games)
-            ("WHILE DEAD", "game.spectate_on_death", [("TEAMMATE'S VIEW", "teammates"), ("DEATH CAMERA", "off")],
-             "While you wait to respawn in co-op or a team game: watch a living teammate through their eyes "
-             "(A or Jump for the next), or the game's death camera.", None),
             # (the text chat's: port/linux/game/network_chat.c)
             (SECTION, "CHAT"),
             ("TEXT CHAT", "display.text_chat", [("SHOW", "true"), ("HIDE", "false")],
@@ -1622,18 +1630,28 @@ PAGES = {
              "resolution. Below 100% draws fewer pixels, scaled up: a steadier frame rate. Above 100% draws more, "
              "scaled down. Xbox draws 640x480. The HUD and menus are always sharp.",
              "computer", "render_resolution_metalfx"),
+            # (the best choice marked: a computer's SMAA; MSAA 2x on the
+            # phones and in the headset, a row of its own in the same place:
+            # SETTINGS_ROW_WHEN; ANTI_ALIASING_HELP)
             ("ANTI-ALIASING", "display.anti_aliasing",
-             [("OFF", "off"), ("FXAA", "fxaa"), ("SMAA", "smaa"), ("MSAA 2X", "msaa2x"), ("MSAA 4X", "msaa4x"),
-              ("MSAA 8X", "msaa8x")],
-             ANTI_ALIASING_HELP.format("MSAA is", "costs"), "desktop"),
+             [("OFF", "off"), ("FXAA", "fxaa"), ("SMAA (BEST)", "smaa"), ("MSAA 2X", "msaa2x"), ("MSAA 4X", "msaa4x")],
+             ANTI_ALIASING_HELP, "desktop"),
+            ("ANTI-ALIASING", "display.anti_aliasing",
+             [("OFF", "off"), ("FXAA", "fxaa"), ("SMAA", "smaa"), ("MSAA 2X (BEST)", "msaa2x"), ("MSAA 4X", "msaa4x")],
+             ANTI_ALIASING_HELP, "desktop", "anti_aliasing_msaa"),
             # (Android's Vulkan draws SMAA, but no supersampling)
             ("ANTI-ALIASING", "display.anti_aliasing",
-             [("OFF", "off"), ("FXAA", "fxaa"), ("SMAA", "smaa"), ("MSAA 2X", "msaa2x"), ("MSAA 4X", "msaa4x")],
-             ANTI_ALIASING_HELP.format("MSAA is", "costs"), "android", "anti_aliasing_android"),
+             [("OFF", "off"), ("FXAA", "fxaa"), ("SMAA", "smaa"), ("MSAA 2X (BEST)", "msaa2x"), ("MSAA 4X", "msaa4x")],
+             ANTI_ALIASING_HELP, "android", "anti_aliasing_android"),
             ("TEXTURE FILTERING", "display.anisotropic_filtering",
              [("OFF", "0"), ("2X", "2"), ("4X", "4"), ("8X", "8"), ("16X", "16")],
              "Keeps floors and walls sharp into the distance, at a small cost. Off looks as the Xbox did: surfaces "
              "blur a few steps away.", None),
+            # (port/linux/src/hd_effects.c: the stock effects redrawn from the
+            # player's own maps, once; beside the textures' filtering)
+            ("HD EFFECTS", "display.hd_effects", ON_OFF,
+             "Draws the Assault Rifle's muzzle flash sharper, redrawn from your own maps. Off draws the game's "
+             "own.", None),
             ("MODEL DETAIL", "display.model_detail",
              [("AUTO", "auto"), ("XBOX", "stock"), ("FULL", "native"), ("HIGHEST", "highest")],
              "How detailed characters and vehicles stay in the distance. Xbox simplifies them as on a TV; Full keeps "
@@ -1647,6 +1665,12 @@ PAGES = {
              [("XBOX", "128"), ("MEDIUM", "256"), ("HIGH", "512"), ("ULTRA", "1024")],
              "How sharp the shadows of characters, vehicles and weapons are. Xbox is the original's soft, blocky "
              "shadow; each step up is crisper, and costs a little more of the graphics card.", None),
+            # (display.contact_shadows: where the renderer draws it, Vulkan's,
+            # not in the headset: SETTINGS_ROW_WHEN, settings_condition_term's
+            # contact_drawn)
+            ("CONTACT SHADOWS", "display.contact_shadows", ON_OFF,
+             "Adds fine shadows where characters and vehicles touch the ground and walls. Does nothing where "
+             "Ray Traced Shadows are on, which already trace them.", "desktop android"),
             ("SMOOTH LIGHTING", "display.per_pixel_lighting", ON_OFF,
              "Lights characters and weapons smoothly, without the flat facets of the Xbox's lighting, at a small "
              "cost.", None),
@@ -1665,20 +1689,6 @@ PAGES = {
             ("GLOW INTENSITY", "display.shield_glow_intensity", [("DEFAULT", "default"), ("LIGHT SHOW", "light_show")],
              "Light Show: the shields' glow reaches three times as far, and is brighter. Online: the host's choice."
              "|Default in Pro 2v2 games, for everyone.", None),
-            (SECTION, "GAME"),
-            # (locked at ORIGINAL (30) in a game that plays at 30 whatever it
-            # says, a network game of other machines, a film's playback:
-            # menu_functions.c's sim_rate_row_show)
-            ("TICK RATE", "game.sim_rate", [("ORIGINAL (30)", "30"), ("60", "60"), ("120", "120")],
-             "How often the world updates each second, in games on this device (campaign, split screen, bots). "
-             "60 and 120 respond faster and take more of the processor. Online games play at their host's tick "
-             "rate: a GOAT H1 game's (GOAT H1 60 Tick), a Legacy game's 30.", None),
-            # (game.enhanced_animations: the preset's, Classic's off, as the
-            # Xbox played; a network game's turning is its host's:
-            # network_standard_turns_with_aim)
-            ("ANIMATIONS", "game.enhanced_animations", [("CLASSIC", "false"), ("ENHANCED", "true")],
-             "Enhanced: you turn with your aim in a jump and a grenade throw, and your legs keep moving as you "
-             "throw. Classic moves as the Xbox did, so the AI plays as it did. Online: the host's choice.", None),
         ],
     },
     BRIGHTNESS_PAGE[0]: {
@@ -1924,6 +1934,16 @@ PAGES = {
             ("RETICLE LOWERED BY", "display.lowered_reticle_amount", LOWERED_RETICLE_AMOUNTS,
              "How far below the middle the lowered reticle sits, in percent of the screen's height. 10 is about "
              "Halo 2's and 3's.|Click the number (or press A) to type any from 0 to 30.", None),
+            ("HEADSHOT INDICATOR", "display.headshot_indicator", ON_OFF,
+             "A red dot in the pistol's and the sniper rifle's reticle when the shot would hit the head, as "
+             "later Halo games show it. Only the stock weapons on the stock maps, with the High-Res HUD on (Interface "
+             "› HUD).|Aiming is not changed: the dot only shows what the shot already does. Only your screen "
+             "changes. In network games, only where the host allows it.", None),
+            # (the host's rule for its games: network_standard.c's
+            # network_standard_headshot_indicator_allowed, as hit sounds')
+            ("ALLOW HEADSHOT DOT", "network.allow_headshot_indicator", YES_NO,
+             "In the games you host, whether the players may see their headshot indicator. Off unless you turn "
+             "it on. Players in a Legacy game never see it.", None),
             ("PASSENGER VIEW", "display.passenger_third_person", [("BEHIND", "true"), ("SEAT", "false")],
              "Riding in a Warthog or a Scorpion in the campaign and co-op: the view from behind the vehicle, or "
              "from your seat. Behind, the weapon cannot zoom.", None),
@@ -2095,7 +2115,7 @@ PAGES = {
             # keys, are its controls_update's, each frame)
             (SECTION, "KEYBOARD AND MOUSE"),
             ("SHOW", None, [(group, str(index)) for index, group in enumerate(CONTROL_GROUPS)],
-             "Which of the actions to show: movement, weapons, actions or communication.", None, "group"),
+             "Which of the actions to show: movement, weapons, actions, communication or vehicles.", None, "group"),
             (SECTION, "ACTIONS"),
             *[("", None, None, "", None, f"command_{n}") for n in range(1, CONTROL_ROWS + 1)],
             # (the keys' Walk, controls.walk: port/linux/game/keyboard_walk.c;
@@ -2106,8 +2126,8 @@ PAGES = {
              "movement keys move you slowly, as a stick pushed a little does.", None),
             ("WALK SPEED", "input.walk_speed",
              [("TRACKER", "tracker")] + [(f"{percent}%", str(percent)) for percent in range(10, 100, 10)],
-             "How fast you walk. Tracker: as fast as you can and still stay off the enemies' motion trackers. "
-             "Or a part of your full speed.", None),
+             "How fast you walk, as a part of your full speed (50% by default). Tracker: as fast as you can and "
+             "still stay off the enemies' motion trackers.", None),
         ],
     },
     GYRO[0]: {
@@ -2276,6 +2296,40 @@ PAGES = {
             ("SPARTAN LINK", "game.spartan_link", ON_OFF,
              "Team games you host: players may show their teammates' views beside the motion tracker. Co-op "
              "always has it. Online: the host's choice.", None),
+            # (port/linux/game/dead_spectate.c: co-op and team games; Interface's
+            # until its page had no room)
+            ("WHILE DEAD", "game.spectate_on_death", [("TEAMMATE'S VIEW", "teammates"), ("DEATH CAMERA", "off")],
+             "While you wait to respawn in co-op or a team game: watch a living teammate through their eyes "
+             "(A or Jump for the next), or the game's death camera.", None),
+            # (Advanced Graphics' until its page had no room for CONTACT
+            # SHADOWS: the game's own rules, on this computer and as a host)
+            (SECTION, "GAME"),
+            # (locked at ORIGINAL (30) in a game that plays at 30 whatever it
+            # says, a network game of other machines, a film's playback:
+            # menu_functions.c's sim_rate_row_show)
+            ("TICK RATE", "game.sim_rate", [("ORIGINAL (30)", "30"), ("60", "60"), ("120", "120")],
+             "How often the world updates each second, in games on this device (campaign, split screen, bots). "
+             "60 and 120 respond faster and take more of the processor. Online games play at their host's tick "
+             "rate: a GOAT H1 game's (GOAT H1 60 Tick), a Legacy game's 30.", None),
+            # (game.enhanced_animations: the preset's, Classic's off, as the
+            # Xbox played; a network game's turning is its host's:
+            # network_standard_turns_with_aim)
+            ("ANIMATIONS", "game.enhanced_animations", [("CLASSIC", "false"), ("ENHANCED", "true")],
+             "Enhanced: you turn with your aim in a jump and a grenade throw, and your legs keep moving as you "
+             "throw. Classic moves as the Xbox did, so the AI plays as it did. Online: the host's choice.", None),
+        ],
+    },
+    CAMPAIGN_PAGE[0]: {
+        "screen": CAMPAIGN_PAGE[1], "title": "CAMPAIGN",
+        "rows": [
+            # (port/linux/game/coop_enemies.c: solo, split screen and a co-op
+            # game this computer hosts (the lobby's BATTLE too), read as a
+            # level begins; a saved game keeps its own)
+            (SECTION, "BATTLES"),
+            ("BIGGER BATTLES", "campaign.bigger_battles", [("OFF", "off"), ("2X", "2x"), ("3X", "3x")],
+             "Every enemy squad in the campaign is two or three times as large, solo, split screen and co-op you "
+             "host (on top of co-op's Extra Enemies). Legendary gets half as many extras. Starts with the next "
+             "level; a saved game keeps its own.", None),
         ],
     },
     SPARTAN_LINK[0]: {
@@ -2292,6 +2346,11 @@ PAGES = {
              [("SMALL", "small"), ("MEDIUM", "medium"), ("LARGE", "large"), ("OFF", "off")],
              "How large the teammates' views are. Off turns the Spartan link off altogether: its key and D-pad "
              "Down do nothing.", None),
+            ("POSITION", "display.spartan_link_position", [("BOTTOM", "bottom"), ("TOP", "top")],
+             "Where the teammates' views are: Bottom in a row beside the motion tracker, Top along the top of the "
+             "screen between the HUD's panels.", None),
+            ("TEAMMATE STATS", "display.spartan_link_stats", ON_OFF,
+             "Shows each teammate's name, shield and health under their view. Off shows the views alone.", None),
         ],
     },
     STREAMING[0]: {
@@ -2424,6 +2483,22 @@ PAGES = {
             ("MCC DOWNLOADS ›", None, f"{MCC_DOWNLOADS}/screen",
              "The MCC maps downloaded from hosts: their space, and removing them. The original packages and "
              "saved games are kept.", None),
+            # (port/linux/src/mcc_import.c: built from the player's own MCC
+            # install, at a press, into the data folder; the switch, the import
+            # and its removal. Here, beside the MCC maps, not on Advanced
+            # Graphics or Profiles, which have no room left for them:
+            # test_port_settings.py's test_settings_rows_fit)
+            (SECTION, "IMPORT FROM MCC"),
+            ("MCC IMPORT", "display.mcc_import", ON_OFF,
+             "Draws and plays what was imported from your MCC install: sharper weapon and vehicle textures and "
+             "MCC's clearer dialogue. A mod of the same thing wins. Off uses the game's own.", "desktop"),
+            ("IMPORT FROM MCC", None, None,
+             "If you own Halo MCC, builds sharper weapon and vehicle textures and clearer English dialogue from "
+             "your own install. Nothing is downloaded or shared.", "desktop", "mcc_import_now",
+             "port settings mcc import"),
+            ("REMOVE MCC IMPORT", None, None,
+             "Deletes what was imported from MCC.|Select it twice: the first asks, the second deletes.",
+             "desktop", "mcc_import_remove", "port settings mcc import remove"),
         ],
     },
     DISCORD_ACCOUNT[0]: {
@@ -2536,14 +2611,15 @@ SETTINGS_SEARCH_WORDS = {
     "framerate": ["frame_rate_sync", "max_fps", "menu_max_fps", "perf_overlay"],
     "frametime": ["perf_overlay"], "gpu": ["perf_overlay"], "stats": ["perf_overlay"],
     "gsync": ["vrr", "vrr_cap_margin"], "freesync": ["vrr", "vrr_cap_margin"], "vrr": ["vrr"],
-    "aa": ["anti_aliasing", "anti_aliasing_android"],
-    "shadows": ["shadow_resolution", "shadows"],
+    "aa": ["anti_aliasing", "anti_aliasing_msaa", "anti_aliasing_android"],
+    "shadows": ["shadow_resolution", "shadows", "contact_shadows"],
     "ao": ["ambient_occlusion"], "ssao": ["ambient_occlusion"],
     "anisotropic": ["anisotropic_filtering"], "af": ["anisotropic_filtering"],
     "lod": ["model_detail"],
     "interpolation": ["interpolation"],
     "hz": ["refresh_rate", "sim_rate"], "tickrate": ["sim_rate"],
-    "crosshair": ["lowered_reticle", "lowered_reticle_amount"],
+    "crosshair": ["lowered_reticle", "lowered_reticle_amount", "headshot_indicator"],
+    "headshot": ["headshot_indicator"],
     "viewmodel": ["viewmodel_visible", "viewmodel_fov", "weapon_position"],
     "gun": ["viewmodel_visible", "viewmodel_fov", "weapon_position"],
     "aim": ["aim_style", "modern_aim_acceleration_angle", "modern_aim_acceleration_threshold",
@@ -2563,6 +2639,8 @@ SETTINGS_SEARCH_WORDS = {
     "colour": ["color", "shield_color", "overshield_layer_color"],
     "gamertag": ["name"], "nickname": ["name"],
     "cache": ["map_cache_megabytes", "clear_caches"], "disk": ["map_cache_megabytes"],
+    "mcc": ["mcc_import", "mcc_import_now", "mcc_import_remove"], "textures": ["mcc_import_now"],
+    "voices": ["mcc_import_now"], "dialogue": ["mcc_import_now"],
     "iso": ["game_data"], "ce": ["game_data"], "installer": ["game_data"], "extract": ["game_data"],
     "repair": ["game_data"],
     "bug": ["report"], "crash": ["report"],
@@ -3082,7 +3160,7 @@ def _settings_platform(rows: list, start: int):
 # the rows in the place of the row before them, each platform having one of
 # them at most, or the model's conditions showing one (SETTINGS_ROW_WHEN):
 # Window Size in Resolution's, Android's anti-aliasing in the desktop's
-SETTINGS_SAME_PLACE = {"window_size", "render_resolution_metalfx", "anti_aliasing_android", "temporal_aa_dlss", "temporal_aa_metalfx", "temporal_aa_dlss_get",
+SETTINGS_SAME_PLACE = {"window_size", "render_resolution_metalfx", "anti_aliasing_msaa", "anti_aliasing_android", "temporal_aa_dlss", "temporal_aa_metalfx", "temporal_aa_dlss_get",
 "touch_gyro_sensitivity",
                        "touch_gyro_vertical_sensitivity", "touch_gyro_smoothing"}
 # the rows hidden while VR Setup's row is shown (the game in the headset),
@@ -3123,6 +3201,9 @@ SETTINGS_ROW_WHEN = {
     # MetalFX, temporal_metalfx; not in the headset)
     "temporal_aa": "temporal_upscale+!temporal_dlss+!dlss_addon_offer+!vr", "temporal_aa_dlss": "temporal_dlss+!vr",
     "temporal_aa_metalfx": "temporal_metalfx+!vr",
+    # (display.anti_aliasing's best choice marked: a computer's SMAA, the
+    # phone's (iOS's) and the headset's MSAA 2x; Android's row its own)
+    "anti_aliasing": "computer+!vr", "anti_aliasing_msaa": "!computer vr",
     # (the DLSS add-on's download offered in the Upscaler row, and the add-on
     # on Mods' page once it is installed: settings_condition_term's
     # dlss_addon_offer and dlss_addon_installed)
@@ -3131,6 +3212,8 @@ SETTINGS_ROW_WHEN = {
     "temporal_aa_sharpness": "temporal_upscale+!vr temporal_metalfx+!vr",
     # (the renderer has ray queries: settings_condition_term's ray_queries)
     "shadows": "ray_queries",
+    # (the renderer draws display.contact_shadows: settings_condition_term's contact_drawn)
+    "contact_shadows": "contact_drawn+!vr",
     # (the Mac's display paces its frames already)
     "low_latency": "!vrr_system",
     # (in a game: not those that would drop it or are the main menu's, nor
@@ -3169,10 +3252,13 @@ SETTINGS_ROW_ENABLED = {
     # (display.temporal_aa's AMD FSR, NVIDIA DLSS or MetalFX antialiases in its place,
     # its row on Frame Rate & Sync: d3d8_device.c's anti_aliasing_read,
     # settings_condition_term's temporal_on)
-    "anti_aliasing": "!temporal_on", "anti_aliasing_android": "!temporal_on",
+    "anti_aliasing": "!temporal_on", "anti_aliasing_msaa": "!temporal_on", "anti_aliasing_android": "!temporal_on",
     # (the subtitles: MCC's install found, its pack's; the language while
     # they are on: subtitles.c's subtitles_available)
     "subtitles": "mcc_subtitles", "subtitles_language": "mcc_subtitles+subtitles=true",
+    # (the headshot indicator's dot is in the high-res reticles: Interface's
+    # HIGH-RES HUD, menu_functions.c's high_res_hud_on)
+    "headshot_indicator": "high_res_hud_on",
 }
 
 
@@ -3417,8 +3503,11 @@ def _settings_page(folder: str, page: dict, g: SettingsLayout = SETTINGS_CLASSIC
             extra += _widget(row, row_pairs, handlers + [f'<child widget="{base}/{key}_label"/>'] + value + arrows)
             extra += label_widget
             if status:
+                # (as tall as the row below its place, 2 down: a box shorter
+                # than its text's line, at the tall rows' text scale, draws
+                # nothing of it)
                 extra += _settings_text(f"{base}/{key}_value", [("width", SETTINGS_SPINNER_X + SETTINGS_SPINNER_WIDTH -
-                                                                 value_x), ("height", 16),
+                                                                 value_x), ("height", g.row_height - 2),
                                                                 ("color", SETTINGS_BLUE),
                                                                 ("align", "right" if named_row else "center"),
                                                                 ("text_y", caps_text_y(g.row_height, 2)),
@@ -4034,7 +4123,8 @@ _FOV_PICTURES = (["stills/fov_default.png"] * 4 + ["stills/fov_100.png"] * 5 + [
 SETTINGS_VALUE_PICTURES = {
     "fov": _FOV_PICTURES,
     "viewmodel_fov": None,
-    "anti_aliasing": ["stills/aa_off.png", "stills/aa_smaa.png", "stills/aa_smaa.png"] + ["stills/aa_msaa.png"] * 3,
+    "anti_aliasing": ["stills/aa_off.png", "stills/aa_smaa.png", "stills/aa_smaa.png"] + ["stills/aa_msaa.png"] * 2,
+    "anti_aliasing_msaa": ["stills/aa_off.png", "stills/aa_smaa.png", "stills/aa_smaa.png"] + ["stills/aa_msaa.png"] * 2,
     "anti_aliasing_android": ["stills/aa_off.png", "stills/aa_smaa.png", "stills/aa_smaa.png",
                               "stills/aa_msaa.png", "stills/aa_msaa.png"],
     "render_resolution": ["stills/render_xbox.png", "stills/aa_smaa.png"] + ["stills/aa_msaa.png"] * 4,

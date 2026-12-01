@@ -65,6 +65,9 @@ enum
 	OP_TYPE_RAY_QUERY = 4472, OP_RAY_QUERY_INITIALIZE = 4473, OP_RAY_QUERY_CONFIRM_INTERSECTION = 4476,
 	OP_RAY_QUERY_PROCEED = 4477, OP_RAY_QUERY_GET_INTERSECTION_TYPE = 4479, OP_TYPE_ACCELERATION_STRUCTURE = 5341,
 	OP_RAY_QUERY_GET_INTERSECTION_T = 6018, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX = 6019,
+	OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SHADER_BINDING_TABLE_RECORD_OFFSET = 6021,
+	OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX = 6022, OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX = 6023,
+	OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS = 6024,
 };
 
 /* GLSL.std.450's instructions */
@@ -72,7 +75,7 @@ enum
 {
 	GLSL_F_ABS = 4, GLSL_F_SIGN = 6, GLSL_ACOS = 17, GLSL_ATAN = 18, GLSL_ATAN2 = 25, GLSL_FLOOR = 8, GLSL_FRACT = 10, GLSL_SIN = 13, GLSL_COS = 14, GLSL_POW = 26, GLSL_EXP = 27, GLSL_EXP2 = 29,
 	GLSL_LOG2 = 30, GLSL_SQRT = 31, GLSL_INVERSE_SQRT = 32, GLSL_F_MIN = 37, GLSL_F_MAX = 40, GLSL_F_CLAMP = 43,
-	GLSL_U_MIN = 38, GLSL_S_CLAMP = 45, GLSL_F_MIX = 46, GLSL_SMOOTH_STEP = 49, GLSL_LENGTH = 66, GLSL_CROSS = 68, GLSL_NORMALIZE = 69, GLSL_FIND_I_LSB = 73,
+	GLSL_U_MIN = 38, GLSL_S_MIN = 39, GLSL_S_MAX = 42, GLSL_S_CLAMP = 45, GLSL_F_MIX = 46, GLSL_SMOOTH_STEP = 49, GLSL_LENGTH = 66, GLSL_CROSS = 68, GLSL_NORMALIZE = 69, GLSL_FIND_I_LSB = 73,
 	GLSL_PACK_SNORM_2X16 = 56, GLSL_PACK_HALF_2X16 = 58, GLSL_UNPACK_SNORM_2X16 = 60, GLSL_UNPACK_HALF_2X16 = 62,
 };
 
@@ -101,15 +104,20 @@ enum
 	CAPABILITY_SHADER = 1, CAPABILITY_STORAGE_IMAGE_MULTISAMPLE = 27, CAPABILITY_SAMPLE_RATE_SHADING = 35, CAPABILITY_INPUT_ATTACHMENT = 40,
 	CAPABILITY_IMAGE_QUERY = 50, CAPABILITY_GROUP_NON_UNIFORM = 61, CAPABILITY_GROUP_NON_UNIFORM_ARITHMETIC = 63,
 	CAPABILITY_MULTIVIEW = 4439, CAPABILITY_RAY_QUERY = 4472,
+	/* SPV_EXT_descriptor_indexing's (the ray-traced scene's textures' slots,
+	sampled per pixel) */
+	CAPABILITY_SHADER_NON_UNIFORM = 5301, CAPABILITY_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING = 5307,
+	DECORATION_NON_UNIFORM = 5300,
 	CAPABILITY_FRAGMENT_SHADER_SAMPLE_INTERLOCK = 5363, CAPABILITY_FRAGMENT_SHADER_PIXEL_INTERLOCK = 5378,
 	OP_BEGIN_INVOCATION_INTERLOCK = 5364, OP_END_INVOCATION_INTERLOCK = 5365,
 	RAY_FLAGS_CULL_BACK_FACING_TRIANGLES = 0x10, RAY_QUERY_CANDIDATE = 0, RAY_QUERY_COMMITTED = 1,
-	EXECUTION_MODEL_VERTEX = 0, EXECUTION_MODEL_FRAGMENT = 4,
+	EXECUTION_MODEL_VERTEX = 0, EXECUTION_MODEL_FRAGMENT = 4, EXECUTION_MODEL_GL_COMPUTE = 5,
+	EXECUTION_MODE_LOCAL_SIZE = 17, BUILT_IN_GLOBAL_INVOCATION_ID = 28,
 	EXECUTION_MODE_ORIGIN_UPPER_LEFT = 7, EXECUTION_MODE_EARLY_FRAGMENT_TESTS = 9, EXECUTION_MODE_DEPTH_REPLACING = 12,
 	EXECUTION_MODE_DEPTH_GREATER = 14, EXECUTION_MODE_DEPTH_LESS = 15,
 	EXECUTION_MODE_PIXEL_INTERLOCK_ORDERED = 5366, EXECUTION_MODE_SAMPLE_INTERLOCK_ORDERED = 5368,
 	DIM_2D = 1, DIM_3D = 2, DIM_CUBE = 3, DIM_SUBPASS_DATA = 6, IMAGE_FORMAT_RGBA16F = 2,
-	IMAGE_OPERANDS_LOD = 2, IMAGE_OPERANDS_GRAD = 4, IMAGE_OPERANDS_SAMPLE = 0x40,
+	IMAGE_OPERANDS_BIAS = 1, IMAGE_OPERANDS_LOD = 2, IMAGE_OPERANDS_GRAD = 4, IMAGE_OPERANDS_SAMPLE = 0x40,
 	SCOPE_DEVICE = 1, SCOPE_SUBGROUP = 3, GROUP_OPERATION_REDUCE = 0,
 };
 
@@ -153,8 +161,11 @@ struct module
 bitwise or (GroupNonUniformArithmetic) */
 	BOOL image_query, group_non_uniform;
 	/* the GPU's ray queries are traced (the RayQueryKHR capability,
-	SPV_KHR_ray_query) */
+	SPV_KHR_ray_query); and their hits' set read (its table and textures'
+	variables, 0 until declared: the textures indexed per pixel,
+	SPV_EXT_descriptor_indexing) */
 	BOOL ray_query;
+	unsigned int rt_hit_table, rt_hit_textures;
 
 	unsigned int glsl;
 	unsigned int t_void, t_bool, t_int, t_uint, t_float;
@@ -1121,6 +1132,14 @@ static BOOL module_end(struct module *m, unsigned int execution_model, unsigned 
 		instruction(m, SECTION_CAPABILITIES, OP_CAPABILITY, 1, operands);
 		instruction_string(m, SECTION_EXTENSIONS, OP_EXTENSION, 0, NULL, "SPV_KHR_ray_query", 0, NULL);
 	}
+	if (m->rt_hit_textures)
+	{
+		operands[0] = CAPABILITY_SHADER_NON_UNIFORM;
+		instruction(m, SECTION_CAPABILITIES, OP_CAPABILITY, 1, operands);
+		operands[0] = CAPABILITY_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING;
+		instruction(m, SECTION_CAPABILITIES, OP_CAPABILITY, 1, operands);
+		instruction_string(m, SECTION_EXTENSIONS, OP_EXTENSION, 0, NULL, "SPV_EXT_descriptor_indexing", 0, NULL);
+	}
 	{
 		unsigned int words[68];
 
@@ -1133,6 +1152,17 @@ static BOOL module_end(struct module *m, unsigned int execution_model, unsigned 
 		operands[0] = main_id;
 		operands[1] = EXECUTION_MODE_ORIGIN_UPPER_LEFT;
 		instruction(m, SECTION_EXECUTION_MODES, OP_EXECUTION_MODE, 2, operands);
+	}
+	if (execution_model == EXECUTION_MODEL_GL_COMPUTE)
+	{
+		unsigned int words[5];
+
+		words[0] = main_id;
+		words[1] = EXECUTION_MODE_LOCAL_SIZE;
+		words[2] = XGPU_SPIRV_RT_SKIN_GROUP;
+		words[3] = 1;
+		words[4] = 1;
+		instruction(m, SECTION_EXECUTION_MODES, OP_EXECUTION_MODE, 5, words);
 	}
 	if (m->failed)
 	{
@@ -2119,6 +2149,17 @@ struct pixel_state
 	unit, the eye, the scene's distance and the fade's span */
 	unsigned int replaced_depth;
 	unsigned int effect_base, effect_column2, effect_eye, effect_to_scene, effect_span;
+	/* a model's material maps (xgpu.h's XGPU_TEXTURE_MODES_MATERIAL;
+	material_read): the maps' variables (0 none), and once read the
+	vertex's normal and the normal map's (unit vec3s), the occlusion,
+	roughness and metalness (floats; 0 where there is no such map) */
+	unsigned int normal_map, orm_map;
+	unsigned int vertex_normal, shaded_normal, material_occlusion, roughness, metalness;
+	/* (the unit vector from the pixel to the eye, in the world) */
+	unsigned int to_eye;
+	/* display.shadows "ray_traced": the dynamic lights' shadows' mask, read
+	in the lights' loop (light_shadows_declare; 0 none) */
+	unsigned int light_shadows;
 };
 
 static unsigned int pixel_input(struct module *m, struct pixel_state *state, unsigned int variable_id, unsigned int type)
@@ -2376,6 +2417,100 @@ static unsigned int vec4_parts(struct module *m, unsigned int x, unsigned int y,
 	return construct4(m, x, y, z, w);
 }
 
+/* ---------- a model's material maps (xgpu.h's XGPU_TEXTURE_MODES_MATERIAL)
+
+Read at texture 0's coordinates (the base map's layout, which the maps are
+drawn in: docs/mods.md "Material maps"). The normal map is in tangent
+space, its green toward the picture's top (OpenGL's, glTF's): its frame is
+found from the screen's derivatives of the world position and of the
+coordinates about the vertex's normal (Schueler's cotangent frame), so a
+model needs no tangents, skinned or not. The occlusion multiplies the
+ambient and distant light and the reflection, as the ambient occlusion's
+does; roughness widens the dynamic lights' highlights and blurs the
+reflection (its cube map's levels); metalness tints the reflection by the
+base map and darkens the diffuse light by up to half (the cube maps are not
+the scene's light: a metal's black diffuse would read as unlit). */
+#define MATERIAL_REFLECTION_BLUR 6.0f
+#define MATERIAL_HIGHLIGHT_ROUGH 0.6f
+#define MATERIAL_METAL_DIFFUSE 0.5f
+
+static unsigned int dynamic_light(struct module *m, int member, unsigned int index_id);
+
+static void material_read(struct module *m, struct pixel_state *state, unsigned int p, unsigned int n)
+{
+	unsigned int xt = pixel_input(m, state, state->in_t[0], m->t_v4), w = extract(m, xt, 3), uv;
+	unsigned int type = type_sampled_image(m, DIM_2D, FALSE, FALSE, TRUE);
+
+	w = op3(m, OP_SELECT, m->t_float, compare(m, OP_F_UNORD_NOT_EQUAL, w, constant_float(m, 0.0f)), w,
+		constant_float(m, 1.0f));
+	uv = fmul(m, 2, fdiv(m, 2, xy(m, xt), splat(m, 2, w)), xy(m, uniform(m, U_TEXTURE_SCALE, 0)));
+	state->vertex_normal = n;
+	{
+		/* (the eye: the dynamic lights' grid's centre, xgpu.h) */
+		unsigned int to_eye = fsub(m, 3, xyz(m, dynamic_light(m, 0, constant_int(m, 0))), p);
+
+		state->to_eye = fscale(m, 3, to_eye, ext1(m, GLSL_INVERSE_SQRT, m->t_float,
+			fmax_scalar(m, 1, fdot(m, to_eye, to_eye), (float)1.0e-12)));
+	}
+	if (state->normal_map)
+	{
+		unsigned int texel = op2(m, OP_IMAGE_SAMPLE_IMPLICIT_LOD, m->t_v4, load(m, type, state->normal_map), uv);
+		/* t = (rgb * 255 - 128) / 127: 128 exactly flat (as D3D's signed mapping) */
+		unsigned int t = fdiv(m, 3, fsub(m, 3, fscale(m, 3, xyz(m, texel), constant_float(m, 255.0f)),
+			constant_splat(m, 3, 128.0f)), constant_splat(m, 3, 127.0f));
+		unsigned int dp1 = op1(m, OP_DPDX, m->t_v3, p), dp2 = op1(m, OP_DPDY, m->t_v3, p);
+		unsigned int duv1 = op1(m, OP_DPDX, m->t_v2, uv), duv2 = op1(m, OP_DPDY, m->t_v2, uv);
+		unsigned int dp2perp = ext2(m, GLSL_CROSS, m->t_v3, dp2, n), dp1perp = ext2(m, GLSL_CROSS, m->t_v3, n, dp1);
+		unsigned int tangent, binormal, scale, shaded;
+
+		/* T = dp2perp * duv1.x + dp1perp * duv2.x; B the same of .y (toward v, the rows down);
+		scale = inversesqrt(max(dot(T, T), dot(B, B))) */
+		tangent = fadd(m, 3, fscale(m, 3, dp2perp, extract(m, duv1, 0)), fscale(m, 3, dp1perp, extract(m, duv2, 0)));
+		binormal = fadd(m, 3, fscale(m, 3, dp2perp, extract(m, duv1, 1)), fscale(m, 3, dp1perp, extract(m, duv2, 1)));
+		scale = ext1(m, GLSL_INVERSE_SQRT, m->t_float, fmax_scalar(m, 1, ext2(m, GLSL_F_MAX, m->t_float,
+			fdot(m, tangent, tangent), fdot(m, binormal, binormal)), (float)1.0e-30));
+		/* normalize(T * scale * t.x - B * scale * t.y + n * max(t.z, 0.001)): green up, the top's rows */
+		shaded = fadd(m, 3, fsub(m, 3, fscale(m, 3, tangent, fmul(m, 1, scale, extract(m, t, 0))),
+			fscale(m, 3, binormal, fmul(m, 1, scale, extract(m, t, 1)))),
+			fscale(m, 3, n, fmax_scalar(m, 1, extract(m, t, 2), 0.001f)));
+		state->shaded_normal = ext1(m, GLSL_NORMALIZE, m->t_v3, shaded);
+	}
+	if (state->orm_map)
+	{
+		unsigned int texel = op2(m, OP_IMAGE_SAMPLE_IMPLICIT_LOD, m->t_v4, load(m, type, state->orm_map), uv);
+
+		state->material_occlusion = extract(m, texel, 0);
+		state->roughness = extract(m, texel, 1);
+		state->metalness = extract(m, texel, 2);
+	}
+}
+
+/* the reflection's texel (texture 3's cube map) with the material: the
+vertex program's direction turned by as much as the eye's reflection in
+the world turns from the vertex's normal to the normal map's (none where
+the map is flat: the direction as it was), blurred by the roughness */
+static unsigned int material_reflection(struct module *m, struct pixel_state *state, unsigned int xt)
+{
+	unsigned int r = xyz(m, xt), operands[4];
+
+	if (state->shaded_normal)
+	{
+		unsigned int nv = state->vertex_normal, ns = state->shaded_normal, v = state->to_eye, rv, rs;
+
+		/* rv = 2 dot(nv, v) nv - v; rs = 2 dot(ns, v) ns - v; r += length(r) * (rs - rv) */
+		rv = fsub(m, 3, fscale(m, 3, nv, fmul(m, 1, fdot(m, nv, v), constant_float(m, 2.0f))), v);
+		rs = fsub(m, 3, fscale(m, 3, ns, fmul(m, 1, fdot(m, ns, v), constant_float(m, 2.0f))), v);
+		r = fadd(m, 3, r, fscale(m, 3, fsub(m, 3, rs, rv), ext1(m, GLSL_LENGTH, m->t_float, r)));
+	}
+	operands[0] = texture_load(m, state, 3);
+	operands[1] = r;
+	if (!state->roughness)
+		return op(m, OP_IMAGE_SAMPLE_IMPLICIT_LOD, m->t_v4, 2, operands);
+	operands[2] = IMAGE_OPERANDS_BIAS;
+	operands[3] = fmul(m, 1, state->roughness, constant_float(m, MATERIAL_REFLECTION_BLUR));
+	return op(m, OP_IMAGE_SAMPLE_IMPLICIT_LOD, m->t_v4, 4, operands);
+}
+
 static void texture_stage(struct module *m, struct pixel_state *state, int stage)
 {
 	const struct xgpu_pixel_program *program = state->program;
@@ -2439,7 +2574,10 @@ static void texture_stage(struct module *m, struct pixel_state *state, int stage
 		break;
 	}
 	case XGPU_TEXTURE_CUBEMAP:
-		state->t[stage] = sample(m, state, stage, xt);
+		if (stage == 3 && (state->shaded_normal || state->roughness))
+			state->t[stage] = material_reflection(m, state, xt);
+		else
+			state->t[stage] = sample(m, state, stage, xt);
 		break;
 	case XGPU_TEXTURE_PASSTHRU:
 		state->t[stage] = saturate(m, 4, xt);
@@ -4212,9 +4350,13 @@ static unsigned int model_lighting(struct module *m, struct pixel_state *state, 
 	unsigned int normal = xyz(m, world_normal), n, facing, light;
 	int index;
 
-	/* n = xWorldNormal.xyz * (xWorldNormal.w * inversesqrt(max(dot(...), 1.0e-24))) */
-	n = fscale(m, 3, normal, fmul(m, 1, extract(m, world_normal, 3), ext1(m, GLSL_INVERSE_SQRT, m->t_float,
-		fmax_scalar(m, 1, fdot(m, normal, normal), (float)1.0e-24))));
+	/* n = xWorldNormal.xyz * (xWorldNormal.w * inversesqrt(max(dot(...), 1.0e-24))); with a normal map,
+	its normal at the vertex's length (xWorldNormal.w) */
+	if (state->shaded_normal)
+		n = fscale(m, 3, state->shaded_normal, extract(m, world_normal, 3));
+	else
+		n = fscale(m, 3, normal, fmul(m, 1, extract(m, world_normal, 3), ext1(m, GLSL_INVERSE_SQRT, m->t_float,
+			fmax_scalar(m, 1, fdot(m, normal, normal), (float)1.0e-24))));
 	facing = fdot(m, n, fneg(m, 3, xyz(m, uniform(m, U_MODEL_LIGHTS, 7))));
 	/* light = ml[11].xyz + max(max(facing, -facing * ml[0].z), 0.0) * ml[8].xyz + max(dot(n, -ml[9].xyz), 0.0) * ml[10].xyz */
 	light = fadd(m, 3, fadd(m, 3, xyz(m, uniform(m, U_MODEL_LIGHTS, 11)),
@@ -4416,6 +4558,128 @@ static unsigned int dynamic_light_cluster_mask(struct module *m, struct pixel_st
 	return load(m, m->t_uv4, mask_variable);
 }
 
+/* ---------- display.shadows "ray_traced": the dynamic lights' shadows, as
+the surfaces read them (xgpu.h's XGPU_DYNAMIC_LIGHTS_SHADOWED)
+
+A surface found once a pixel (display.ambient_occlusion "world"'s sampled
+draws: drawn after the pre-pass, where the mask is traced) with the
+enhanced lights reads, before its loop of them, the mask's texel at the
+pixel (XGPU_SPIRV_SET_OCCLUSION, XGPU_SPIRV_BINDING_LIGHT_SHADOWS: a 1x1 of 1
+where none is traced) and which lights its channels are (the cells'
+texel); each light of its cell is multiplied by its channel, a light no
+channel is by 1. As GLSL:
+
+uvec4 shadowed = texelFetch(cells, ivec3(SHADOWED % 32, SHADOWED / 32, GRID_Z), 0);
+vec4 seen = texelFetch(light_shadows, min(ivec2(gl_FragCoord.xy), textureSize(light_shadows, 0) - 1), 0);
+...
+float shadow = 1.0;
+for (int c = 0; c < 4; c++) shadow = shadowed[c] == uint(light + 1) ? seen[c] : shadow;
+falloff *= shadow; */
+
+static void light_shadows_declare(struct module *m, struct pixel_state *state)
+{
+	state->light_shadows = variable(m, type_sampled_image(m, DIM_2D, FALSE, FALSE, TRUE), STORAGE_UNIFORM_CONSTANT,
+		"light_shadows");
+	decorate1(m, state->light_shadows, DECORATION_DESCRIPTOR_SET, XGPU_SPIRV_SET_OCCLUSION);
+	decorate1(m, state->light_shadows, DECORATION_BINDING, XGPU_SPIRV_BINDING_LIGHT_SHADOWS);
+}
+
+/* the cells' texel n past XGPU_DYNAMIC_LIGHTS_SHADOWED (xgpu.h) */
+static unsigned int light_shadows_texel(struct module *m, int n)
+{
+	int texel = XGPU_DYNAMIC_LIGHTS_SHADOWED + n;
+
+	return dynamic_light_texel(m, op(m, OP_COMPOSITE_CONSTRUCT, m->t_iv3, 3, (unsigned int[]){
+		constant_int(m, texel % XGPU_DYNAMIC_LIGHTS_GRID_X), constant_int(m, texel / XGPU_DYNAMIC_LIGHTS_GRID_X),
+		constant_int(m, XGPU_DYNAMIC_LIGHTS_GRID_Z) }));
+}
+
+/* the pixel's mask and its channels' lights, read once before the loop
+(shadowed 0: none read, no light shadowed) */
+struct light_shadows_read
+{
+	unsigned int shadowed, seen, stand_in;
+};
+
+static int light_shadows_view(void);
+
+static void light_shadows_begin(struct module *m, struct pixel_state *state, struct light_shadows_read *read)
+{
+	unsigned int sampled, image, frag, size, at, operands[4];
+
+	memset(read, 0, sizeof(*read));
+	if (!state->light_shadows || !state->frag_coord)
+		return;
+	read->shadowed = light_shadows_texel(m, 0);
+	sampled = load(m, type_sampled_image(m, DIM_2D, FALSE, FALSE, TRUE), state->light_shadows);
+	image = op(m, OP_IMAGE, type_sampled_image(m, DIM_2D, FALSE, FALSE, FALSE), 1, &sampled);
+	frag = load(m, m->t_v4, state->frag_coord);
+	size = op2(m, OP_I_SUB, m->t_iv2, image_size(m, image, m->t_iv2), op(m, OP_COMPOSITE_CONSTRUCT, m->t_iv2, 2,
+		(unsigned int[]){ constant_int(m, 1), constant_int(m, 1) }));
+	at = ext2(m, GLSL_S_MIN, m->t_iv2, op1(m, OP_CONVERT_F_TO_S, m->t_iv2, xy(m, frag)), size);
+	operands[0] = image;
+	operands[1] = at;
+	operands[2] = IMAGE_OPERANDS_LOD;
+	operands[3] = constant_int(m, 0);
+	read->seen = op(m, OP_IMAGE_FETCH, m->t_v4, 4, operands);
+	/* (the view: whether it is the stand-in, 1x1) */
+	if (light_shadows_view())
+		read->stand_in = op2(m, OP_I_EQUAL, m->t_bool, op2(m, OP_COMPOSITE_EXTRACT, m->t_int, size, 0), constant_int(m, 0));
+}
+
+/* (HALO_LIGHT_SHADOWS_VIEW=1, checking: each shadowed light drawn in its
+channel's tint where its disk is seen, red where it is not, its falloff
+whole; the other lights as they are) */
+static int light_shadows_view(void)
+{
+	static int on = -1;
+
+	if (on < 0)
+	{
+		const char *view = getenv("HALO_LIGHT_SHADOWS_VIEW");
+
+		on = view && *view && strcmp(view, "0") ? (atoi(view) > 1 ? atoi(view) : 1) : 0;
+	}
+	return on;
+}
+
+/* a light's falloff (light: its index, an int) times its channel; with
+the view, the falloff whole, and in *tint (0 none: not shadowed) the
+colour it is drawn in */
+static unsigned int light_shadows_factor(struct module *m, const struct light_shadows_read *read, unsigned int light,
+	unsigned int falloff, unsigned int *tint)
+{
+	static const float tints[XGPU_LIGHT_SHADOWS_CHANNELS][3] = { { 0.0f, 2.0f, 0.0f }, { 0.0f, 0.6f, 2.5f },
+		{ 1.6f, 1.6f, 0.0f }, { 0.0f, 1.6f, 1.6f } };
+	unsigned int number, shadow = constant_float(m, 1.0f), matched = 0, color = 0;
+	int channel;
+
+	*tint = 0;
+	if (!read->shadowed)
+		return falloff;
+	number = op2(m, OP_I_ADD, m->t_uint, op1(m, OP_BITCAST, m->t_uint, light), constant_uint(m, 1));
+	for (channel = 0; channel < XGPU_LIGHT_SHADOWS_CHANNELS; channel++)
+	{
+		unsigned int is = op2(m, OP_I_EQUAL, m->t_bool, uextract(m, read->shadowed, (unsigned int)channel), number);
+
+		shadow = fselect(m, is, extract(m, read->seen, channel), shadow);
+		if (!light_shadows_view())
+			continue;
+		matched = matched ? op2(m, OP_LOGICAL_OR, m->t_bool, matched, is) : is;
+		color = select_n(m, 3, is, constant_vector(m, 3, tints[channel]), color ? color :
+			constant_splat(m, 3, 0.0f));
+	}
+	if (!light_shadows_view())
+		return fmul(m, 1, falloff, shadow);
+	/* (the stand-in read: magenta) */
+	color = select_n(m, 3, read->stand_in, constant_vector(m, 3, (const float[]){ 2.0f, 0.0f, 2.0f }), color);
+	/* tint * seen + red * (1 - seen), where a channel is the light's */
+	*tint = vec4_of(m, fadd(m, 3, fscale(m, 3, color, shadow), fscale(m, 3, constant_vector(m, 3,
+		(const float[]){ 3.0f, 0.0f, 0.0f }), fsub(m, 1, constant_float(m, 1.0f), shadow))),
+		fselect(m, matched, constant_float(m, 1.0f), constant_float(m, 0.0f)));
+	return falloff;
+}
+
 /* dynamic_light_sum(p, n, surface_normal, environment): the lights of the
 pixel's cell, summed (a model's but those its object's own that do not light
 it, its model_lights[XGPU_MODEL_LIGHT_OWN_LIGHTS]); its loops are SPIR-V's structured loops, its values
@@ -4433,7 +4697,8 @@ static unsigned int dynamic_light_sum(struct module *m, struct pixel_state *stat
 	unsigned int outer_header, outer_condition, outer_body, outer_continue, outer_merge;
 	unsigned int inner_header, inner_condition, inner_body, inner_continue, inner_merge;
 	unsigned int word, bits, light, position, to_light, distance_squared, x2, l, window, core, falloff, facing;
-	unsigned int cone, color, spot, grid2, w, own = 0;
+	unsigned int cone, color, spot, grid2, w, own = 0, tint = 0;
+	struct light_shadows_read shadows;
 
 	/* cell = sign(offset) * log2(1.0 + abs(offset) * grid[1].w) * grid[1].xyz + vec3(16.0, 16.0, 8.0) */
 	offset = fsub(m, 3, p, xyz(m, grid0));
@@ -4455,6 +4720,7 @@ static unsigned int dynamic_light_sum(struct module *m, struct pixel_state *stat
 	/* (a model's: the lights it is not lit by, xgpu.h) */
 	if (!environment)
 		own = uniform(m, U_MODEL_LIGHTS, XGPU_MODEL_LIGHT_OWN_LIGHTS);
+	light_shadows_begin(m, state, &shadows);
 
 	sum_variable = local(m, &state->locals, m->t_v3);
 	word_variable = local(m, &state->locals, m->t_int);
@@ -4540,6 +4806,7 @@ static unsigned int dynamic_light_sum(struct module *m, struct pixel_state *stat
 	core = fmax_scalar(m, 1, fmul(m, 1, fmul(m, 1, extract(m, grid2, 1), w), w),
 		(float)(1.0 / (XGPU_DYNAMIC_LIGHTS_CORE * XGPU_DYNAMIC_LIGHTS_CORE)));
 	falloff = fdiv(m, 1, fmul(m, 1, window, window), fadd(m, 1, constant_float(m, 1.0f), fmul(m, 1, distance_squared, core)));
+	falloff = light_shadows_factor(m, &shadows, light, falloff, &tint);
 	if (environment)
 	{
 		facing = fmul(m, 1, fmax_scalar(m, 1, fdot(m, n, l), 0.0f),
@@ -4553,6 +4820,10 @@ static unsigned int dynamic_light_sum(struct module *m, struct pixel_state *stat
 	}
 	cone = dynamic_light(m, 3, light);
 	color = dynamic_light(m, 2, light);
+	/* (HALO_LIGHT_SHADOWS_VIEW: a shadowed light in its tint) */
+	if (tint)
+		color = vec4_of(m, select_n(m, 3, compare(m, OP_F_ORD_GREATER_THAN, extract(m, tint, 3), constant_float(m, 0.5f)),
+			xyz(m, tint), xyz(m, color)), extract(m, color, 3));
 	spot = saturate(m, 1, fadd(m, 1, fmul(m, 1, fdot(m, l, fneg(m, 3, xyz(m, cone))), extract(m, cone, 3)), extract(m, color, 3)));
 	store(m, sum_variable, fadd(m, 3, load(m, m->t_v3, sum_variable),
 		fscale(m, 3, xyz(m, color), fmul(m, 1, fmul(m, 1, falloff, facing), spot))));
@@ -5239,6 +5510,21 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 		decorate1(&m, state.textures[stage], DECORATION_DESCRIPTOR_SET, XGPU_SPIRV_SET_TEXTURES);
 		decorate1(&m, state.textures[stage], DECORATION_BINDING, stage);
 	}
+	/* (a model's material maps: material_read) */
+	if (program->material_maps & XGPU_TEXTURE_MODES_NORMAL_MAP)
+	{
+		state.normal_map = variable(&m, type_sampled_image(&m, DIM_2D, FALSE, FALSE, TRUE), STORAGE_UNIFORM_CONSTANT,
+			"normal_map");
+		decorate1(&m, state.normal_map, DECORATION_DESCRIPTOR_SET, XGPU_SPIRV_SET_TEXTURES);
+		decorate1(&m, state.normal_map, DECORATION_BINDING, XGPU_SPIRV_BINDING_NORMAL_MAP);
+	}
+	if (program->material_maps & XGPU_TEXTURE_MODES_ORM_MAP)
+	{
+		state.orm_map = variable(&m, type_sampled_image(&m, DIM_2D, FALSE, FALSE, TRUE), STORAGE_UNIFORM_CONSTANT,
+			"orm_map");
+		decorate1(&m, state.orm_map, DECORATION_DESCRIPTOR_SET, XGPU_SPIRV_SET_TEXTURES);
+		decorate1(&m, state.orm_map, DECORATION_BINDING, XGPU_SPIRV_BINDING_ORM_MAP);
+	}
 	if (effect)
 		effect_declare(&m, &state);
 	else if (replaces_depth)
@@ -5261,6 +5547,8 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 			state.frag_coord = variable(&m, m.t_v4, STORAGE_INPUT, "gl_FragCoord");
 			decorate1(&m, state.frag_coord, DECORATION_BUILT_IN, BUILT_IN_FRAG_COORD);
 		}
+		if (program->dynamic_lights)
+			light_shadows_declare(&m, &state);
 	}
 	if (count_samples)
 	{
@@ -5353,11 +5641,22 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 		unsigned int world_normal = pixel_input(&m, &state, state.in_world_normal, m.t_v4), normal = xyz(&m, world_normal);
 		unsigned int n = fscale(&m, 3, normal, ext1(&m, GLSL_INVERSE_SQRT, m.t_float,
 			fmax_scalar(&m, 1, fdot(&m, normal, normal), (float)1.0e-24)));
-		unsigned int lit = model_lighting(&m, &state, program->per_pixel_lighting == 2, TRUE,
-			occlusion_light == XGPU_AMBIENT_OCCLUSION_LIGHT_MODEL ? state.occlusion : 0);
 		unsigned int p = pixel_input(&m, &state, state.in_world_position, m.t_v3);
-		unsigned int reflection = 0, exponent = 0, sum;
+		unsigned int lit, occlusion = occlusion_light == XGPU_AMBIENT_OCCLUSION_LIGHT_MODEL ? state.occlusion : 0;
+		unsigned int reflection = 0, exponent = 0, sum, shaded = n, added;
 		static const unsigned int rgb[4] = { 4, 5, 6, 3 };
+
+		/* (a model's material maps: its normal, and its occlusion with the
+		ambient occlusion's) */
+		if (program->material_maps && state.in_t[0])
+		{
+			material_read(&m, &state, p, n);
+			if (state.shaded_normal)
+				shaded = state.shaded_normal;
+			if (state.material_occlusion)
+				occlusion = occlusion ? fmul(&m, 1, occlusion, state.material_occlusion) : state.material_occlusion;
+		}
+		lit = model_lighting(&m, &state, program->per_pixel_lighting == 2, TRUE, occlusion);
 
 		if (program->stages[3].mode == XGPU_TEXTURE_CUBEMAP && state.in_t[3])
 		{
@@ -5369,22 +5668,30 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 			unsigned int dx, dy, widened;
 			const float lobe = 2.0f / (XGPU_DYNAMIC_LIGHTS_HIGHLIGHT_EXPONENT + 2.0f);
 
-			/* reflection = 2.0 * dot(n, v) * n - v */
-			reflection = fsub(&m, 3, fscale(&m, 3, n, fmul(&m, 1, fdot(&m, n, v), constant_float(&m, 2.0f))), v);
+			/* reflection = 2.0 * dot(n, v) * n - v (the normal map's n, where it has one) */
+			reflection = fsub(&m, 3, fscale(&m, 3, shaded, fmul(&m, 1, fdot(&m, shaded, v), constant_float(&m, 2.0f))), v);
 			/* widened = lobe + min(dot(dFdx(r), dFdx(r)) + dot(dFdy(r), dFdy(r)), WIDEST);
 			exponent = 2.0 / widened - 2.0; the shine by lobe / widened */
 			dx = op1(&m, OP_DPDX, m.t_v3, reflection);
 			dy = op1(&m, OP_DPDY, m.t_v3, reflection);
 			widened = fadd(&m, 1, constant_float(&m, lobe), ext2(&m, GLSL_F_MIN, m.t_float,
 				fadd(&m, 1, fdot(&m, dx, dx), fdot(&m, dy, dy)), constant_float(&m, XGPU_DYNAMIC_LIGHTS_HIGHLIGHT_WIDEST)));
+			/* (... and by the material's roughness: widened += roughness^2 * ROUGH) */
+			if (state.roughness)
+				widened = fadd(&m, 1, widened, fmul(&m, 1, fmul(&m, 1, state.roughness, state.roughness),
+					constant_float(&m, MATERIAL_HIGHLIGHT_ROUGH)));
 			exponent = fsub(&m, 1, fdiv(&m, 1, constant_float(&m, 2.0f), widened), constant_float(&m, 2.0f));
 			highlight_scale = fdiv(&m, 1, constant_float(&m, lobe * XGPU_DYNAMIC_LIGHTS_HIGHLIGHT), widened);
 			shine_variable = local(&m, &state.locals, m.t_v3);
 			store(&m, shine_variable, constant_splat(&m, 3, 0.0f));
 		}
-		sum = dynamic_light_sum(&m, &state, p, n, n, FALSE, reflection, exponent, shine_variable);
-
-		state.v0 = shuffle(&m, 4, state.v0, dynamic_light_add(&m, &state, lit, sum, FALSE), rgb);
+		sum = dynamic_light_sum(&m, &state, p, shaded, n, FALSE, reflection, exponent, shine_variable);
+		added = dynamic_light_add(&m, &state, lit, sum, FALSE);
+		/* (a metal's diffuse light darkened: material_read) */
+		if (state.metalness)
+			added = fscale(&m, 3, added, fsub(&m, 1, constant_float(&m, 1.0f), fmul(&m, 1, state.metalness,
+				constant_float(&m, MATERIAL_METAL_DIFFUSE))));
+		state.v0 = shuffle(&m, 4, state.v0, added, rgb);
 	}
 	else if (program->per_pixel_lighting)
 	{
@@ -5417,6 +5724,20 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 
 		state.t[3] = shuffle(&m, 4, state.t[3], dynamic_light_add(&m, &state, xyz(&m, state.t[3]),
 			fscale(&m, 3, load(&m, m.t_v3, shine_variable), highlight_scale), FALSE), rgb);
+	}
+	/* (a model's material: its reflection by its occlusion, and a metal's
+	tinted by its base map) */
+	if ((state.material_occlusion || state.metalness) && program->stages[3].mode == XGPU_TEXTURE_CUBEMAP)
+	{
+		static const unsigned int rgb[4] = { 4, 5, 6, 3 };
+		unsigned int reflected = xyz(&m, state.t[3]);
+
+		if (state.metalness)
+			reflected = ext3(&m, GLSL_F_MIX, m.t_v3, reflected, fmul(&m, 3, reflected, xyz(&m, state.t[0])),
+				splat(&m, 3, state.metalness));
+		if (state.material_occlusion)
+			reflected = fscale(&m, 3, reflected, state.material_occlusion);
+		state.t[3] = shuffle(&m, 4, state.t[3], reflected, rgb);
 	}
 	if (effect && replaces_depth && state.replaced_depth)
 		effect_fade_value = effect_zsprite_fade(&m, &state, &zsprite_hidden);
@@ -5494,6 +5815,10 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 			0, 0, 0);
 		lit = dynamic_light_add(&m, &state, xyz(&m, result), fmul(&m, 3, sum,
 			xyz(&m, uniform(&m, U_DYNAMIC_LIGHT_TINT, -1))), (program->hdr & XGPU_HDR_LIGHTS) != 0);
+		/* (HALO_LIGHT_SHADOWS_VIEW: the lights over the surface darkened,
+		not under the shoulder, so a lit wall shows them too) */
+		if (state.light_shadows && light_shadows_view())
+			lit = fadd(&m, 3, fscale(&m, 3, saturate(&m, 3, xyz(&m, result)), constant_float(&m, 0.25f)), sum);
 		result = shuffle(&m, 4, result, lit, rgb);
 	}
 	if (program->coverage_alpha)
@@ -5850,6 +6175,154 @@ static unsigned int world_ao_pass_inside(struct module *m, unsigned int pixel, u
 		op2(m, OP_S_LESS_THAN, m->t_bool, op2(m, OP_COMPOSITE_EXTRACT, m->t_int, pixel, 1), op2(m, OP_COMPOSITE_EXTRACT, m->t_int, corners, 1)))));
 }
 
+/* ---------- the ray-traced scene's alpha-tested candidates
+(docs/rt-plan/1-geometry.md, stage 3; xgpu_vulkan_rt.c's hit table)
+
+A ray query's candidate in an instance's alpha-tested geometry (geometry
+1: a grate, a fence, a foliage card) is taken only where its material's
+alpha map passes the cutoff at the hit: the instance's mesh (its shader
+binding table offset), the mesh's record, the triangle's corners and their
+texture coordinates, its material's record, its alpha map sampled at a
+fixed level (no derivatives in the loop), as GLSL:
+
+bool passes = true;
+if (rayQueryGetIntersectionGeometryIndexEXT(q, false) == 1) {
+  uint mesh = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false) & 0xFFF;
+  uint prim = rayQueryGetIntersectionPrimitiveIndexEXT(q, false) + table[mesh * 4 + 3];
+  uint corners = table[mesh * 4] + prim * 3, attributes = table[mesh * 4 + 1];
+  uint material = (table[table[mesh * 4 + 2] + prim / 2] >> (prim % 2 * 16)) & 0xFFFF, at = MATERIALS + material * 16;
+  vec2 uv[3] = each corner's uintBitsToFloat(table[attributes + corner * 6 ..+1]);
+  vec2 b = rayQueryGetIntersectionBarycentricsEXT(q, false);
+  vec2 st = (uv[0] + (uv[1] - uv[0]) * b.x + (uv[2] - uv[0]) * b.y) * uintBitsToFloat(table[at + 5 ..+6]);
+  passes = textureLod(textures[nonuniformEXT(min(table[at + 4], TEXTURES - 1))], st, LOD).a > uintBitsToFloat(table[at + 3]);
+}
+commits = (condition || structure) && passes;
+
+Each word read is in range: the backend checked the meshes and materials
+as they came. No loop of its own: it is a candidate loop's body. */
+
+/* the hit set's variables, declared once in a module */
+static void rt_hits_declare(struct module *m)
+{
+	unsigned int array, block, operands[3], image;
+
+	if (m->rt_hit_table)
+		return;
+	/* (a runtime array of its own: its stride decorated once) */
+	array = id_new(m);
+	operands[0] = array;
+	operands[1] = m->t_uint;
+	instruction(m, SECTION_GLOBALS, OP_TYPE_RUNTIME_ARRAY, 2, operands);
+	decorate1(m, array, DECORATION_ARRAY_STRIDE, 4);
+	block = type_struct(m, 1, &array);
+	decorate(m, block, DECORATION_BLOCK, 0, NULL);
+	member_decorate(m, block, 0, DECORATION_OFFSET, 0);
+	operands[0] = block;
+	operands[1] = 0;
+	operands[2] = DECORATION_NON_WRITABLE;
+	instruction(m, SECTION_DECORATIONS, OP_MEMBER_DECORATE, 3, operands);
+	name(m, block, "rt_hit_table_block");
+	m->rt_hit_table = variable(m, block, STORAGE_STORAGE_BUFFER, "rt_hit_table");
+	decorate1(m, m->rt_hit_table, DECORATION_DESCRIPTOR_SET, XGPU_SPIRV_SET_RT_HITS);
+	decorate1(m, m->rt_hit_table, DECORATION_BINDING, XGPU_SPIRV_BINDING_RT_HIT_TABLE);
+	image = type_sampled_image(m, DIM_2D, FALSE, FALSE, TRUE);
+	m->rt_hit_textures = variable(m, type2(m, OP_TYPE_ARRAY, image, constant_uint(m, XGPU_SPIRV_RT_HIT_TEXTURES)),
+		STORAGE_UNIFORM_CONSTANT, "rt_hit_textures");
+	decorate1(m, m->rt_hit_textures, DECORATION_DESCRIPTOR_SET, XGPU_SPIRV_SET_RT_HITS);
+	decorate1(m, m->rt_hit_textures, DECORATION_BINDING, XGPU_SPIRV_BINDING_RT_HIT_TEXTURES);
+}
+
+/* the hit table's word at (a uint) */
+static unsigned int rt_hit_word(struct module *m, unsigned int at)
+{
+	unsigned int operands[3];
+
+	operands[0] = m->rt_hit_table;
+	operands[1] = constant_int(m, 0);
+	operands[2] = at;
+	return load(m, m->t_uint, op(m, OP_ACCESS_CHAIN, type_pointer(m, STORAGE_STORAGE_BUFFER, m->t_uint), 3, operands));
+}
+
+static unsigned int rt_hit_float(struct module *m, unsigned int at)
+{
+	return op1(m, OP_BITCAST, m->t_float, rt_hit_word(m, at));
+}
+
+static unsigned int uadd(struct module *m, unsigned int a, unsigned int b)
+{
+	return op2(m, OP_I_ADD, m->t_uint, a, b);
+}
+
+/* whether a ray query's candidate is taken: condition (the caller's: not
+the pixel's own, or the caster's) or the structure's (structure: its
+custom index 0, which no owner skips), where its alpha map passes; the
+candidate loop's body */
+static unsigned int rt_candidate_commits(struct module *m, struct words *locals, unsigned int query,
+	unsigned int structure, unsigned int condition)
+{
+	unsigned int candidate = constant_int(m, RAY_QUERY_CANDIDATE), passes = local(m, locals, m->t_float), merge;
+	unsigned int mesh, record, primitive, corners, attributes, material_word, material, at, uv[3], b, st, slot;
+	unsigned int operands[4], pointer, sampled, texel;
+	int corner;
+
+	rt_hits_declare(m);
+	store(m, passes, constant_float(m, 1.0f));
+	selection_begin(m, op2(m, OP_I_EQUAL, m->t_bool, op2(m, OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX, m->t_uint, query,
+		candidate), constant_uint(m, 1)), &merge);
+	mesh = uand(m, op2(m, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SHADER_BINDING_TABLE_RECORD_OFFSET, m->t_uint, query,
+		candidate), constant_uint(m, XGPU_SPIRV_RT_HIT_MESHES - 1));
+	record = op2(m, OP_SHIFT_LEFT_LOGICAL, m->t_uint, mesh, constant_uint(m, 2));
+	primitive = uadd(m, op2(m, OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX, m->t_uint, query, candidate),
+		rt_hit_word(m, uadd(m, record, constant_uint(m, 3))));
+	corners = uadd(m, rt_hit_word(m, record), op2(m, OP_I_MUL, m->t_uint, primitive, constant_uint(m, 3)));
+	attributes = rt_hit_word(m, uadd(m, record, constant_uint(m, 1)));
+	material_word = rt_hit_word(m, uadd(m, rt_hit_word(m, uadd(m, record, constant_uint(m, 2))),
+		op2(m, OP_SHIFT_RIGHT_LOGICAL, m->t_uint, primitive, constant_uint(m, 1))));
+	material = uand(m, op2(m, OP_SHIFT_RIGHT_LOGICAL, m->t_uint, material_word, op2(m, OP_SHIFT_LEFT_LOGICAL, m->t_uint,
+		uand(m, primitive, constant_uint(m, 1)), constant_uint(m, 4))), constant_uint(m, 0xFFFFu));
+	at = uadd(m, constant_uint(m, XGPU_SPIRV_RT_HIT_MATERIALS), op2(m, OP_SHIFT_LEFT_LOGICAL, m->t_uint, material,
+		constant_uint(m, 4)));
+	for (corner = 0; corner < 3; corner++)
+	{
+		unsigned int vertex = rt_hit_word(m, uadd(m, corners, constant_uint(m, (unsigned int)corner)));
+		unsigned int first = uadd(m, attributes, op2(m, OP_I_MUL, m->t_uint, vertex, constant_uint(m, 6))), xy[2];
+
+		xy[0] = rt_hit_float(m, first);
+		xy[1] = rt_hit_float(m, uadd(m, first, constant_uint(m, 1)));
+		uv[corner] = construct(m, 2, xy);
+	}
+	b = op2(m, OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS, m->t_v2, query, candidate);
+	st = fadd(m, 2, fadd(m, 2, uv[0], fscale(m, 2, fsub(m, 2, uv[1], uv[0]), extract(m, b, 0))),
+		fscale(m, 2, fsub(m, 2, uv[2], uv[0]), extract(m, b, 1)));
+	{
+		unsigned int scale[2];
+
+		scale[0] = rt_hit_float(m, uadd(m, at, constant_uint(m, 5)));
+		scale[1] = rt_hit_float(m, uadd(m, at, constant_uint(m, 6)));
+		st = fmul(m, 2, st, construct(m, 2, scale));
+	}
+	slot = ext2(m, GLSL_U_MIN, m->t_uint, rt_hit_word(m, uadd(m, at, constant_uint(m, 4))),
+		constant_uint(m, XGPU_SPIRV_RT_HIT_TEXTURES - 1));
+	decorate(m, slot, DECORATION_NON_UNIFORM, 0, NULL);
+	operands[0] = m->rt_hit_textures;
+	operands[1] = slot;
+	pointer = op(m, OP_ACCESS_CHAIN, type_pointer(m, STORAGE_UNIFORM_CONSTANT, type_sampled_image(m, DIM_2D, FALSE, FALSE,
+		TRUE)), 2, operands);
+	decorate(m, pointer, DECORATION_NON_UNIFORM, 0, NULL);
+	sampled = load(m, type_sampled_image(m, DIM_2D, FALSE, FALSE, TRUE), pointer);
+	decorate(m, sampled, DECORATION_NON_UNIFORM, 0, NULL);
+	operands[0] = sampled;
+	operands[1] = st;
+	operands[2] = IMAGE_OPERANDS_LOD;
+	operands[3] = constant_float(m, XGPU_SPIRV_RT_HIT_LEVEL);
+	texel = op(m, OP_IMAGE_SAMPLE_EXPLICIT_LOD, m->t_v4, 4, operands);
+	store(m, passes, fselect(m, compare(m, OP_F_ORD_GREATER_THAN, extract(m, texel, 3), rt_hit_float(m, uadd(m, at,
+		constant_uint(m, 3)))), constant_float(m, 1.0f), constant_float(m, 0.0f)));
+	selection_end(m, merge);
+	return op2(m, OP_LOGICAL_AND, m->t_bool, op2(m, OP_LOGICAL_OR, m->t_bool, condition, structure),
+		compare(m, OP_F_ORD_GREATER_THAN, load(m, m->t_float, passes), constant_float(m, 0.5f)));
+}
+
 /* the occlusion at a point from a pixel's inputs (words): its static term
 (a model's field relative to its reference; the lightmap pass's page's
 texel, from the pre-pass) times the shapes of its cell (the dynamic
@@ -5965,7 +6438,7 @@ static unsigned int world_ao_traced_rays(struct module *m, struct pixel_state *s
 		operands[0] = query;
 		operands[1] = load(m, type0(m, OP_TYPE_ACCELERATION_STRUCTURE), pass->scene);
 		operands[2] = constant_uint(m, RAY_FLAGS_CULL_BACK_FACING_TRIANGLES);
-		operands[3] = constant_uint(m, 0xFFu);
+		operands[3] = constant_uint(m, XGPU_SPIRV_RT_MASK_AO);
 		operands[4] = origin;
 		operands[5] = constant_float(m, 0.0f);
 		operands[6] = d;
@@ -5985,7 +6458,8 @@ static unsigned int world_ao_traced_rays(struct module *m, struct pixel_state *s
 		label_at(m, body);
 		index = op2(m, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX, m->t_int, query,
 			constant_int(m, RAY_QUERY_CANDIDATE));
-		selection_begin(m, op2(m, OP_I_NOT_EQUAL, m->t_bool, index, owner), &mine_merge);
+		selection_begin(m, rt_candidate_commits(m, &state->locals, query, op2(m, OP_I_EQUAL, m->t_bool, index,
+			constant_int(m, 0)), op2(m, OP_I_NOT_EQUAL, m->t_bool, index, owner)), &mine_merge);
 		op_void(m, OP_RAY_QUERY_CONFIRM_INTERSECTION, 1, &query);
 		selection_end(m, mine_merge);
 		branch(m, next);
@@ -6298,6 +6772,129 @@ static unsigned int rt_shadows_block(struct module *m, unsigned int count, unsig
 	return id;
 }
 
+/* ---------- the ray-traced scene's skinning (xgpu_spirv.h's xgpu_spirv_rt_skin)
+
+As GLSL (each a storage buffer of words):
+
+layout(local_size_x = GROUP) in;
+uint job = gl_GlobalInvocationID.y, i = gl_GlobalInvocationID.x;
+uint rest = frame[job * 4], count = frame[job * 4 + 1], matrices = frame[job * 4 + 2], at = frame[job * 4 + 3];
+if (i < count) {
+  uint v = rest + i * 5; vec3 p = uintBitsToFloat(rests[v ..+2]); uint nodes = rests[v + 3];
+  float w = uintBitsToFloat(rests[v + 4]);
+  uint m0 = matrices + min(nodes & 0xFF, 63) * 12, m1 = matrices + min((nodes >> 8) & 0xFF, 63) * 12;
+  for each row k: out[at + i * 3 + k] = floatBitsToUint(mix(dot(row(m1, k), vec4(p, 1)), dot(row(m0, k), vec4(p, 1)), w));
+}
+
+the game's skinned vertex programs' blend of two nodes (nv2a_vsh.c's
+model programs: the position by each node's matrix, weighted). No loop: one
+vertex an invocation, its job's count bounding it. */
+
+/* a storage buffer of words at the skinning set's binding */
+static unsigned int rt_skin_buffer(struct module *m, unsigned int binding, BOOL written, const char *buffer_name)
+{
+	unsigned int array = id_new(m), block, operands[3], id;
+
+	operands[0] = array;
+	operands[1] = m->t_uint;
+	instruction(m, SECTION_GLOBALS, OP_TYPE_RUNTIME_ARRAY, 2, operands);
+	decorate1(m, array, DECORATION_ARRAY_STRIDE, 4);
+	block = type_struct(m, 1, &array);
+	decorate(m, block, DECORATION_BLOCK, 0, NULL);
+	member_decorate(m, block, 0, DECORATION_OFFSET, 0);
+	if (!written)
+	{
+		operands[0] = block;
+		operands[1] = 0;
+		operands[2] = DECORATION_NON_WRITABLE;
+		instruction(m, SECTION_DECORATIONS, OP_MEMBER_DECORATE, 3, operands);
+	}
+	id = variable(m, block, STORAGE_STORAGE_BUFFER, buffer_name);
+	decorate1(m, id, DECORATION_DESCRIPTOR_SET, 0);
+	decorate1(m, id, DECORATION_BINDING, binding);
+	return id;
+}
+
+static unsigned int rt_skin_pointer(struct module *m, unsigned int buffer, unsigned int at)
+{
+	unsigned int operands[3];
+
+	operands[0] = buffer;
+	operands[1] = constant_int(m, 0);
+	operands[2] = at;
+	return op(m, OP_ACCESS_CHAIN, type_pointer(m, STORAGE_STORAGE_BUFFER, m->t_uint), 3, operands);
+}
+
+static unsigned int rt_skin_word(struct module *m, unsigned int buffer, unsigned int at)
+{
+	return load(m, m->t_uint, rt_skin_pointer(m, buffer, at));
+}
+
+static unsigned int rt_skin_float(struct module *m, unsigned int buffer, unsigned int at)
+{
+	return op1(m, OP_BITCAST, m->t_float, rt_skin_word(m, buffer, at));
+}
+
+BOOL xgpu_spirv_rt_skin(struct xgpu_spirv_module *module)
+{
+	struct module m;
+	struct words locals = { 0 };
+	unsigned int rests, frame, out, invocation, main_id, id, job, i, rest, count, matrices, at, merge, v, p[3], nodes, w;
+	unsigned int bases[2];
+	int node, row, k;
+
+	module_begin(&m, EXECUTION_MODEL_GL_COMPUTE);
+	rests = rt_skin_buffer(&m, XGPU_SPIRV_RT_SKIN_RESTS, FALSE, "rt_skin_rests");
+	frame = rt_skin_buffer(&m, XGPU_SPIRV_RT_SKIN_FRAME, FALSE, "rt_skin_frame");
+	out = rt_skin_buffer(&m, XGPU_SPIRV_RT_SKIN_OUT, TRUE, "rt_skin_out");
+	invocation = variable(&m, type_vector(&m, m.t_uint, 3), STORAGE_INPUT, "gl_GlobalInvocationID");
+	decorate1(&m, invocation, DECORATION_BUILT_IN, BUILT_IN_GLOBAL_INVOCATION_ID);
+	main_id = function_begin(&m);
+	id = load(&m, type_vector(&m, m.t_uint, 3), invocation);
+	i = op2(&m, OP_COMPOSITE_EXTRACT, m.t_uint, id, 0);
+	job = op2(&m, OP_SHIFT_LEFT_LOGICAL, m.t_uint, op2(&m, OP_COMPOSITE_EXTRACT, m.t_uint, id, 1), constant_uint(&m, 2));
+	rest = rt_skin_word(&m, frame, job);
+	count = rt_skin_word(&m, frame, uadd(&m, job, constant_uint(&m, 1)));
+	matrices = rt_skin_word(&m, frame, uadd(&m, job, constant_uint(&m, 2)));
+	at = rt_skin_word(&m, frame, uadd(&m, job, constant_uint(&m, 3)));
+	selection_begin(&m, op2(&m, OP_U_LESS_THAN, m.t_bool, i, count), &merge);
+	v = uadd(&m, rest, op2(&m, OP_I_MUL, m.t_uint, i, constant_uint(&m, 5)));
+	for (k = 0; k < 3; k++)
+		p[k] = rt_skin_float(&m, rests, uadd(&m, v, constant_uint(&m, (unsigned int)k)));
+	nodes = rt_skin_word(&m, rests, uadd(&m, v, constant_uint(&m, 3)));
+	w = rt_skin_float(&m, rests, uadd(&m, v, constant_uint(&m, 4)));
+	for (node = 0; node < 2; node++)
+	{
+		unsigned int index = uand(&m, node ? op2(&m, OP_SHIFT_RIGHT_LOGICAL, m.t_uint, nodes, constant_uint(&m, 8)) : nodes,
+			constant_uint(&m, 0xFFu));
+
+		index = ext2(&m, GLSL_U_MIN, m.t_uint, index, constant_uint(&m, XGPU_SPIRV_RT_SKIN_NODES - 1));
+		bases[node] = uadd(&m, matrices, op2(&m, OP_I_MUL, m.t_uint, index, constant_uint(&m, 12)));
+	}
+	for (row = 0; row < 3; row++)
+	{
+		unsigned int q[2], operands[2], value;
+
+		for (node = 0; node < 2; node++)
+		{
+			unsigned int first = uadd(&m, bases[node], constant_uint(&m, (unsigned int)row * 4));
+
+			q[node] = rt_skin_float(&m, frame, uadd(&m, first, constant_uint(&m, 3)));
+			for (k = 0; k < 3; k++)
+				q[node] = fadd(&m, 1, q[node], fmul(&m, 1, rt_skin_float(&m, frame, uadd(&m, first,
+					constant_uint(&m, (unsigned int)k))), p[k]));
+		}
+		/* (the second node's, toward the first's by its weight) */
+		value = fadd(&m, 1, q[1], fmul(&m, 1, fsub(&m, 1, q[0], q[1]), w));
+		operands[0] = rt_skin_pointer(&m, out, uadd(&m, at, uadd(&m, op2(&m, OP_I_MUL, m.t_uint, i, constant_uint(&m, 3)),
+			constant_uint(&m, (unsigned int)row))));
+		operands[1] = op1(&m, OP_BITCAST, m.t_uint, value);
+		op_void(&m, OP_STORE, 2, operands);
+	}
+	selection_end(&m, merge);
+	return module_end(&m, EXECUTION_MODEL_GL_COMPUTE, main_id, &locals, module);
+}
+
 BOOL xgpu_spirv_rt_shadows_pass(const struct xgpu_spirv_options *options, struct xgpu_spirv_module *module)
 {
 	struct module m;
@@ -6355,7 +6952,10 @@ BOOL xgpu_spirv_rt_shadows_pass(const struct xgpu_spirv_options *options, struct
 		p = fdiv(&m, 3, xyz(&m, h), splat(&m, 3, extract(&m, h, 3)));
 	}
 	camera = rt_shadows_vector(&m, header, constant_int(&m, RT_SHADOWS_CAMERA));
-	count = op1(&m, OP_CONVERT_F_TO_S, m.t_int, extract(&m, camera, 3));
+	/* (within the block's casters whatever the header holds: the loop
+	always ends) */
+	count = ext3(&m, GLSL_S_CLAMP, m.t_int, op1(&m, OP_CONVERT_F_TO_S, m.t_int, extract(&m, camera, 3)),
+		constant_int(&m, 0), constant_int(&m, XGPU_RT_SHADOWS_CASTERS));
 	/* the rays' start: off the surface toward the camera, which sees it */
 	to_camera = fsub(&m, 3, xyz(&m, camera), p);
 	far = ext2(&m, GLSL_F_MAX, m.t_float, ext1(&m, GLSL_LENGTH, m.t_float, to_camera), constant_float(&m, 1.0e-4f));
@@ -6442,7 +7042,7 @@ BOOL xgpu_spirv_rt_shadows_pass(const struct xgpu_spirv_options *options, struct
 		operands[0] = query;
 		operands[1] = load(&m, type0(&m, OP_TYPE_ACCELERATION_STRUCTURE), scene);
 		operands[2] = constant_uint(&m, 0);
-		operands[3] = constant_uint(&m, 0xFFu);
+		operands[3] = constant_uint(&m, XGPU_SPIRV_RT_MASK_SHADOWS);
 		operands[4] = from;
 		operands[5] = constant_float(&m, 0.0f);
 		operands[6] = d;
@@ -6463,7 +7063,8 @@ BOOL xgpu_spirv_rt_shadows_pass(const struct xgpu_spirv_options *options, struct
 		mine = op2(&m, OP_LOGICAL_OR, m.t_bool, op2(&m, OP_I_EQUAL, m.t_bool, candidate, owner0),
 			op2(&m, OP_LOGICAL_AND, m.t_bool, op2(&m, OP_I_NOT_EQUAL, m.t_bool, owner1, constant_uint(&m, 0)),
 			op2(&m, OP_I_EQUAL, m.t_bool, candidate, owner1)));
-		selection_begin(&m, mine, &mine_merge);
+		selection_begin(&m, rt_candidate_commits(&m, &locals, query, op2(&m, OP_I_EQUAL, m.t_bool, candidate,
+			constant_uint(&m, 0)), mine), &mine_merge);
 		op_void(&m, OP_RAY_QUERY_CONFIRM_INTERSECTION, 1, &query);
 		selection_end(&m, mine_merge);
 		branch(&m, ray_next);
@@ -6517,6 +7118,286 @@ BOOL xgpu_spirv_rt_shadows_pass(const struct xgpu_spirv_options *options, struct
 	label_at(&m, merge);
 	selection_end(&m, sky_merge);
 	store(&m, out, vec4_of(&m, load(&m, m.t_v3, light_variable), constant_float(&m, 1.0f)));
+	result = module_end(&m, EXECUTION_MODEL_FRAGMENT, main_id, &locals, module);
+	free(locals.words);
+	return result;
+}
+
+/* ---------- display.shadows "ray_traced": the dynamic lights' shadows'
+passes (xgpu_spirv.h's xgpu_spirv_light_shadows_pass; xgpu.h's
+XGPU_DYNAMIC_LIGHTS_SHADOWED)
+
+After the pre-pass, before the surfaces read it. The trace, as GLSL:
+
+uvec4 words = texelFetch(inputs, pixel, 0);
+uvec4 shadowed = cells[SHADOWED], owners = cells[SHADOWED + 2], how = cells[SHADOWED + 3];
+vec4 disks = uintBitsToFloat(cells[SHADOWED + 1]), seen = vec4(1.0);
+if ((words.y & PRESENT) != 0 && shadowed.x != 0) {
+  vec3 p = position(pixel, uintBitsToFloat(words.z)), n = unfold(unpackSnorm2x16(words.x));
+  int owner = int(words.w); float rays = clamp(float(how.x), 1.0, RAYS);
+  float frame = how.y != 0 ? history.y : 0.0;   (turned each frame only where a temporal technique accumulates)
+  float noise = fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y) + 0.618034 * frame);
+  vec3 from = p + n * BIAS;
+  for (int c = 0; c < 4; c++) if (shadowed[c] != 0) {
+    vec4 light = lights.position[shadowed[c] - 1]; float w = abs(light.w);
+    vec3 to = light.xyz - from; float d2 = dot(to, to);
+    if (d2 * w * w < 1.0 && dot(n, to) > 0.0) {
+      vec3 l = to * inversesqrt(d2), x, y (Duff's frame about l); float lit = 0.0;
+      for (int k = 0; k < rays; k++) {
+        float angle = 2 pi fract(noise + 0.618034 k), r = disks[c] * sqrt((k + 0.5) / rays);
+        vec3 d = light.xyz + (x cos(angle) + y sin(angle)) * r - from; float far = length(d);
+        rayQueryInitializeEXT(q, scene, 0, 0xFF, from, 0.0, d / far, max(far - max(SHORT disks[c], SHORT_LEAST), 0.0));
+        while (rayQueryProceedEXT(q))   (an object's candidate committed but the pixel's own and the light's owner's)
+          if (index(candidate) != owner && index(candidate) != owners[c]) rayQueryConfirmIntersectionEXT(q);
+        lit += committed(q) == none ? 1.0 : 0.0;   (the structure, opaque, stops it)
+      }
+      seen[c] = lit / rays;
+    }
+  }
+}
+light_shadows = seen;
+
+The filter (no temporal technique): each pixel's mask the mean of the 3x3
+about it that are of its surface (drawn, their distances within 3% and
+2 cm of its own, their normals within about 37 degrees). */
+
+/* a float image's texel (the trace's mask, at the history's binding) */
+static unsigned int light_shadows_fetch(struct module *m, unsigned int variable_id, unsigned int at)
+{
+	unsigned int operands[4], sampled = load(m, type_sampled_image(m, DIM_2D, FALSE, FALSE, TRUE), variable_id);
+
+	operands[0] = op(m, OP_IMAGE, type_sampled_image(m, DIM_2D, FALSE, FALSE, FALSE), 1, &sampled);
+	operands[1] = at;
+	operands[2] = IMAGE_OPERANDS_LOD;
+	operands[3] = constant_int(m, 0);
+	return op(m, OP_IMAGE_FETCH, m->t_v4, 4, operands);
+}
+
+/* the rays toward one light's disk from a point: their share that reach
+it (a float), ray queries through the scene */
+static unsigned int light_shadows_rays(struct module *m, struct words *locals, struct world_ao_pass_state *pass,
+	unsigned int query, unsigned int from, unsigned int center, unsigned int l, unsigned int disk, unsigned int rays,
+	unsigned int noise, unsigned int owner, unsigned int light_owner, unsigned int normal)
+{
+	unsigned int lit_variable = local(m, locals, m->t_float);
+	unsigned int nx = extract(m, l, 0), ny = extract(m, l, 1), nz = extract(m, l, 2), sign, fa, fb, x, y, shortened;
+	int ray;
+
+	sign = fselect(m, compare(m, OP_F_ORD_GREATER_THAN_EQUAL, nz, constant_float(m, 0.0f)), constant_float(m, 1.0f),
+		constant_float(m, -1.0f));
+	fa = fdiv(m, 1, constant_float(m, -1.0f), fadd(m, 1, sign, nz));
+	fb = fmul(m, 1, fmul(m, 1, nx, ny), fa);
+	x = construct(m, 3, (unsigned int[]){ fadd(m, 1, constant_float(m, 1.0f), fmul(m, 1, fmul(m, 1, fmul(m, 1, sign, nx),
+		nx), fa)), fmul(m, 1, sign, fb), fneg(m, 1, fmul(m, 1, sign, nx)) });
+	y = construct(m, 3, (unsigned int[]){ fb, fadd(m, 1, sign, fmul(m, 1, fmul(m, 1, ny, ny), fa)), fneg(m, 1, ny) });
+	shortened = fmax_scalar(m, 1, fmul(m, 1, disk, constant_float(m, XGPU_LIGHT_SHADOWS_SHORT)),
+		XGPU_LIGHT_SHADOWS_SHORT_LEAST);
+	store(m, lit_variable, constant_float(m, 0.0f));
+	for (ray = 0; ray < XGPU_LIGHT_SHADOWS_RAYS; ray++)
+	{
+		unsigned int ray_merge = 0, angle, radius, offset, d, far, operands[8];
+		unsigned int header = id_new(m), condition = id_new(m), body = id_new(m), next = id_new(m), merge = id_new(m);
+		unsigned int candidate, mine_merge, kind;
+
+		if (ray)
+			selection_begin(m, compare(m, OP_F_ORD_LESS_THAN, constant_float(m, (float)ray), rays), &ray_merge);
+		angle = fmul(m, 1, constant_float(m, 6.28318531f), ext1(m, GLSL_FRACT, m->t_float, fadd(m, 1, noise,
+			constant_float(m, 0.618034f * (float)ray))));
+		radius = fmul(m, 1, disk, fsqrt(m, fdiv(m, 1, constant_float(m, (float)ray + 0.5f), rays)));
+		offset = fadd(m, 3, fscale(m, 3, x, fmul(m, 1, radius, ext1(m, GLSL_COS, m->t_float, angle))),
+			fscale(m, 3, y, fmul(m, 1, radius, ext1(m, GLSL_SIN, m->t_float, angle))));
+		d = fsub(m, 3, fadd(m, 3, center, offset), from);
+		far = fmax_scalar(m, 1, flength(m, d), 1.0e-4f);
+		operands[0] = query;
+		operands[1] = load(m, type0(m, OP_TYPE_ACCELERATION_STRUCTURE), pass->scene);
+		operands[2] = constant_uint(m, 0);
+		operands[3] = constant_uint(m, 0xFFu);
+		operands[4] = from;
+		operands[5] = constant_float(m, 0.0f);
+		operands[6] = fdiv(m, 3, d, splat(m, 3, far));
+		operands[7] = fmax_scalar(m, 1, fsub(m, 1, far, shortened), 0.0f);
+		/* (HALO_LIGHT_SHADOWS_VIEW=4, checking the scene: each ray straight
+		back into the surface, which must stop it) */
+		if (light_shadows_view() == 4)
+		{
+			operands[4] = fadd(m, 3, from, fscale(m, 3, normal, constant_float(m, 0.5f)));
+			operands[6] = fneg(m, 3, normal);
+			operands[7] = constant_float(m, 1.0f);
+		}
+		/* (HALO_LIGHT_SHADOWS_VIEW=5, checking the objects: each ray toward
+		HALO_LIGHT_SHADOWS_POINT, "x,y,z", inside an object, which must stop
+		it) */
+		if (light_shadows_view() == 5)
+		{
+			float point[3] = { 0.0f, 0.0f, 0.0f };
+			const char *given = getenv("HALO_LIGHT_SHADOWS_POINT");
+			unsigned int to_point;
+
+			if (given)
+				(void)sscanf(given, "%f,%f,%f", &point[0], &point[1], &point[2]);
+			to_point = fsub(m, 3, constant_vector(m, 3, point), from);
+			operands[6] = ext1(m, GLSL_NORMALIZE, m->t_v3, to_point);
+			operands[7] = fmax_scalar(m, 1, fsub(m, 1, flength(m, to_point), constant_float(m, 0.05f)), 0.0f);
+		}
+		op_void(m, OP_RAY_QUERY_INITIALIZE, 8, operands);
+		branch(m, header);
+		label_at(m, header);
+		operands[0] = merge;
+		operands[1] = next;
+		operands[2] = 0;
+		op_void(m, OP_LOOP_MERGE, 3, operands);
+		branch(m, condition);
+		label_at(m, condition);
+		branch_conditional(m, op1(m, OP_RAY_QUERY_PROCEED, m->t_bool, query), body, merge);
+		label_at(m, body);
+		candidate = op2(m, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX, m->t_int, query,
+			constant_int(m, RAY_QUERY_CANDIDATE));
+		/* (HALO_LIGHT_SHADOWS_VIEW=3, checking: no owner left out) */
+		selection_begin(m, rt_candidate_commits(m, locals, query, op2(m, OP_I_EQUAL, m->t_bool, candidate, constant_int(m, 0)), light_shadows_view() == 3 ? constant_bool(m, TRUE) : op2(m, OP_LOGICAL_AND, m->t_bool, op2(m, OP_I_NOT_EQUAL, m->t_bool, candidate, owner),
+			op2(m, OP_I_NOT_EQUAL, m->t_bool, op1(m, OP_BITCAST, m->t_uint, candidate), light_owner))), &mine_merge);
+		op_void(m, OP_RAY_QUERY_CONFIRM_INTERSECTION, 1, &query);
+		selection_end(m, mine_merge);
+		branch(m, next);
+		label_at(m, next);
+		branch(m, header);
+		label_at(m, merge);
+		kind = op2(m, OP_RAY_QUERY_GET_INTERSECTION_TYPE, m->t_uint, query, constant_int(m, RAY_QUERY_COMMITTED));
+		store(m, lit_variable, fadd(m, 1, load(m, m->t_float, lit_variable), fselect(m,
+			op2(m, OP_I_EQUAL, m->t_bool, kind, constant_uint(m, 0)), constant_float(m, 1.0f), constant_float(m, 0.0f))));
+		if (ray)
+			selection_end(m, ray_merge);
+	}
+	return fdiv(m, 1, load(m, m->t_float, lit_variable), rays);
+}
+
+static void light_shadows_trace_main(struct module *m, struct words *locals, struct world_ao_pass_state *pass,
+	unsigned int out)
+{
+	unsigned int frag = load(m, m->t_v4, pass->frag_coord);
+	unsigned int pixel = op1(m, OP_CONVERT_F_TO_S, m->t_iv2, xy(m, frag));
+	unsigned int words = world_ao_pass_fetch(m, pass->inputs, pixel);
+	unsigned int shadowed = light_shadows_texel(m, 0);
+	unsigned int disks = op1(m, OP_BITCAST, m->t_v4, light_shadows_texel(m, 1));
+	unsigned int owners = light_shadows_texel(m, 2), how = light_shadows_texel(m, 3);
+	unsigned int seen_variable = local(m, locals, m->t_v4), query = local(m, locals, type0(m, OP_TYPE_RAY_QUERY));
+	unsigned int present, merge, p, n, owner, rays, frame, px, py, noise, from;
+	int channel;
+
+	store(m, seen_variable, constant_splat(m, 4, 1.0f));
+	present = op2(m, OP_LOGICAL_AND, m->t_bool, unot_zero(m, uand(m, uextract(m, words, 1),
+		constant_uint(m, XGPU_WORLD_AO_INPUT_PRESENT))), unot_zero(m, uextract(m, shadowed, 0)));
+	selection_begin(m, present, &merge);
+	p = world_ao_pass_position(m, pass, pixel, op1(m, OP_BITCAST, m->t_float, uextract(m, words, 2)));
+	n = world_ao_unfold(m, ext1(m, GLSL_UNPACK_SNORM_2X16, m->t_v2, uextract(m, words, 0)));
+	owner = op1(m, OP_BITCAST, m->t_int, uextract(m, words, 3));
+	rays = fclamp(m, 1, op1(m, OP_CONVERT_U_TO_F, m->t_float, uextract(m, how, 0)), 1.0f, (float)XGPU_LIGHT_SHADOWS_RAYS);
+	frame = fselect(m, unot_zero(m, uextract(m, how, 1)), extract(m, world_ao_pass_vector(m, pass, WORLD_AO_PASS_HISTORY,
+		0), 1), constant_float(m, 0.0f));
+	px = op1(m, OP_CONVERT_S_TO_F, m->t_float, op2(m, OP_COMPOSITE_EXTRACT, m->t_int, pixel, 0));
+	py = op1(m, OP_CONVERT_S_TO_F, m->t_float, op2(m, OP_COMPOSITE_EXTRACT, m->t_int, pixel, 1));
+	noise = ext1(m, GLSL_FRACT, m->t_float, fadd(m, 1, fmul(m, 1, constant_float(m, 52.9829189f), ext1(m, GLSL_FRACT,
+		m->t_float, fadd(m, 1, fmul(m, 1, constant_float(m, 0.06711056f), px), fmul(m, 1, constant_float(m, 0.00583715f),
+		py)))), fmul(m, 1, constant_float(m, 0.618034f), frame)));
+	from = fadd(m, 3, p, fscale(m, 3, n, constant_float(m, XGPU_LIGHT_SHADOWS_BIAS)));
+	for (channel = 0; channel < XGPU_LIGHT_SHADOWS_CHANNELS; channel++)
+	{
+		unsigned int number = uextract(m, shadowed, (unsigned int)channel), light_merge, reach_merge;
+		unsigned int light, w, to, d2, reach, share;
+
+		selection_begin(m, unot_zero(m, number), &light_merge);
+		light = dynamic_light(m, 1, op1(m, OP_BITCAST, m->t_int, op2(m, OP_I_SUB, m->t_uint, number, constant_uint(m, 1))));
+		w = ext1(m, GLSL_F_ABS, m->t_float, extract(m, light, 3));
+		to = fsub(m, 3, xyz(m, light), from);
+		d2 = fdot(m, to, to);
+		reach = op2(m, OP_LOGICAL_AND, m->t_bool, compare(m, OP_F_ORD_LESS_THAN, fmul(m, 1, fmul(m, 1, d2, w), w),
+			constant_float(m, 1.0f)), compare(m, OP_F_ORD_GREATER_THAN, fdot(m, n, to), constant_float(m, 0.0f)));
+		selection_begin(m, reach, &reach_merge);
+		share = light_shadows_rays(m, locals, pass, query, from, xyz(m, light),
+			fscale(m, 3, to, ext1(m, GLSL_INVERSE_SQRT, m->t_float, fmax_scalar(m, 1, d2, 1.0e-8f))),
+			extract(m, disks, channel), rays, noise, owner, uextract(m, owners, (unsigned int)channel), n);
+		/* (HALO_LIGHT_SHADOWS_VIEW=2, checking: a pixel the light reaches half
+		seen, whatever its rays found) */
+		if (light_shadows_view() == 2)
+			share = fadd(m, 1, fmul(m, 1, share, constant_float(m, 0.0f)), constant_float(m, 0.5f));
+		store(m, seen_variable, op3(m, OP_COMPOSITE_INSERT, m->t_v4, share, load(m, m->t_v4, seen_variable),
+			(unsigned int)channel));
+		selection_end(m, reach_merge);
+		selection_end(m, light_merge);
+	}
+	selection_end(m, merge);
+	store(m, out, load(m, m->t_v4, seen_variable));
+}
+
+static void light_shadows_filter_main(struct module *m, struct words *locals, struct world_ao_pass_state *pass,
+	unsigned int out)
+{
+	unsigned int frag = load(m, m->t_v4, pass->frag_coord);
+	unsigned int pixel = op1(m, OP_CONVERT_F_TO_S, m->t_iv2, xy(m, frag));
+	unsigned int words = world_ao_pass_fetch(m, pass->inputs, pixel);
+	unsigned int raw = light_shadows_fetch(m, pass->history, pixel);
+	unsigned int sampled, image, last, zero, present, merge, distance, n, sum, total;
+	int dx, dy;
+
+	(void)locals;
+	store(m, out, raw);
+	present = unot_zero(m, uand(m, uextract(m, words, 1), constant_uint(m, XGPU_WORLD_AO_INPUT_PRESENT)));
+	selection_begin(m, present, &merge);
+	sampled = load(m, type_sampled_image(m, DIM_2D, FALSE, FALSE, TRUE), pass->history);
+	image = op(m, OP_IMAGE, type_sampled_image(m, DIM_2D, FALSE, FALSE, FALSE), 1, &sampled);
+	last = op2(m, OP_I_SUB, m->t_iv2, image_size(m, image, m->t_iv2), op(m, OP_COMPOSITE_CONSTRUCT, m->t_iv2, 2,
+		(unsigned int[]){ constant_int(m, 1), constant_int(m, 1) }));
+	zero = op(m, OP_COMPOSITE_CONSTRUCT, m->t_iv2, 2, (unsigned int[]){ constant_int(m, 0), constant_int(m, 0) });
+	distance = op1(m, OP_BITCAST, m->t_float, uextract(m, words, 2));
+	n = world_ao_unfold(m, ext1(m, GLSL_UNPACK_SNORM_2X16, m->t_v2, uextract(m, words, 0)));
+	sum = raw;
+	total = constant_float(m, 1.0f);
+	for (dy = -1; dy <= 1; dy++)
+	{
+		for (dx = -1; dx <= 1; dx++)
+		{
+			unsigned int at, near, near_distance, same, weight;
+
+			if (!dx && !dy)
+				continue;
+			at = ext3(m, GLSL_S_CLAMP, m->t_iv2, op2(m, OP_I_ADD, m->t_iv2, pixel, op(m, OP_COMPOSITE_CONSTRUCT, m->t_iv2, 2,
+				(unsigned int[]){ constant_int(m, dx), constant_int(m, dy) })), zero, last);
+			near = world_ao_pass_fetch(m, pass->inputs, at);
+			near_distance = op1(m, OP_BITCAST, m->t_float, uextract(m, near, 2));
+			same = op2(m, OP_LOGICAL_AND, m->t_bool, op2(m, OP_LOGICAL_AND, m->t_bool,
+				unot_zero(m, uand(m, uextract(m, near, 1), constant_uint(m, XGPU_WORLD_AO_INPUT_PRESENT))),
+				compare(m, OP_F_ORD_LESS_THAN_EQUAL, ext1(m, GLSL_F_ABS, m->t_float, fsub(m, 1, near_distance, distance)),
+				fadd(m, 1, fmul(m, 1, distance, constant_float(m, 0.03f)), constant_float(m, 0.02f)))),
+				compare(m, OP_F_ORD_GREATER_THAN_EQUAL, fdot(m, n, world_ao_unfold(m, ext1(m, GLSL_UNPACK_SNORM_2X16, m->t_v2,
+				uextract(m, near, 0)))), constant_float(m, 0.8f)));
+			weight = fselect(m, same, constant_float(m, 1.0f), constant_float(m, 0.0f));
+			sum = fadd(m, 4, sum, fscale(m, 4, light_shadows_fetch(m, pass->history, at), weight));
+			total = fadd(m, 1, total, weight);
+		}
+	}
+	store(m, out, fdiv(m, 4, sum, splat(m, 4, total)));
+	selection_end(m, merge);
+}
+
+BOOL xgpu_spirv_light_shadows_pass(int which, const struct xgpu_spirv_options *options, struct xgpu_spirv_module *module)
+{
+	struct module m;
+	struct words locals = { 0 };
+	struct world_ao_pass_state pass;
+	unsigned int main_id, out;
+	BOOL result;
+
+	if (which == XGPU_SPIRV_LIGHT_SHADOWS_TRACE && !options->ray_queries)
+		return FALSE;
+	module_begin(&m, EXECUTION_MODEL_FRAGMENT);
+	world_ao_declare(&m);
+	world_ao_pass_declare(&m, &pass, which == XGPU_SPIRV_LIGHT_SHADOWS_TRACE);
+	declare_dynamic_lights(&m);
+	out = interface_variable(&m, m.t_v4, STORAGE_OUTPUT, 0, "light_shadows");
+	main_id = function_begin(&m);
+	if (which == XGPU_SPIRV_LIGHT_SHADOWS_TRACE)
+		light_shadows_trace_main(&m, &locals, &pass, out);
+	else
+		light_shadows_filter_main(&m, &locals, &pass, out);
 	result = module_end(&m, EXECUTION_MODEL_FRAGMENT, main_id, &locals, module);
 	free(locals.words);
 	return result;

@@ -75,6 +75,10 @@ interface's addresses (DWORD, unsigned long); and at one of the stream's
 (32 bits: the same in the guest, from the test's window's base in its
 test) */
 #define STREAM_ADDRESS(pointer) ((uint32_t)(uintptr_t)(pointer))
+
+/* (a stage's source as the host reads it: xgpu_stream.h) */
+_Static_assert(XGPU_STREAM_SOURCE_NONE == XGPU_SOURCE_NONE && XGPU_STREAM_SOURCE_TEXTURE == XGPU_SOURCE_TEXTURE &&
+	XGPU_STREAM_SOURCE_TARGET == XGPU_SOURCE_TARGET, "a stage's source on the wire");
 #define INTERFACE_POINTER(address) ((const void *)(uintptr_t)(address))
 #ifdef XGPU_STREAM_TEST
 extern uintptr_t host_guest_base;
@@ -199,9 +203,9 @@ static struct
 	struct xgpu_stream_draw_uniforms uniforms;
 	/* the last key's, and its number */
 	struct xgpu_pipeline_key last_key;
-	BOOL stages_sent[4];
-	struct xgpu_stream_texture_stage stages[4];
-	struct xgpu_stream_texture_level levels[4][XGPU_STREAM_MIP_LEVELS];
+	BOOL stages_sent[XGPU_STREAM_TEXTURE_STAGES];
+	struct xgpu_stream_texture_stage stages[XGPU_STREAM_TEXTURE_STAGES];
+	struct xgpu_stream_texture_level levels[XGPU_STREAM_TEXTURE_STAGES][XGPU_STREAM_MIP_LEVELS];
 	/* the values of the inputs no stream feeds (set_vertices'), and of
 	the registers immediate mode's vertices do not write (each the host's
 	own) */
@@ -1254,7 +1258,138 @@ void xgpu_backend_world_ao_mesh(unsigned long id, unsigned long count, const flo
 	record_body->count = (uint32_t)count;
 	record_body->size = size;
 	record_body->data = size ? carry_one(&place, triangles, size) : 0;
-	record_body->pad[0] = record_body->pad[1] = record_body->pad[2] = 0;
+	record_body->kind = XGPU_WORLD_AO_MESH_TRIANGLES;
+	record_body->pad[0] = record_body->pad[1] = 0;
+}
+
+static void world_rt_mesh_kind(unsigned long id, const void *data, unsigned long size, uint32_t kind);
+
+void xgpu_backend_world_ao_mesh_indexed(unsigned long id, const void *data, unsigned long size)
+{
+	world_rt_mesh_kind(id, data, size, XGPU_WORLD_AO_MESH_INDEXED);
+}
+
+void xgpu_backend_world_rt_skinned_mesh(unsigned long id, const void *data, unsigned long size)
+{
+	world_rt_mesh_kind(id, data, size, XGPU_WORLD_AO_MESH_SKINNED);
+}
+
+void xgpu_backend_world_rt_poses(const struct xgpu_world_rt_pose *poses, unsigned long count)
+{
+	struct xgpu_stream_world_ao_mesh *record_body;
+	unsigned char *place;
+	uint32_t size;
+
+	if (!stream.open || !poses || !count)
+		return;
+	if (count > XGPU_WORLD_RT_POSES)
+		count = XGPU_WORLD_RT_POSES;
+	size = (uint32_t)(count * sizeof(*poses));
+	record_body = record_data(XGPU_STREAM_WORLD_AO_MESH, sizeof(*record_body), carried_one(size), &place);
+	record_body->id = 0;
+	record_body->count = (uint32_t)count;
+	record_body->size = size;
+	record_body->data = carry_one(&place, poses, size);
+	record_body->kind = XGPU_WORLD_AO_MESH_POSES;
+	record_body->pad[0] = record_body->pad[1] = 0;
+}
+
+static void world_rt_mesh_kind(unsigned long id, const void *data, unsigned long size, uint32_t kind)
+{
+	const struct xgpu_world_rt_mesh *mesh = data;
+	struct xgpu_stream_world_ao_mesh *record_body;
+	unsigned char *place;
+
+	if (!stream.open || !id || id >= XGPU_STREAM_WORLD_AO_MESHES || !data || size < sizeof(*mesh) ||
+		size > 0x7fffffffUL || mesh->triangle_count > XGPU_STREAM_WORLD_AO_MESH_TRIANGLES)
+		return;
+	record_body = record_data(XGPU_STREAM_WORLD_AO_MESH, sizeof(*record_body), carried_one((uint32_t)size), &place);
+	record_body->id = (uint32_t)id;
+	record_body->count = mesh->triangle_count;
+	record_body->size = (uint32_t)size;
+	record_body->data = carry_one(&place, data, (uint32_t)size);
+	record_body->kind = kind;
+	record_body->pad[0] = record_body->pad[1] = 0;
+}
+
+void xgpu_backend_world_rt_textures(const struct xgpu_backend_rt_texture *textures, unsigned long count)
+{
+	struct xgpu_world_rt_texture described[64];
+	struct xgpu_stream_world_ao_mesh *record_body;
+	unsigned char *place;
+	unsigned long index;
+
+	if (!stream.open || !count)
+		return;
+	/* (a record of at most 64 at a time) */
+	if (count > 64)
+	{
+		xgpu_backend_world_rt_textures(textures, 64);
+		xgpu_backend_world_rt_textures(textures + 64, count - 64);
+		return;
+	}
+	memset(described, 0, sizeof(described));
+	for (index = 0; index < count; index++)
+	{
+		struct xgpu_stream_texture_stage *stage = &described[index].stage;
+
+		described[index].slot = (uint32_t)textures[index].slot;
+		stage->sampled = 1;
+		stage->sampler_type = _xgpu_sampler_2d;
+#ifndef XGPU_STREAM_TEST
+		if (textures[index].header)
+		{
+			/* (an Xbox texture's header: its format and size words, as
+			the backend reads them: D3D's Common, Data, Lock, Format, Size) */
+			const uint32_t *words = textures[index].header;
+
+			stage->source = XGPU_SOURCE_TEXTURE;
+			stage->resource = STREAM_ADDRESS(textures[index].header);
+			stage->resource_format = words[3];
+			stage->resource_size = words[4];
+		}
+		else if (textures[index].image)
+		{
+			const struct xgpu_image *image = xgpu_image_get(textures[index].image);
+
+			if (image)
+			{
+				stage->source = XGPU_STREAM_SOURCE_IMAGE;
+				stage->resource = textures[index].image;
+				stage->resource_format = (uint32_t)image->format;
+				stage->resource_size = (uint32_t)image->serial;
+				stage->data = STREAM_ADDRESS(image->pixels);
+				stage->width = (uint32_t)image->width;
+				stage->height = (uint32_t)image->height;
+				stage->levels = (uint32_t)image->levels;
+			}
+		}
+#endif
+	}
+	record_body = record_data(XGPU_STREAM_WORLD_AO_MESH, sizeof(*record_body),
+		carried_one((uint32_t)(count * sizeof(described[0]))), &place);
+	record_body->id = 0;
+	record_body->count = (uint32_t)count;
+	record_body->size = (uint32_t)(count * sizeof(described[0]));
+	record_body->data = carry_one(&place, described, record_body->size);
+	record_body->kind = XGPU_WORLD_AO_MESH_TEXTURES;
+	record_body->pad[0] = record_body->pad[1] = 0;
+}
+
+void xgpu_backend_world_ao_mesh_release(unsigned long id)
+{
+	struct xgpu_stream_world_ao_mesh *record_body;
+	unsigned char *place;
+
+	if (!stream.open || !id || id >= XGPU_STREAM_WORLD_AO_MESHES)
+		return;
+	record_body = record_data(XGPU_STREAM_WORLD_AO_MESH, sizeof(*record_body), 0, &place);
+	record_body->id = (uint32_t)id;
+	record_body->count = 0;
+	record_body->size = 0;
+	record_body->data = 0;
+	record_body->kind = XGPU_WORLD_AO_MESH_RELEASE;
+	record_body->pad[0] = record_body->pad[1] = 0;
 }
 
 void xgpu_backend_world_ao_instances(const struct xgpu_world_ao_instance *instances, unsigned long count)
@@ -1573,45 +1708,103 @@ static void texture_stage_describe(const struct xgpu_texture_source *source, int
 	}
 }
 
-/* the stages described sent: those that differ from what the host has */
-static void textures_send(const struct xgpu_stream_texture_stage described[4],
-	const struct xgpu_stream_texture_level levels[4][XGPU_STREAM_MIP_LEVELS])
+/* the stages described sent (count of them, from first: the four stages,
+or the material maps' past them): those that differ from what the host has */
+static void textures_send_stages(const struct xgpu_stream_texture_stage *described,
+	const struct xgpu_stream_texture_level (*levels)[XGPU_STREAM_MIP_LEVELS], int first, int count)
 {
 	struct xgpu_stream_set_textures *record_body;
 	uint32_t changed = 0;
 	uint32_t size = sizeof(*record_body);
 	unsigned char *place;
-	int stage;
+	int index;
 
-	for (stage = 0; stage < 4; stage++)
+	for (index = 0; index < count; index++)
 	{
-		uint32_t level_bytes = described[stage].level_count * sizeof(levels[0][0]);
+		int stage = first + index;
+		uint32_t level_bytes = described[index].level_count * sizeof(levels[0][0]);
 
-		if (stream.stages_sent[stage] && !memcmp(&described[stage], &stream.stages[stage], sizeof(described[stage])) &&
-			!memcmp(levels[stage], stream.levels[stage], level_bytes))
+		if (stream.stages_sent[stage] && !memcmp(&described[index], &stream.stages[stage], sizeof(described[index])) &&
+			!memcmp(levels[index], stream.levels[stage], level_bytes))
 			continue;
 		changed |= 1u << stage;
-		size += sizeof(described[stage]) + level_bytes;
+		size += sizeof(described[index]) + level_bytes;
 	}
 	if (!changed)
 		return;
 	record_body = record(XGPU_STREAM_SET_TEXTURES, size);
 	record_body->changed = changed;
 	place = (unsigned char *)(record_body + 1);
-	for (stage = 0; stage < 4; stage++)
+	for (index = 0; index < count; index++)
 	{
-		uint32_t level_bytes = described[stage].level_count * sizeof(levels[0][0]);
+		int stage = first + index;
+		uint32_t level_bytes = described[index].level_count * sizeof(levels[0][0]);
 
 		if (!(changed & (1u << stage)))
 			continue;
-		memcpy(place, &described[stage], sizeof(described[stage]));
-		place += sizeof(described[stage]);
-		memcpy(place, levels[stage], level_bytes);
+		memcpy(place, &described[index], sizeof(described[index]));
+		place += sizeof(described[index]);
+		memcpy(place, levels[index], level_bytes);
 		place += level_bytes;
-		stream.stages[stage] = described[stage];
-		memcpy(stream.levels[stage], levels[stage], level_bytes);
+		stream.stages[stage] = described[index];
+		memcpy(stream.levels[stage], levels[index], level_bytes);
 		stream.stages_sent[stage] = TRUE;
 	}
+}
+
+static void textures_send(const struct xgpu_stream_texture_stage described[4],
+	const struct xgpu_stream_texture_level levels[4][XGPU_STREAM_MIP_LEVELS])
+{
+	textures_send_stages(described, levels, 0, 4);
+}
+
+/* a model's material maps (xgpu_backend.h): images, or none */
+void xgpu_backend_set_material(const struct xgpu_sampler *sampler, unsigned int normal_map, unsigned int orm_map)
+{
+	struct xgpu_stream_texture_stage described[XGPU_STREAM_TEXTURE_STAGES - XGPU_STREAM_MATERIAL_STAGE];
+	struct xgpu_stream_texture_level levels[XGPU_STREAM_TEXTURE_STAGES - XGPU_STREAM_MATERIAL_STAGE][XGPU_STREAM_MIP_LEVELS];
+	unsigned int images[2];
+	int index;
+
+	if (!stream.open)
+		return;
+	images[0] = normal_map;
+	images[1] = orm_map;
+	memset(described, 0, sizeof(described));
+	memset(levels, 0, sizeof(levels));
+	for (index = 0; index < 2; index++)
+	{
+		struct xgpu_stream_texture_stage *stage = &described[index];
+#ifndef XGPU_STREAM_TEST
+		const struct xgpu_image *image = images[index] ? xgpu_image_get(images[index]) : NULL;
+
+		if (!image)
+			continue;
+		stage->source = XGPU_STREAM_SOURCE_IMAGE;
+		stage->sampler_type = _xgpu_sampler_2d;
+		stage->sampled = 1;
+		stage->resource = images[index];
+		stage->resource_format = (uint32_t)image->format;
+		stage->resource_size = (uint32_t)image->serial;
+		stage->data = STREAM_ADDRESS(image->pixels);
+		stage->width = (uint32_t)image->width;
+		stage->height = (uint32_t)image->height;
+		stage->levels = (uint32_t)image->levels;
+		stage->sampler.minify = sampler->minify;
+		stage->sampler.mip = sampler->mip;
+		stage->sampler.magnify = sampler->magnify;
+		memcpy(stage->sampler.address, sampler->address, sizeof(stage->sampler.address));
+		stage->sampler.lod_bias = sampler->lod_bias;
+		stage->sampler.first_level = (uint32_t)sampler->first_level;
+		stage->sampler.anisotropy = (uint32_t)sampler->anisotropy;
+		stage->sampler.border_color = (uint32_t)sampler->border_color;
+#else
+		(void)stage;
+		(void)sampler;
+#endif
+	}
+	textures_send_stages(described, (const struct xgpu_stream_texture_level (*)[XGPU_STREAM_MIP_LEVELS])levels,
+		XGPU_STREAM_MATERIAL_STAGE, XGPU_STREAM_TEXTURE_STAGES - XGPU_STREAM_MATERIAL_STAGE);
 }
 
 void xgpu_backend_set_textures(const struct xgpu_texture_source stages[4])
@@ -2639,7 +2832,8 @@ void xgpu_backend_dynamic_lights_halos(xgpu_target color, xgpu_target depth, int
 _Static_assert(sizeof(struct xgpu_rt_shadow_caster) == sizeof(struct xgpu_stream_rt_shadow_caster) &&
 	XGPU_RT_SHADOWS_CASTERS == XGPU_STREAM_RT_SHADOWS_CASTERS, "a ray-traced shadow's caster (xgpu_stream.h)");
 
-void xgpu_backend_rt_shadows(xgpu_target color, xgpu_target depth, const struct xgpu_rt_shadows *shadows)
+static void rt_shadows_record(uint32_t type, int most, xgpu_target color, xgpu_target depth,
+	const struct xgpu_rt_shadows *shadows)
 {
 	struct xgpu_stream_rt_shadows *record_body;
 	int count = shadows->count;
@@ -2648,9 +2842,9 @@ void xgpu_backend_rt_shadows(xgpu_target color, xgpu_target depth, const struct 
 		return;
 	if (count < 0)
 		count = 0;
-	if (count > XGPU_RT_SHADOWS_CASTERS)
-		count = XGPU_RT_SHADOWS_CASTERS;
-	record_body = record(XGPU_STREAM_RT_SHADOWS, sizeof(*record_body) + count * sizeof(record_body->casters[0]));
+	if (count > most)
+		count = most;
+	record_body = record(type, sizeof(*record_body) + count * sizeof(record_body->casters[0]));
 	record_body->color = color;
 	record_body->depth = depth;
 	record_body->count = count;
@@ -2660,6 +2854,16 @@ void xgpu_backend_rt_shadows(xgpu_target color, xgpu_target depth, const struct 
 	memcpy(record_body->camera, shadows->camera, sizeof(record_body->camera));
 	record_body->screen_offset = shadows->screen_offset;
 	memcpy(record_body->casters, shadows->casters, count * sizeof(record_body->casters[0]));
+}
+
+void xgpu_backend_rt_shadows(xgpu_target color, xgpu_target depth, const struct xgpu_rt_shadows *shadows)
+{
+	rt_shadows_record(XGPU_STREAM_RT_SHADOWS, XGPU_RT_SHADOWS_CASTERS, color, depth, shadows);
+}
+
+void xgpu_backend_contact_shadows(xgpu_target color, xgpu_target depth, const struct xgpu_rt_shadows *shadows)
+{
+	rt_shadows_record(XGPU_STREAM_CONTACT_SHADOWS, XGPU_CONTACT_SHADOWS_CASTERS, color, depth, shadows);
 }
 
 /* ---------- the VR mode */

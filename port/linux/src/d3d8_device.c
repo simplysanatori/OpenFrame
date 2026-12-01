@@ -46,6 +46,7 @@ Conventions carried over from the Xbox:
 #include "halo_linux_source_fixups.h"
 #include "panini_projection.h"
 #include "rt_shadows.h"
+#include "contact_shadows.h"
 #include "world_ao.h"
 #include "world_cascades.h"
 #include "world_proxies.h"
@@ -136,7 +137,7 @@ static BOOL temporal_upscaling(void)
 display.anti_aliasing, off unless it is set: the Xbox drew without any.
 "fxaa" and "smaa" are passes over each window's 3D view before the HUD and
 menus are drawn over it (halo_screen_anti_alias, xgpu_vulkan_post.c and
-xgpu_metal_post.c); "msaa2x" to "msaa8x" draw the back buffer and its depth
+xgpu_metal_post.c); "msaa2x" and "msaa4x" draw the back buffer and its depth
 buffer with that many samples a pixel (render_target_multisample). Either
 combines with display.supersampling (screen_mode_choose), which draws the
 screen's targets at more pixels than the display has: the pass and the
@@ -184,8 +185,9 @@ static const struct
 	{ "ssaa2x", _anti_aliasing_off, 0, 1.0f },
 #endif
 	{ "msaa2x", _anti_aliasing_msaa, 2, 1.0f },
+	/* (an older version's "msaa8x" is read as "msaa4x": port_config.c's
+	config_renamed_words) */
 	{ "msaa4x", _anti_aliasing_msaa, 4, 1.0f },
-	{ "msaa8x", _anti_aliasing_msaa, 8, 1.0f },
 };
 
 #define NUMBER_OF_ANTI_ALIASING_VALUES ((int)(sizeof(anti_aliasing_values) / sizeof(anti_aliasing_values[0])))
@@ -444,6 +446,12 @@ struct draw_inputs
 	draws into the motion too; a record's playback tells the backend so
 	(journal_motion_span), its variants made as a walk makes them */
 	uint32_t motion_objects;
+	/* a model's material maps: the bits of the draw's key
+	(XGPU_TEXTURE_MODES_NORMAL_MAP, _ORM_MAP) its maps, as
+	halo_model_material_maps told them, give where its texture 0 is the one
+	they were told with, taken as each draw is made (material_modes_told);
+	as a record plays, the recorded draw's */
+	uint32_t material_modes;
 	/* the region of its texture each stage samples, as a texture of its own
 	with its border beyond it (d3d8_texture_region: its size and origin, in
 	the texture's coordinates; size 0: the whole texture) */
@@ -842,6 +850,49 @@ void halo_world_ao_mesh(unsigned long id, unsigned long count, float const *tria
 {
 	if (xgpu_backend_capabilities.ray_queries)
 		xgpu_backend_world_ao_mesh(id, count, triangles);
+}
+
+_Static_assert(sizeof(struct world_rt_mesh_header) == sizeof(struct xgpu_world_rt_mesh) &&
+	sizeof(struct world_rt_vertex) == sizeof(struct xgpu_world_rt_vertex) &&
+	sizeof(struct world_rt_material) == sizeof(struct xgpu_world_rt_material) &&
+	offsetof(struct world_rt_material, self_illumination) == offsetof(struct xgpu_world_rt_material, self_illumination) &&
+	sizeof(struct world_rt_texture) == sizeof(struct xgpu_backend_rt_texture) &&
+	WORLD_RT_MATERIALS == XGPU_WORLD_RT_MATERIALS && WORLD_RT_TEXTURES == XGPU_WORLD_RT_TEXTURES &&
+	WORLD_RT_MATERIAL_ALPHA_TESTED == XGPU_WORLD_RT_MATERIAL_ALPHA_TESTED &&
+	WORLD_RT_MATERIAL_TWO_SIDED == XGPU_WORLD_RT_MATERIAL_TWO_SIDED &&
+	WORLD_RT_MATERIAL_TRANSPARENT == XGPU_WORLD_RT_MATERIAL_TRANSPARENT, "the ray-traced scene's meshes as drawn");
+
+void halo_world_rt_mesh(unsigned long id, void const *data, unsigned long size)
+{
+	if (xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_world_ao_mesh_indexed(id, data, size);
+}
+
+void halo_world_rt_skinned_mesh(unsigned long id, void const *data, unsigned long size)
+{
+	if (xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_world_rt_skinned_mesh(id, data, size);
+}
+
+_Static_assert(sizeof(struct world_rt_pose) == sizeof(struct xgpu_world_rt_pose) && WORLD_RT_POSES == XGPU_WORLD_RT_POSES &&
+	WORLD_RT_NODES == XGPU_WORLD_RT_POSE_NODES, "the ray-traced scene's poses");
+
+void halo_world_rt_poses(struct world_rt_pose const *poses, unsigned long count)
+{
+	if (xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_world_rt_poses((struct xgpu_world_rt_pose const *)poses, count);
+}
+
+void halo_world_rt_textures(struct world_rt_texture const *textures, unsigned long count)
+{
+	if (xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_world_rt_textures((struct xgpu_backend_rt_texture const *)textures, count);
+}
+
+void halo_world_ao_mesh_release(unsigned long id)
+{
+	if (xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_world_ao_mesh_release(id);
 }
 
 void halo_world_ao_instances(struct world_ao_instance const *instances, unsigned long count)
@@ -1605,6 +1656,8 @@ enum
 	JOURNAL_PAGES,
 };
 static BOOL journal_recording;
+/* a record playing (halo_gpu_journal_replay): the draws' inputs its own */
+static BOOL journal_playing;
 static void journal_draw(unsigned long op, unsigned long primitive, unsigned long start, unsigned long count,
 	unsigned long base_vertex, unsigned long minimum);
 static void journal_operation(unsigned long op, const void *arguments, unsigned long bytes);
@@ -4572,6 +4625,81 @@ static BOOL cutout_stencil_repeatable(void)
 
 static BOOL per_pixel_lighting(void);
 
+/* ---------- a model's material maps (xgpu.h's XGPU_TEXTURE_MODES_MATERIAL)
+
+port/linux/game/mod_materials.c tells them as a shader_model's part is
+drawn, its base map in texture 0: the draws with that texture 0 lit for
+each pixel with the enhanced dynamic lights sample them (pipeline_derived
+keeps the key's bits only there), until it says again. Sent to the backend
+as they change (material_send), past the stages. */
+static struct
+{
+	unsigned int normal, orm;
+	/* texture 0 as it was told them */
+	const D3DBaseTexture *base;
+	/* sent: the images the backend has, and its sampler */
+	BOOL sent;
+	unsigned int sent_normal, sent_orm;
+	struct xgpu_sampler sent_sampler;
+} material;
+
+void halo_model_material_maps(unsigned int normal_map, unsigned int orm_map)
+{
+	material.normal = normal_map;
+	material.orm = orm_map;
+	material.base = normal_map || orm_map ? device.textures[0] : NULL;
+	/* (none: the backend lets go of the images it had, which may be
+	freed: mod_materials.c) */
+	if (!normal_map && !orm_map && material.sent && (material.sent_normal || material.sent_orm))
+	{
+		memset(&material.sent_sampler, 0, sizeof(material.sent_sampler));
+		xgpu_backend_set_material(&material.sent_sampler, 0, 0);
+		material.sent_normal = material.sent_orm = 0;
+	}
+}
+
+/* the material bits of the draw's pixel key (before pipeline_derived): its
+maps, where texture 0 is the one they were told with (draw_inputs'
+material_modes, taken from it as each draw is made but a record's) */
+static DWORD material_modes_told(void)
+{
+	if (!material.base || device.textures[0] != material.base || !device.textures[0]->Data)
+		return 0;
+	return (material.normal ? XGPU_TEXTURE_MODES_NORMAL_MAP : 0) | (material.orm ? XGPU_TEXTURE_MODES_ORM_MAP : 0);
+}
+
+static DWORD material_modes(void)
+{
+	return inputs.material_modes;
+}
+
+/* the maps to the backend where they changed: filtered as the base map is
+(texture 0's state), repeated */
+static void material_send(void)
+{
+	struct xgpu_sampler sampler;
+
+	/* (a record's draw: its maps' images are not the record's, which knows
+	only that it had them; stand-ins, as the backend draws none) */
+	unsigned int normal = journal_playing ? 0 : material.normal, orm = journal_playing ? 0 : material.orm;
+
+	if (!material_modes())
+		return;
+	sampler_describe(0, TRUE, FALSE, FALSE, &sampler);
+	sampler.address[0] = sampler.address[1] = sampler.address[2] = XGPU_ADDRESS_WRAP;
+	sampler.first_level = 0;
+	if (sampler.mip == XGPU_FILTER_NONE)
+		sampler.mip = XGPU_FILTER_LINEAR;
+	if (material.sent && material.sent_normal == normal && material.sent_orm == orm &&
+		!memcmp(&sampler, &material.sent_sampler, sizeof(sampler)))
+		return;
+	xgpu_backend_set_material(&sampler, normal, orm);
+	material.sent = TRUE;
+	material.sent_normal = normal;
+	material.sent_orm = orm;
+	material.sent_sampler = sampler;
+}
+
 /* the texture stage of the draw's alpha, where it is drawn so; -1 */
 static int cutout_stage(void)
 {
@@ -5202,6 +5330,11 @@ static struct
 	BOOL world_sent;
 	/* the glows: each one's middle and size, its color (the display's) */
 	struct xgpu_dynamic_lights_halos halos;
+	/* display.shadows "ray_traced": the lights that cast shadows, given for
+	the frame's lights next (halo_dynamic_lights_shadowed: xgpu.h's
+	XGPU_DYNAMIC_LIGHTS_SHADOWED's texels, their words; count 0 none) */
+	unsigned int shadowed[XGPU_LIGHT_SHADOWS_CHANNELS][3];
+	int shadowed_count;
 } dynamic_lights;
 
 /* port/linux/game/network_standard.c's: whether the game played lets the
@@ -5416,6 +5549,62 @@ void halo_dynamic_lights_world(const unsigned int (*texels)[4], int count)
 	dynamic_lights.world_sent = FALSE;
 }
 
+/* display.shadows "ray_traced": the lights that cast shadows
+(port/linux/game/dynamic_lights.c), each by its channel of the mask, for the
+frame's lights given next */
+typedef char dynamic_lights_shadowed_fit[HALO_DYNAMIC_LIGHTS_SHADOWED == XGPU_LIGHT_SHADOWS_CHANNELS &&
+	XGPU_DYNAMIC_LIGHTS_SHADOWED + 3 < XGPU_DYNAMIC_LIGHTS_GRID_X * XGPU_DYNAMIC_LIGHTS_GRID_Y ? 1 : -1];
+
+void halo_dynamic_lights_shadowed(const int *indices, const float *disks, const unsigned long *owners, int count)
+{
+	int channel;
+
+	if (count < 0 || !indices || !disks || !owners)
+		count = 0;
+	if (count > XGPU_LIGHT_SHADOWS_CHANNELS)
+		count = XGPU_LIGHT_SHADOWS_CHANNELS;
+	for (channel = 0; channel < count; channel++)
+	{
+		dynamic_lights.shadowed[channel][0] = indices[channel] >= 0 ? (unsigned int)indices[channel] + 1u : 0u;
+		memcpy(&dynamic_lights.shadowed[channel][1], &disks[channel], sizeof(float));
+		dynamic_lights.shadowed[channel][2] = (unsigned int)owners[channel];
+	}
+	dynamic_lights.shadowed_count = count;
+}
+
+/* ... into the clusters' slice of the cells (xgpu.h), of the count of
+lights given: each channel's light, its disk, its owner, and the rays a
+light and whether a temporal technique accumulates the view; taken (none
+the next frame unless given again) */
+static void dynamic_lights_shadowed_texels(int count)
+{
+	unsigned int (*slice)[4] = (unsigned int (*)[4])dynamic_lights.mask[XGPU_DYNAMIC_LIGHTS_GRID_Z];
+	int channel, shadowed = 0;
+
+	for (channel = 0; channel < dynamic_lights.shadowed_count; channel++)
+	{
+		unsigned int light = dynamic_lights.shadowed[channel][0];
+
+		if (!light || light > (unsigned int)count)
+			continue;
+		slice[XGPU_DYNAMIC_LIGHTS_SHADOWED][shadowed] = light;
+		slice[XGPU_DYNAMIC_LIGHTS_SHADOWED + 1][shadowed] = dynamic_lights.shadowed[channel][1];
+		slice[XGPU_DYNAMIC_LIGHTS_SHADOWED + 2][shadowed] = dynamic_lights.shadowed[channel][2];
+		shadowed++;
+	}
+	/* (a temporal technique's accumulation the denoiser: a ray or two a
+	light, turned each frame; else a few, the same each frame, and the mask
+	filtered: xgpu_vulkan_light_shadows.c) */
+	if (shadowed)
+	{
+		BOOL temporal = temporal_upscaling();
+
+		slice[XGPU_DYNAMIC_LIGHTS_SHADOWED + 3][0] = temporal ? 2u : 3u;
+		slice[XGPU_DYNAMIC_LIGHTS_SHADOWED + 3][1] = temporal ? 1u : 0u;
+	}
+	dynamic_lights.shadowed_count = 0;
+}
+
 /* the frame's lights (the game's dynamic_lights.c): where they are, as the
 objects are drawn; the camera's position and axes (the glows face it); the
 clusters each light reaches (each cluster's mask of them) */
@@ -5457,6 +5646,7 @@ void halo_dynamic_lights_set(const struct halo_dynamic_light *lights, int count,
 	memset(dynamic_lights.mask, 0, sizeof(dynamic_lights.mask));
 	if (cluster_masks)
 		memcpy(dynamic_lights.mask[XGPU_DYNAMIC_LIGHTS_GRID_Z], cluster_masks, XGPU_DYNAMIC_LIGHTS_CLUSTERS * 16);
+	dynamic_lights_shadowed_texels(count);
 	if (dynamic_lights.world && !dynamic_lights.world_sent)
 	{
 		xgpu_backend_dynamic_lights_world((const void *)dynamic_lights.world, dynamic_lights.world_count);
@@ -5711,6 +5901,63 @@ static void rt_shadows_prepare(void)
 
 	if (setting && !strcmp(setting, "ray_traced") && xgpu_backend_capabilities.ray_queries)
 		xgpu_backend_rt_shadows(0, 0, &none);
+	/* (and display.contact_shadows', whatever the shadows: either may be
+	chosen in play) */
+	if (config_boolean("display.contact_shadows"))
+		xgpu_backend_contact_shadows(0, 0, &none);
+}
+
+/* display.contact_shadows (port/linux/game/contact_shadows.c): the 3D
+view's targets the pass draws into (FALSE: none, no pass) */
+static BOOL contact_shadows_targets(struct render_target_entry **color, struct render_target_entry **depth)
+{
+	if (!device.gl_ready)
+		return FALSE;
+#ifdef HALO_VR
+	vr_frame_resume();
+	/* (the eyes' pass, or the flat screen's) */
+	if (vr_gl.pass != HALO_VR_PASS_NONE)
+		return FALSE;
+#endif
+	*color = render_target_get(device.render_target);
+	*depth = render_target_get(device.depth_stencil);
+	return *color && *depth && (*depth)->target.depth && (*color)->target.layers <= 1;
+}
+
+/* ... the window's light, before the classic shadows' receivers: a record
+of no casters into the targets (the pass, after them, keeps the lesser of
+what they left and this light times its own shadow) */
+void halo_contact_shadows_light(void)
+{
+	static struct xgpu_rt_shadows none;
+	struct render_target_entry *color, *depth;
+
+	if (contact_shadows_targets(&color, &depth))
+		xgpu_backend_contact_shadows(color->target.number, depth->target.number, &none);
+}
+
+/* ... and the window's casters, after the receivers, as halo_rt_shadows
+hands them, with any backend */
+void halo_contact_shadows(struct rt_shadow_caster const *casters, int count, float const camera[3])
+{
+	static struct xgpu_rt_shadows shadows;
+	struct xgpu_dynamic_lights_halos const *halos = &dynamic_lights.halos;
+	struct render_target_entry *color, *depth;
+
+	if (!contact_shadows_targets(&color, &depth))
+		return;
+	if (count < 0)
+		count = 0;
+	if (count > XGPU_CONTACT_SHADOWS_CASTERS)
+		count = XGPU_CONTACT_SHADOWS_CASTERS;
+	shadows.count = count;
+	memcpy(shadows.casters, casters, (size_t)count * sizeof(shadows.casters[0]));
+	memcpy(shadows.projection, halos->projection, sizeof(shadows.projection));
+	memcpy(shadows.viewport_scale, halos->viewport_scale, sizeof(shadows.viewport_scale));
+	memcpy(shadows.viewport_offset, halos->viewport_offset, sizeof(shadows.viewport_offset));
+	shadows.screen_offset = (float)UI_OFFSET;
+	memcpy(shadows.camera, camera, sizeof(shadows.camera));
+	xgpu_backend_contact_shadows(color->target.number, depth->target.number, &shadows);
 }
 
 /* display.per_pixel_lighting: the model lighting programs' draws are lit for
@@ -5762,6 +6009,17 @@ void halo_effect_soft(int soft)
 int halo_soft_effects_drawn(void)
 {
 	return xgpu_backend_capabilities.soft_effects != 0;
+}
+
+/* (display.contact_shadows: the Vulkan backend's pass; Metal draws none
+yet) */
+int halo_contact_shadows_drawn(void)
+{
+#ifdef HALO_METAL
+	return 0;
+#else
+	return xgpu_backend_capabilities.largest_target != 0;
+#endif
 }
 
 int halo_temporal_upscale_drawn(void)
@@ -6040,6 +6298,10 @@ static void pipeline_derived(const struct xgpu_draw_derived *derived, struct xgp
 	key->pixel.ambient_occlusion = derived->ambient_occlusion;
 	key->pixel.texture_modes = (key->pixel.texture_modes & ~XGPU_TEXTURE_MODES_LIGHTMAP_CUBIC) |
 		(derived->lightmap_cubic ? XGPU_TEXTURE_MODES_LIGHTMAP_CUBIC : 0);
+	/* (a model's material maps: only lit for each pixel with the enhanced
+	dynamic lights, material_modes) */
+	if (!derived->per_pixel_lighting || derived->dynamic_lights != XGPU_DYNAMIC_LIGHTS_MODEL)
+		key->pixel.texture_modes &= ~XGPU_TEXTURE_MODES_MATERIAL;
 }
 
 /* a draw as no setting changes it (key: before xgpu_draw_derive) to the
@@ -6243,6 +6505,8 @@ struct retained_context
 	int32_t sampled_view, screen_view;
 	struct draw_inputs inputs;
 	uint32_t cutout_depth, lights_unreached, model_unreached, per_pixel, lights_active, world_ao, hud_meter;
+	/* (a model's material maps: material_modes, and their images) */
+	uint32_t material_modes, material_normal, material_orm;
 	int32_t hdr_mode, hdr_boost;
 	/* display.temporal_aa's LOD bias (draw_lod_bias: its samplers') */
 	float lod_bias;
@@ -6544,6 +6808,12 @@ static BOOL retained_context_make(struct retained_context *context, struct verte
 	RETAINED_TAKE(world_ao, flag);
 	flag = xgpu_texture_hud_meter() != 0;
 	RETAINED_TAKE(hud_meter, flag);
+	number = material_modes();
+	RETAINED_TAKE(material_modes, (uint32_t)number);
+	number = number ? material.normal : 0;
+	RETAINED_TAKE(material_normal, (uint32_t)number);
+	number = material_modes() ? material.orm : 0;
+	RETAINED_TAKE(material_orm, (uint32_t)number);
 	number = hdr.mode;
 	RETAINED_TAKE(hdr_mode, number);
 	number = hdr.boost;
@@ -6894,6 +7164,11 @@ static BOOL prepare_draw(BOOL immediate, unsigned long primitive)
 				skip++;
 		}
 	}
+	/* (a model's material maps, where the draw may sample them: the draw's
+	input, but a record's as it plays) */
+	if (!journal_playing)
+		inputs.material_modes = (uint32_t)material_modes_told();
+	material_send();
 	/* (debug.retained_draws: prepared as an earlier draw was) */
 	{
 		int found = retained_draw_find(program, immediate);
@@ -6971,6 +7246,9 @@ static BOOL prepare_draw(BOOL immediate, unsigned long primitive)
 	pixels, soft, its fade its depth test: soft_effect_key) */
 	if (key.vr_effect == 1 && inputs.soft_group == 2 && xgpu_effect_untested(key.texture_modes, key.sampler_type[0]))
 		pipeline_key.depth_test = 0;
+	/* (a model's material maps: kept by pipeline_derived where they are
+	drawn; not the manifest's, which records the draw as the map has it) */
+	pipeline_key.pixel.texture_modes |= material_modes();
 	/* ...and what the settings make of it as they are now: its targets'
 	samples and format, its alpha test (a sample mask, where the backend
 	has one), its tag (display.hdr: from its blend), and its lighting
@@ -10590,8 +10868,9 @@ group, the stages' texture regions and the high-res text's atlas as itself;
 11: a view the screen's size played back at the screen's size now,
 JOURNAL_VIEW_SCREEN; 12: the front end's inputs whole, struct draw_inputs;
 13: a stream's memory by its geometry's name and offset, #1169; 14: the
-objects' span for display.temporal_aa, draw_inputs' motion_objects) */
-#define JOURNAL_FORM 14
+objects' span for display.temporal_aa, draw_inputs' motion_objects; 15: a model's material maps' bits,
+draw_inputs' material_modes) */
+#define JOURNAL_FORM 15
 
 unsigned int halo_gpu_journal_form(void)
 {
@@ -11045,8 +11324,10 @@ int halo_gpu_journal_replay(const unsigned int *words, unsigned int count, const
 	journal.motion_objects = FALSE;
 	memset(&journal.last, 0, sizeof(journal.last));
 	journal_prefetch_begin((const uint32_t *)words, count);
+	journal_playing = TRUE;
 	well_formed = journal_read((const uint32_t *)words, count, &journal.last, PLATFORM_CONTIGUOUS_SIZE,
 		MIRROR_PAGE_SIZE, &reader);
+	journal_playing = FALSE;
 	journal_prefetch_end();
 	journal_motion_span(FALSE);
 	if (journal.motion)

@@ -207,7 +207,7 @@ and the previous frame's past them, as the backends keep them
 a MOTION has come, but a render scale's stretch's) */
 struct host_render_draw_state
 {
-	struct host_render_texture_stage stages[4];
+	struct host_render_texture_stage stages[XGPU_STREAM_TEXTURE_STAGES];
 	struct host_render_vertex_input input;
 	float immediate_attributes[16][4];
 	struct xgpu_stream_dynamic_state dynamic;
@@ -281,6 +281,7 @@ static const uint32_t record_minimum[XGPU_STREAM_RECORD_TYPES] =
 	[XGPU_STREAM_PASS_TIMES] = sizeof(struct xgpu_stream_value),
 	[XGPU_STREAM_MOTION] = sizeof(struct xgpu_stream_motion),
 	[XGPU_STREAM_RT_SHADOWS] = sizeof(struct xgpu_stream_rt_shadows),
+	[XGPU_STREAM_CONTACT_SHADOWS] = sizeof(struct xgpu_stream_rt_shadows),
 	[XGPU_STREAM_PANINI] = sizeof(struct xgpu_stream_panini),
 	[XGPU_STREAM_WORLD_AO_WINDOW] = sizeof(struct xgpu_stream_world_ao_window),
 	[XGPU_STREAM_WORLD_AO_FIELD] = sizeof(struct xgpu_stream_world_ao_field),
@@ -808,13 +809,17 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 		break;
 	}
 	case XGPU_STREAM_RT_SHADOWS:
+	case XGPU_STREAM_CONTACT_SHADOWS:
 	{
 		const struct xgpu_stream_rt_shadows *shadows = (const void *)start;
 
 		if (shadows->count < 0 || shadows->count > XGPU_STREAM_RT_SHADOWS_CASTERS ||
 			(uint32_t)shadows->count * sizeof(shadows->casters[0]) > size - sizeof(*shadows))
 			return XGPU_STREAM_ERROR_RECORD;
-		CALL(rt_shadows, shadows);
+		if (type == XGPU_STREAM_RT_SHADOWS)
+			CALL(rt_shadows, shadows);
+		else
+			CALL(contact_shadows, shadows);
 		break;
 	}
 	case XGPU_STREAM_WORLD_AO_PREPASS:
@@ -861,7 +866,19 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 		const struct xgpu_stream_world_ao_mesh *mesh = (const void *)start;
 
 		if (mesh->id >= XGPU_STREAM_WORLD_AO_MESHES || mesh->count > XGPU_STREAM_WORLD_AO_MESH_TRIANGLES ||
-			(!mesh->id && mesh->count) || (uint64_t)mesh->count * 36u != mesh->size ||
+			(!mesh->id && mesh->kind != XGPU_WORLD_AO_MESH_TEXTURES && mesh->kind != XGPU_WORLD_AO_MESH_POSES &&
+				(mesh->count || mesh->kind != XGPU_WORLD_AO_MESH_TRIANGLES)) ||
+			(mesh->id && (mesh->kind == XGPU_WORLD_AO_MESH_TEXTURES || mesh->kind == XGPU_WORLD_AO_MESH_POSES)) ||
+			(mesh->kind == XGPU_WORLD_AO_MESH_TRIANGLES && (uint64_t)mesh->count * 36u != mesh->size) ||
+			(mesh->kind == XGPU_WORLD_AO_MESH_RELEASE && (mesh->count || mesh->size)) ||
+			(mesh->kind == XGPU_WORLD_AO_MESH_TEXTURES &&
+				(mesh->count > XGPU_WORLD_RT_TEXTURES || (uint64_t)mesh->count * sizeof(struct xgpu_world_rt_texture) !=
+					mesh->size)) ||
+			((mesh->kind == XGPU_WORLD_AO_MESH_INDEXED || mesh->kind == XGPU_WORLD_AO_MESH_SKINNED) &&
+				mesh->size < sizeof(struct xgpu_world_rt_mesh)) ||
+			(mesh->kind == XGPU_WORLD_AO_MESH_POSES &&
+				(mesh->count > XGPU_WORLD_RT_POSES || (uint64_t)mesh->count * sizeof(struct xgpu_world_rt_pose) != mesh->size)) ||
+			mesh->kind > XGPU_WORLD_AO_MESH_POSES ||
 			(mesh->size && !data_inside(decoder, start, size, mesh->data, mesh->size)))
 			return XGPU_STREAM_ERROR_BOUNDS;
 		CALL(world_ao_mesh, mesh);
@@ -934,7 +951,7 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 		const unsigned char *end = start + size;
 		int stage;
 
-		for (stage = 0; stage < 4; stage++)
+		for (stage = 0; stage < XGPU_STREAM_TEXTURE_STAGES; stage++)
 		{
 			struct host_render_texture_stage *to = &decoder->state.stages[stage];
 			uint32_t level_bytes;

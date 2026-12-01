@@ -30,6 +30,7 @@ lights' cells' upload put aside before a draw that reads them).
 */
 
 #include "../xgpu_vulkan.c"
+#include "../xgpu_vulkan_gpu.c"
 #include "../xgpu_vulkan_post.c"
 #include "../xgpu_vulkan_post_shaders.c"
 #include "../xgpu_vulkan_inspect_shader.c"
@@ -47,6 +48,30 @@ device has neither present wait nor display timing) */
 void host_render_stream_display_paced(int paced)
 {
 	(void)paced;
+}
+
+/* the texture cache (xgpu_vulkan_textures.c), which the ray-traced
+scene's textures' slots look their images up in: none here (the slots
+stand in) */
+struct xgpu_vulkan_image *xgpu_vulkan_textures_get(const struct xgpu_stream_texture_stage *stage)
+{
+	(void)stage;
+	return NULL;
+}
+
+struct xgpu_vulkan_image *xgpu_vulkan_textures_header(uint32_t header)
+{
+	(void)header;
+	return NULL;
+}
+
+/* the ray-traced scene's skinning's shader (xgpu_vulkan_stream.c): none
+here, no skinned object traced */
+int xgpu_vulkan_rt_skin_shader(uint32_t **words, uint32_t *count)
+{
+	(void)words;
+	(void)count;
+	return 0;
 }
 
 /* display.temporal_aa "fsr" (xgpu_vulkan_fsr.c): not made over the fake
@@ -163,7 +188,7 @@ static VkRenderingAttachmentInfo began_color, began_depth, began_stencil;
 static VkClearAttachment cleared[2];
 static VkClearRect cleared_rect;
 static VkImageViewCreateInfo last_view;
-static VkDescriptorImageInfo written_images[4];
+static VkDescriptorImageInfo written_images[XGPU_VULKAN_TEXTURES];
 static VkFormatFeatureFlags depth24_features, depth32_features, stencil8_features;
 static unsigned int capability_errors;
 static unsigned int ended_queries;
@@ -274,7 +299,7 @@ static void VKAPI_CALL fake_update(VkDevice device, uint32_t count, const VkWrit
 	uint32_t index;
 
 	(void)device; (void)copies; (void)copy;
-	assert(count == 4);
+	assert(count == XGPU_VULKAN_TEXTURES);
 	set_updates++;
 	for (index = 0; index < count; index++)
 	{
@@ -829,7 +854,7 @@ the slot's pools is written, kept for nothing. */
 static void texture_sets_test(void)
 {
 	static struct xgpu_vulkan_image first, second;
-	struct xgpu_vulkan_texture a[4], b[4];
+	struct xgpu_vulkan_texture a[XGPU_VULKAN_TEXTURES], b[XGPU_VULKAN_TEXTURES];
 	VkDescriptorPool pools[2] = { (VkDescriptorPool)(uintptr_t)7, (VkDescriptorPool)(uintptr_t)8 };
 	VkDescriptorSet set_a, set_b, set;
 	struct slot *slot;
@@ -950,7 +975,7 @@ static VkRenderingAttachmentInfo post_began_depth[4], post_began_stencil[4];
 static VkPipelineDepthStencilStateCreateInfo post_stencils[POST_PIPELINES_MOST];
 static uint32_t post_begins, post_draws, post_updates, post_masks[POST_PIPELINES_MOST], post_pipelines;
 static VkSampleCountFlagBits post_pipeline_samples[POST_PIPELINES_MOST];
-static VkDescriptorImageInfo post_sampled[4][4];
+static VkDescriptorImageInfo post_sampled[4][XGPU_VULKAN_TEXTURES];
 static VkViewport post_viewports[4];
 static VkRect2D post_scissors[4];
 static uint32_t post_offsets[4][2];
@@ -1067,7 +1092,7 @@ static void VKAPI_CALL post_update(VkDevice device, uint32_t count, const VkWrit
 	uint32_t index;
 
 	(void)device; (void)copies; (void)copy;
-	assert(count == 4 && post_updates < 4);
+	assert(count == XGPU_VULKAN_TEXTURES && post_updates < 4);
 	for (index = 0; index < count; index++)
 		post_sampled[post_updates][index] = *writes[index].pImageInfo;
 	post_updates++;
@@ -2349,7 +2374,7 @@ static void VKAPI_CALL hdr_update(VkDevice device, uint32_t count, const VkWrite
 		hdr_event('U');
 		return;
 	}
-	assert(count == 4);
+	assert(count == XGPU_VULKAN_TEXTURES);
 	hdr_event('T');
 }
 
@@ -3903,13 +3928,33 @@ resolve, a draw in the pass that drew the samples (no new rendering, before
 its end) reads them as its input and writes all of them, every channel,
 into its 4 samples of its format, the samples its metrics' x; the targets
 bound before stay bound. The negative control: a device with no local
-reads resolves as before, drawing nothing. */
+reads resolves as before, drawing nothing. Its program writes an edge's
+pixels alone: it discards (OpKill) a pixel whose samples are alike, the
+most of the view, which a draw writing every pixel's samples made the
+most of MSAA 4x's cost on the desktop's GPUs; the negative control, the
+clear's program, which writes every pixel, has none. */
+static int spirv_has_kill(const struct xgpu_vulkan_post_module *module)
+{
+	size_t at = 5;
+
+	while (at < module->count && module->words[at] >> 16)
+	{
+		if ((module->words[at] & 0xffff) == 252 /* OpKill */)
+			return 1;
+		at += module->words[at] >> 16;
+	}
+	return 0;
+}
+
 static void resolve_light_test(void)
 {
 	static struct xgpu_vulkan_image samples, resolved;
 	const float *uniforms;
 	const char *drawn;
 	int reads;
+
+	assert(spirv_has_kill(&xgpu_vulkan_post_programs[XGPU_VULKAN_POST_RESOLVE_LIGHT]));
+	assert(!spirv_has_kill(&xgpu_vulkan_post_clear));
 
 	for (reads = 1; reads >= 0; reads--)
 	{

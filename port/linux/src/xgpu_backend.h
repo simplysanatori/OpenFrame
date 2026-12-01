@@ -256,6 +256,25 @@ _INSTANCES): a mesh of the scene, count triangles of nine floats (id 0:
 every mesh let go of), and the frame's instances of them */
 struct xgpu_world_ao_instance;
 void xgpu_backend_world_ao_mesh(unsigned long id, unsigned long count, const float *triangles);
+/* ... one mesh let go of alone (its id not given again this map) */
+void xgpu_backend_world_ao_mesh_release(unsigned long id);
+/* ... an indexed mesh, with what a ray's hit reads of it (xgpu_stream.h's
+struct xgpu_world_rt_mesh and what follows it, size bytes), and texture
+slots for its materials: each an Xbox texture's header (NULL none) or an
+image (xgpu_images.h: 0 none; neither empties the slot) */
+struct xgpu_backend_rt_texture
+{
+	unsigned long slot;
+	const void *header;
+	unsigned int image;
+};
+void xgpu_backend_world_ao_mesh_indexed(unsigned long id, const void *data, unsigned long size);
+/* ... a skinned mesh (the same, its vertices' skinning after it), and the
+frame's poses (xgpu_stream.h's struct xgpu_world_rt_pose) */
+struct xgpu_world_rt_pose;
+void xgpu_backend_world_rt_skinned_mesh(unsigned long id, const void *data, unsigned long size);
+void xgpu_backend_world_rt_poses(const struct xgpu_world_rt_pose *poses, unsigned long count);
+void xgpu_backend_world_rt_textures(const struct xgpu_backend_rt_texture *textures, unsigned long count);
 void xgpu_backend_world_ao_instances(const struct xgpu_world_ao_instance *instances, unsigned long count);
 BOOL xgpu_backend_display_hdr(float *headroom);
 BOOL xgpu_backend_display_white(float *nits);
@@ -412,6 +431,11 @@ struct xgpu_texture_source
 };
 
 void xgpu_backend_set_textures(const struct xgpu_texture_source stages[4]);
+/* a model's material maps (xgpu.h's XGPU_TEXTURE_MODES_MATERIAL): its
+normal map and its occlusion, roughness and metalness map, images
+(xgpu_images.h: 0 none), sampled so, for the draws whose pixel key asks for
+them; kept until set again */
+void xgpu_backend_set_material(const struct xgpu_sampler *sampler, unsigned int normal_map, unsigned int orm_map);
 /* (the front end's kept draws: d3d8_device.c's retained_draw_find) the
 same, the stages as the backend describes them kept in kept: described
 once in a frame of the textures' replacements (frame:
@@ -862,6 +886,20 @@ struct xgpu_rt_shadows
 };
 
 void xgpu_backend_rt_shadows(xgpu_target color, xgpu_target depth, const struct xgpu_rt_shadows *shadows);
+
+/* display.contact_shadows (port/linux/game/contact_shadows.c;
+docs/dynamic-shadows-plan.md, stage 2): the same casters' short, sharp
+shadows on the level found from the depth alone (a march toward each
+one's light in screen space), for any backend, where display.shadows is
+not "ray_traced"; the first XGPU_CONTACT_SHADOWS_CASTERS of them. A record
+of no casters while a map is prepared makes the pass's pipeline. In play,
+a window's record of no casters comes before the classic shadows'
+receivers: the backend takes the light then (a copy of the view), and the
+record of its casters, after them, writes the lesser of what the receivers
+left and that light times the contact shadow, so a pixel in both shadows
+is darkened by the darker one alone. */
+#define XGPU_CONTACT_SHADOWS_CASTERS 48
+void xgpu_backend_contact_shadows(xgpu_target color, xgpu_target depth, const struct xgpu_rt_shadows *shadows);
 
 /* ---------- the VR mode (HALO_VR; vr.h): the backend's part
 

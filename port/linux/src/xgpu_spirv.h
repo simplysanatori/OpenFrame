@@ -54,6 +54,10 @@ The conventions (SPIR-V 1.3, Vulkan 1.1):
 #define XGPU_SPIRV_BINDING_DYNAMIC_LIGHT_CELLS 3
 #define XGPU_SPIRV_BINDING_SAMPLES 4
 #define XGPU_SPIRV_SET_TEXTURES 1
+/* (a model's material maps, past the four stages: xgpu.h's
+XGPU_TEXTURE_MODES_NORMAL_MAP, _ORM_MAP; 2D, at texture 0's coordinates) */
+#define XGPU_SPIRV_BINDING_NORMAL_MAP 4
+#define XGPU_SPIRV_BINDING_ORM_MAP 5
 /* display.hdr: the pixel a draw blends over in its shader (its tag's
 XGPU_HDR_SHADER_BLENDS, xgpu_hdr.h), the colour attachment read as input
 attachment 0 at binding 0 (VK_KHR_dynamic_rendering_local_read) */
@@ -67,6 +71,19 @@ combined image sampler, 3D, linear, clamped to its edge) and its table of
 cells (3D, RGBA8, read with texelFetch), and the window's block (a uniform
 buffer) */
 #define XGPU_SPIRV_SET_OCCLUSION 3
+/* (with ray queries) what a ray's hit reads (xgpu_vulkan_rt.c's hit set):
+the hit table, a storage buffer of words, and XGPU_WORLD_RT_TEXTURES
+textures' slots, sampled at an alpha-tested candidate */
+#define XGPU_SPIRV_SET_RT_HITS 4
+#define XGPU_SPIRV_BINDING_RT_HIT_TABLE 0
+#define XGPU_SPIRV_BINDING_RT_HIT_TEXTURES 1
+/* (its layout: the meshes' records, four words each, then the materials'
+from XGPU_SPIRV_RT_HIT_MATERIALS, sixteen each; the textures' slots; the
+level an alpha map is sampled at) */
+#define XGPU_SPIRV_RT_HIT_MESHES 4096u
+#define XGPU_SPIRV_RT_HIT_MATERIALS (4096u * 4u)
+#define XGPU_SPIRV_RT_HIT_TEXTURES 512u
+#define XGPU_SPIRV_RT_HIT_LEVEL 1.0f
 #define XGPU_SPIRV_BINDING_WORLD_SDF 1
 #define XGPU_SPIRV_BINDING_WORLD_AO 2
 #define XGPU_SPIRV_BINDING_WORLD_SDF_TABLE 3
@@ -99,6 +116,10 @@ clamped: xgpu.h's XGPU_WORLD_CASCADE*) */
 acceleration structure, which the occlusion's pass made with ray queries
 reads: xgpu_stream.h's WORLD_AO_MESH, _INSTANCES) */
 #define XGPU_SPIRV_BINDING_WORLD_AO_SCENE 8
+/* (display.shadows "ray_traced": the dynamic lights' shadows' mask, which
+the surfaces found once a pixel read, a channel a light: a 2D image of
+four bytes, read by texel; xgpu.h's XGPU_DYNAMIC_LIGHTS_SHADOWED) */
+#define XGPU_SPIRV_BINDING_LIGHT_SHADOWS 9
 
 /* the locations of what the vertex shader hands the pixel shader */
 enum
@@ -355,6 +376,48 @@ and the casters' count), the casters (2 vec4 each) at the constants', the
 ray-traced scene at the occlusion set's; its colour the light the pixel
 keeps, which the blend multiplies it by */
 BOOL xgpu_spirv_rt_shadows_pass(const struct xgpu_spirv_options *options, struct xgpu_spirv_module *module);
+
+/* the ray-traced scene's instances' masks (xgpu_stream.h's
+XGPU_WORLD_AO_INSTANCE_*): the structure, objects, the first-person weapon
+(drawn in a view of its own: no world ray meets it), and the local
+player's own body in first person (which casts shadows, and nothing else
+sees); the rays' masks: the occlusion's (the structure and objects), the
+shadows' (and the player's body) */
+#define XGPU_SPIRV_RT_MASK_AO 0x03u
+#define XGPU_SPIRV_RT_MASK_SHADOWS 0x0Bu
+
+/* the ray-traced scene's skinning (xgpu_vulkan_rt.c): a compute shader of
+XGPU_SPIRV_RT_SKIN_GROUP invocations a group, one a vertex (x) of a job
+(y), its set 0 three storage buffers of words: the skinned meshes' rest
+vertices (five words each: position, nodes, weight), the frame's jobs
+(four words each: the mesh's first rest word, its vertices, its matrices'
+first word in the same buffer, the first word its positions go to) and
+matrices (twelve words a node, at most XGPU_SPIRV_RT_SKIN_NODES), and the
+skinned positions (three words a vertex) */
+#define XGPU_SPIRV_RT_SKIN_GROUP 64u
+#define XGPU_SPIRV_RT_SKIN_NODES 64u
+#define XGPU_SPIRV_RT_SKIN_RESTS 0
+#define XGPU_SPIRV_RT_SKIN_FRAME 1
+#define XGPU_SPIRV_RT_SKIN_OUT 2
+BOOL xgpu_spirv_rt_skin(struct xgpu_spirv_module *module);
+
+/* display.shadows "ray_traced": the dynamic lights' shadows (xgpu.h's
+XGPU_DYNAMIC_LIGHTS_SHADOWED), passes drawn with world_ao_pass's vertex
+shader after the pre-pass, its uniforms (struct xgpu_world_ao_pass: the
+camera, the corners, the frame) and its inputs at
+XGPU_SPIRV_WORLD_AO_PASS_INPUTS, the enhanced lights' block and cells at the
+draw set's, the occlusion set (its block's camera; the ray-traced scene).
+_TRACE: each pixel's view of each shadowed light's disk, a few rays by ray
+queries (options' ray_queries), a channel a light; _FILTER: the trace's mask
+(at XGPU_SPIRV_WORLD_AO_PASS_HISTORY) averaged over the 3x3 pixels about
+each of the same surface (where no temporal technique accumulates it).
+FALSE if out of memory. */
+enum
+{
+	XGPU_SPIRV_LIGHT_SHADOWS_TRACE,
+	XGPU_SPIRV_LIGHT_SHADOWS_FILTER,
+};
+BOOL xgpu_spirv_light_shadows_pass(int pass, const struct xgpu_spirv_options *options, struct xgpu_spirv_module *module);
 
 /* the enhanced dynamic lights' glows (xgpu_backend.h's
 xgpu_backend_dynamic_lights_halos):

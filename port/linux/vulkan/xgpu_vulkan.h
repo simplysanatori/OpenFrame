@@ -90,6 +90,18 @@ struct xgpu_vulkan_output
 	float levels;
 };
 
+/* an adapter as Windows' DXGI describes it (xgpu_vulkan_options.adapters) */
+struct xgpu_vulkan_adapter
+{
+	char name[128];
+	unsigned vendor;
+	/* the PCI device ID (DXGI's DeviceId, Vulkan's deviceID) */
+	unsigned device;
+	unsigned long long dedicated_memory;
+	unsigned char luid[8];
+	int software;
+};
+
 struct xgpu_vulkan_options
 {
 	/* the instance extensions the window's surface needs (SDL's), count of
@@ -127,6 +139,17 @@ swapchain takes where the surface has it (0: the swap interval's choice) */
 	/* debug.gpu_stats: display.low_latency's statistics logged too
 	(xgpu_vulkan_pacing.c) */
 	int statistics;
+	/* display.gpu ("auto", NULL: the rule of xgpu_vulkan_gpu.h; or a
+	device's index or a part of its name); and the LUID of the adapter that
+	drives the window's monitor, where it is known (Windows' DXGI) */
+	const char *gpu;
+	int display_luid_known;
+	unsigned char display_luid[8];
+	/* the adapters Windows' DXGI lists (none elsewhere), logged beside the
+	loader's devices: one Windows has that Vulkan does not list is told
+	(#1283) */
+	const struct xgpu_vulkan_adapter *adapters;
+	int adapter_count;
 	/* OpenXR owns device selection and augments device creation. NULL for
 	the desktop path. These callbacks run before the render thread starts. */
 	VkResult (*create_instance)(PFN_vkGetInstanceProcAddr, const VkInstanceCreateInfo *,
@@ -621,6 +644,9 @@ struct xgpu_vulkan_texture
 	uint8_t kind;
 	VkSampler sampler;
 };
+/* a draw's textures: the four stages', then a model's material maps
+(xgpu_spirv.h's XGPU_SPIRV_BINDING_NORMAL_MAP, _ORM_MAP; none: stand-ins) */
+#define XGPU_VULKAN_TEXTURES 6
 
 enum
 {
@@ -661,7 +687,7 @@ struct xgpu_vulkan_draw
 	struct xgpu_vulkan_range vertices[XGPU_VULKAN_BINDINGS];
 	struct xgpu_vulkan_range indices;
 	struct xgpu_vulkan_range constants, uniforms;
-	struct xgpu_vulkan_texture textures[4];
+	struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES];
 	uint32_t count, first_index;
 	int32_t vertex_offset;
 };
@@ -684,6 +710,11 @@ the input attachment is binding 0) */
 #define XGPU_VULKAN_BINDING_STORE 1
 
 #define XGPU_VULKAN_SET_OCCLUSION 3
+/* (where the device has ray queries) what their hits read: the hit table
+(a storage buffer) and the textures' slots (xgpu_vulkan_rt.c) */
+#define XGPU_VULKAN_SET_RT_HITS 4
+#define XGPU_VULKAN_BINDING_RT_HIT_TABLE 0
+#define XGPU_VULKAN_BINDING_RT_HIT_TEXTURES 1
 #define XGPU_VULKAN_BINDING_WORLD_SDF 1
 #define XGPU_VULKAN_BINDING_WORLD_AO 2
 #define XGPU_VULKAN_BINDING_WORLD_SDF_TABLE 3
@@ -700,6 +731,27 @@ found) */
 /* (and, where the device has ray queries, the ray-traced scene's top-level
 acceleration structure: xgpu_vulkan_rt_scene) */
 #define XGPU_VULKAN_BINDING_WORLD_AO_SCENE 8
+/* (and display.shadows "ray_traced"'s dynamic lights' shadows' mask, which
+the surfaces found once a pixel read: a 2D image of four bytes, a channel a
+light, read by texel, a 1x1 of every light seen where none is traced;
+xgpu.h's XGPU_DYNAMIC_LIGHTS_SHADOWED) */
+#define XGPU_VULKAN_BINDING_LIGHT_SHADOWS 9
+struct xgpu_world_ao_pass;
+/* the mask the occlusion's sets name from now on (NULL: the stand-in), and
+whether they name this one */
+void xgpu_vulkan_light_shadows_set(struct xgpu_vulkan_image *image);
+int xgpu_vulkan_light_shadows_bound(const struct xgpu_vulkan_image *image);
+/* display.shadows "ray_traced"'s passes (xgpu_vulkan_light_shadows.c): their
+pipelines made as a map's are (ray queries: the device has them), and the
+passes drawn after the pre-pass (its inputs, of the window's target's
+size, and its pass's uniforms) for the shadowed lights (the cells' texels
+from xgpu.h's XGPU_DYNAMIC_LIGHTS_SHADOWED: none, no pass), their mask then
+what the surfaces read until the next pre-pass begins
+(xgpu_vulkan_light_shadows_end: the stand-in) */
+void xgpu_vulkan_light_shadows_prepare(int ray_queries);
+void xgpu_vulkan_light_shadows_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass *pass,
+	const uint32_t (*shadowed)[4]);
+void xgpu_vulkan_light_shadows_end(void);
 struct xgpu_world_ao_block;
 /* the stand-ins and the sampler made (the core's start): 0 if they cannot be */
 int xgpu_vulkan_world_ao_create(void);
@@ -744,6 +796,30 @@ the occlusion set names (the latest built, else an empty one; VK_NULL_HANDLE
 without ray queries), read by the work recorded now */
 struct xgpu_world_ao_instance;
 void xgpu_vulkan_rt_mesh(uint32_t id, uint32_t count, const float *triangles);
+/* ... one mesh let go of alone (its structure once the GPU is past the work
+recorded so far) */
+void xgpu_vulkan_rt_mesh_release(uint32_t id);
+/* ... an indexed mesh, with what a ray's hit reads of it (xgpu_stream.h's
+struct xgpu_world_rt_mesh: size bytes at data, checked whole), and the
+textures' slots its materials name */
+struct xgpu_world_rt_texture;
+void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, int skinned);
+/* ... and the frame's poses of skinned objects (xgpu_stream.h's struct
+xgpu_world_rt_pose), which its instances name */
+struct xgpu_world_rt_pose;
+void xgpu_vulkan_rt_poses(const struct xgpu_world_rt_pose *poses, uint32_t count);
+void xgpu_vulkan_rt_textures(const struct xgpu_world_rt_texture *textures, uint32_t count);
+/* the hit set (XGPU_VULKAN_SET_RT_HITS): its layout, which the pipelines'
+layout holds where the device has ray queries, and the set the draws that
+trace bind beside the occlusion's (its hit table and textures as they are
+now), read by the work recorded now */
+VkDescriptorSetLayout xgpu_vulkan_rt_hit_layout(void);
+/* (xgpu_vulkan_stream.c's, for xgpu_vulkan_rt.c) the skinning's compute
+shader (xgpu_spirv.h's xgpu_spirv_rt_skin: its words, which the caller
+frees; 0 none), of XGPU_VULKAN_RT_SKIN_GROUP invocations a group */
+#define XGPU_VULKAN_RT_SKIN_GROUP 64u
+int xgpu_vulkan_rt_skin_shader(uint32_t **words, uint32_t *count);
+VkDescriptorSet xgpu_vulkan_rt_hit_set(void);
 void xgpu_vulkan_rt_instances(const struct xgpu_world_ao_instance *instances, uint32_t count);
 int xgpu_vulkan_rt_build(void);
 VkAccelerationStructureKHR xgpu_vulkan_rt_scene(void);
@@ -755,6 +831,8 @@ struct xgpu_vulkan_rt_device
 	PFN_vkGetDeviceProcAddr get_device_proc_addr;
 	VkPhysicalDeviceMemoryProperties memory;
 	uint32_t scratch_alignment;
+	/* a timestamp's nanoseconds on the queue (0: no timestamps there) */
+	float timestamp_period;
 };
 int xgpu_vulkan_rt_create(const struct xgpu_vulkan_rt_device *device);
 void xgpu_vulkan_rt_destroy(void);
