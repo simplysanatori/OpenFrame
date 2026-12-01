@@ -124,6 +124,7 @@ float host_app_render_scale(void);
 	F(vkCmdPipelineBarrier) F(vkCmdBeginRendering) F(vkCmdEndRendering) F(vkCmdBindPipeline) F(vkCmdSetViewport) \
 	F(vkCmdSetScissor) F(vkCmdSetDepthBias) F(vkCmdSetBlendConstants) F(vkCmdSetStencilReference) \
 	F(vkCmdSetPrimitiveTopology) F(vkCmdBindVertexBuffers) F(vkCmdBindIndexBuffer) F(vkCmdBindDescriptorSets) \
+	F(vkCmdPushDescriptorSetKHR) \
 	F(vkCmdDraw) F(vkCmdDrawIndexed) F(vkCmdClearAttachments) F(vkCmdCopyBuffer) F(vkCmdCopyBufferToImage) \
 	F(vkCmdCopyImageToBuffer) F(vkCmdCopyImage) F(vkCmdBlitImage) F(vkCmdResolveImage) F(vkCmdClearColorImage) \
 	F(vkCmdClearDepthStencilImage) F(vkCmdBeginQuery) F(vkCmdEndQuery) F(vkCmdWriteTimestamp) \
@@ -205,6 +206,8 @@ WATCHED_VOID(BIND_PIPELINE, vkCmdBindPipeline, (VkCommandBuffer a, VkPipelineBin
 	(a, b, c))
 WATCHED_VOID(BIND_DESCRIPTORS, vkCmdBindDescriptorSets, (VkCommandBuffer a, VkPipelineBindPoint b, VkPipelineLayout c, uint32_t d, uint32_t e, const VkDescriptorSet *f, uint32_t g, const uint32_t *h),
 	(a, b, c, d, e, f, g, h))
+WATCHED_VOID(BIND_DESCRIPTORS, vkCmdPushDescriptorSetKHR, (VkCommandBuffer a, VkPipelineBindPoint b, VkPipelineLayout c, uint32_t d, uint32_t e, const VkWriteDescriptorSet *f),
+	(a, b, c, d, e, f))
 WATCHED_VOID(UPDATE_DESCRIPTORS, vkUpdateDescriptorSets, (VkDevice a, uint32_t b, const VkWriteDescriptorSet *c, uint32_t d, const VkCopyDescriptorSet *e),
 	(a, b, c, d, e))
 WATCHED_RESULT(ALLOCATE_DESCRIPTORS, vkAllocateDescriptorSets, (VkDevice a, const VkDescriptorSetAllocateInfo *b, VkDescriptorSet *c),
@@ -303,7 +306,7 @@ WATCHED_RESULT(CREATE, vkCreateGraphicsPipelines, (VkDevice a, VkPipelineCache b
 #undef WATCHED_RESULT
 
 #define WATCHED_FUNCTIONS(F) \
-	F(vkCmdBindPipeline) F(vkCmdBindDescriptorSets) F(vkUpdateDescriptorSets) F(vkAllocateDescriptorSets) \
+	F(vkCmdBindPipeline) F(vkCmdBindDescriptorSets) F(vkCmdPushDescriptorSetKHR) F(vkUpdateDescriptorSets) F(vkAllocateDescriptorSets) \
 	F(vkResetDescriptorPool) F(vkCmdPushConstants) F(vkCmdBindVertexBuffers) F(vkCmdBindIndexBuffer) \
 	F(vkCmdSetViewport) F(vkCmdSetScissor) F(vkCmdSetDepthBias) F(vkCmdSetBlendConstants) \
 	F(vkCmdSetStencilReference) F(vkCmdSetPrimitiveTopology) F(vkCmdDraw) F(vkCmdDrawIndexed) \
@@ -372,6 +375,7 @@ enum
 	SOFT_VERTEX_BUFFERS,
 	SOFT_INDEX_BUFFER,
 	SOFT_DESCRIPTOR_SETS,
+	SOFT_PUSH_DESCRIPTOR_SET,
 	SOFT_PUSH_CONSTANTS,
 	SOFT_DRAW,
 	SOFT_DRAW_INDEXED,
@@ -447,6 +451,7 @@ struct soft_stencil_reference { VkStencilFaceFlags faces; uint32_t reference; };
 struct soft_topology { VkPrimitiveTopology topology; };
 struct soft_index_buffer { VkBuffer buffer; VkDeviceSize offset; VkIndexType type; };
 struct soft_descriptor_sets { VkPipelineLayout layout; VkPipelineBindPoint point; uint32_t first, count, offsets; };
+struct soft_push_descriptor_set { VkPipelineLayout layout; VkPipelineBindPoint point; VkDescriptorImageInfo images[XGPU_VULKAN_TEXTURES]; };
 struct soft_push_constants { VkPipelineLayout layout; VkShaderStageFlags stages; uint32_t offset, size; };
 struct soft_draw { uint32_t vertices, instances, first_vertex, first_instance; };
 struct soft_draw_indexed { uint32_t indices, instances, first_index; int32_t vertex_offset; uint32_t first_instance; };
@@ -615,6 +620,28 @@ static void soft_vkCmdBindDescriptorSets(VkCommandBuffer commands, VkPipelineBin
 	memcpy(record + 1, sets, count * sizeof(*sets));
 	if (offset_count)
 		memcpy((unsigned char *)(record + 1) + count * sizeof(*sets), offsets, offset_count * sizeof(*offsets));
+}
+
+/* (the four images of the textures' push set) */
+static void soft_vkCmdPushDescriptorSetKHR(VkCommandBuffer commands, VkPipelineBindPoint point, VkPipelineLayout layout,
+	uint32_t set, uint32_t write_count, const VkWriteDescriptorSet *writes)
+{
+	struct soft_commands *soft = soft_of(commands);
+	struct soft_push_descriptor_set *record;
+	uint32_t index;
+
+	if (!soft)
+	{
+		vkCmdPushDescriptorSetKHR(commands, point, layout, set, write_count, writes);
+		return;
+	}
+	if (set != 1 || write_count != XGPU_VULKAN_TEXTURES)
+		host_fatal("vulkan: a push descriptor set other than the textures");
+	record = soft_put(soft, SOFT_PUSH_DESCRIPTOR_SET, sizeof(*record));
+	record->layout = layout;
+	record->point = point;
+	for (index = 0; index < XGPU_VULKAN_TEXTURES; index++)
+		record->images[index] = *writes[index].pImageInfo;
 }
 
 static void soft_vkCmdPushConstants(VkCommandBuffer commands, VkPipelineLayout layout, VkShaderStageFlags stages,
@@ -850,6 +877,24 @@ static void soft_play(VkCommandBuffer commands, const struct soft_commands *soft
 				record->offsets, record->offsets ? (const uint32_t *)(sets + record->count) : NULL);
 			break;
 		}
+		case SOFT_PUSH_DESCRIPTOR_SET:
+		{
+			const struct soft_push_descriptor_set *record = body;
+			VkWriteDescriptorSet writes[XGPU_VULKAN_TEXTURES];
+			uint32_t index;
+
+			memset(writes, 0, sizeof(writes));
+			for (index = 0; index < XGPU_VULKAN_TEXTURES; index++)
+			{
+				writes[index].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+				writes[index].dstBinding = index;
+				writes[index].descriptorCount = 1;
+				writes[index].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+				writes[index].pImageInfo = &record->images[index];
+			}
+			vkCmdPushDescriptorSetKHR(commands, record->point, record->layout, 1, XGPU_VULKAN_TEXTURES, writes);
+			break;
+		}
 		case SOFT_PUSH_CONSTANTS:
 		{
 			const struct soft_push_constants *record = body;
@@ -927,6 +972,7 @@ by these) */
 #define vkCmdBindVertexBuffers(...) soft_vkCmdBindVertexBuffers(__VA_ARGS__)
 #define vkCmdBindIndexBuffer(...) soft_vkCmdBindIndexBuffer(__VA_ARGS__)
 #define vkCmdBindDescriptorSets(...) soft_vkCmdBindDescriptorSets(__VA_ARGS__)
+#define vkCmdPushDescriptorSetKHR(...) soft_vkCmdPushDescriptorSetKHR(__VA_ARGS__)
 #define vkCmdPushConstants(...) soft_vkCmdPushConstants(__VA_ARGS__)
 #define vkCmdDraw(...) soft_vkCmdDraw(__VA_ARGS__)
 #define vkCmdDrawIndexed(...) soft_vkCmdDrawIndexed(__VA_ARGS__)
@@ -1074,6 +1120,9 @@ struct xgpu_vulkan_buffer
 	would leave the set naming the buffer it took the place of, a spare
 	that is reused or let go of while draws still read it */
 	uint8_t named_by_set;
+	/* the memory it is made in, buffer_make's host: BUFFER_HOST, or
+	BUFFER_MIRROR for the mirror's segments */
+	uint8_t host;
 };
 
 /* things let go of, freed once the GPU has passed their submission */
@@ -1257,6 +1306,11 @@ static struct
 	/* an NVIDIA or AMD adapter Windows lists that Vulkan does not (#1283;
 	physical_choose's; "" none) */
 	char adapter_missing[64];
+	/* why, in a few words (adapter_missing_explain's) */
+	char adapter_missing_why[32];
+	/* the usable devices physical_choose found (none in VR, whose runtime
+	gives its own), for Settings' GRAPHICS CARD: xgpu_vulkan_gpus */
+	struct xgpu_stream_gpus gpus;
 	int validation;
 	uint32_t validation_messages;
 
@@ -1305,6 +1359,15 @@ static struct
 	/* the targets' and the copied textures' memory their own ("memory of its
 	own"; HALO_VULKAN_OWN_MEMORY=0: in the blocks, as any image's) */
 	int own_memory;
+	/* the ring's and the mirror's memory in the device's memory the CPU
+	writes through a large window (resizable BAR, "bar memory"): its type,
+	-1 if none or if the host's memory is the device's already; which of
+	the two it takes (BAR_RING, BAR_MIRROR; HALO_VULKAN_BAR_UPLOADS) */
+	int bar_type;
+	int bar_uploads;
+	/* (the push descriptor extension: the four per-draw textures are pushed rather
+	than kept as descriptor sets (HALO_VULKAN_PUSH_TEXTURES=0: kept sets) */
+	int push_textures;
 	/* what the next submission's first barrier must still be for, as it was
 	without the numbers: a barrier for the vertex stages that no pass of its
 	submission came after (a buffer's upload; the early commands' end, in a
@@ -1453,6 +1516,9 @@ static struct
 		VkDeviceSize index_offset;
 	} bound;
 	VkDescriptorSet bound_textures;
+	/* (the texture descriptors pushed in this command buffer) */
+	struct xgpu_vulkan_texture pushed_textures[XGPU_VULKAN_TEXTURES];
+	int pushed_textures_valid;
 	struct xgpu_vulkan_texture last_textures[XGPU_VULKAN_TEXTURES];
 	VkDescriptorSet last_texture_set;
 	int last_texture_valid;
@@ -1538,7 +1604,7 @@ static struct
 	each frame is shown for (FIFO; the swapchain's present mode is made for
 	0 or more) */
 	int interval;
-	/* display.low_latency (any thread, atomic: 0 auto, 1 on, 2 off), and
+	/* display.low_latency (any thread, atomic: 0 auto, 1 on, 2 off, 3 VRR), and
 	whether the game is paced by the display now (xgpu_vulkan_pacing.c);
 	the device has VK_KHR_present_id and VK_KHR_present_wait, and
 	VK_GOOGLE_display_timing */
@@ -1567,6 +1633,15 @@ static struct
 	occlusion's sets name (NULL: the stand-in, a 1x1 of every light seen:
 	xgpu_vulkan_light_shadows_set) */
 	struct xgpu_vulkan_image *light_shadows, *light_shadows_stand_in;
+	/* the enhanced flashlight's shadow map (flashlight_shadow_make) */
+	struct xgpu_vulkan_image *flashlight_shadow;
+	/* display.rt_bounce: the bounced light the occlusion's sets name (NULL:
+	the stand-in, a 1x1 of none: xgpu_vulkan_rt_bounce_set) */
+	struct xgpu_vulkan_image *rt_bounce, *rt_bounce_stand_in;
+	/* the light-transport pass's light table the occlusion's sets name
+	(NULL: the bounced light's image stands in, never read: the forward
+	receivers are made only with the pass on, xgpu_vulkan_lt_table_set) */
+	struct xgpu_vulkan_image *lt_table;
 	uint64_t occlusion_serial, occlusion_world_number;
 	/* the window's display (any thread, atomic: HDR on, its SDR white's
 	and its headroom's bits, and whether they changed since the render
@@ -1891,14 +1966,38 @@ enum
 	BUFFER_DEVICE,
 	BUFFER_HOST,
 	BUFFER_READBACK,
+	/* (written by the CPU and read by the GPU as BUFFER_HOST, in bar
+	memory where there is some and it's asked for: the ring, the mirror's
+	segments and their spares) */
+	BUFFER_RING,
+	BUFFER_MIRROR,
 };
+
+#define BAR_RING 1
+#define BAR_MIRROR 2
+/* (a heap no larger than 2 GB is not used: the old 256 MB window, which
+the driver keeps for its own use, or a small card's, where the ring and the
+mirror at their largest, 128 + 256 MB and the rename spares' 64 MB, would
+take a share the textures need) */
+#define BAR_HEAP_LEAST ((VkDeviceSize)2048 * 1024 * 1024)
+
+/* the bar memory's type for a buffer of these memory type bits made for
+host, or -1 */
+static int bar_type_for(uint32_t bits, int host)
+{
+	int wanted = host == BUFFER_RING ? BAR_RING : host == BUFFER_MIRROR ? BAR_MIRROR : 0;
+
+	if (!wanted || !(vk.bar_uploads & wanted) || vk.bar_type < 0 || !(bits & (1u << vk.bar_type)))
+		return -1;
+	return vk.bar_type;
+}
 
 static int buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host, VkBuffer *buffer,
 	struct allocation *memory, void **mapped)
 {
 	VkBufferCreateInfo info;
 	VkMemoryRequirements requirements;
-	int type;
+	int type, bar_mapped = 0;
 
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -1915,18 +2014,42 @@ static int buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host, Vk
 	type = host == BUFFER_READBACK ? memory_type(requirements.memoryTypeBits,
 		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
 		0) : -1;
-	if (type < 0)
+	/* (the ring and the mirror in bar memory, read by the GPU from its own
+	memory rather than across the bus; where it cannot be mapped, in the
+	host's memory as before) */
+	memset(memory, 0, sizeof(*memory));
+	if (type < 0 && (type = bar_type_for(requirements.memoryTypeBits, host)) >= 0)
+	{
+		VkMemoryAllocateInfo allocate;
+
+		memset(&allocate, 0, sizeof(allocate));
+		allocate.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+		allocate.allocationSize = requirements.size;
+		allocate.memoryTypeIndex = (uint32_t)type;
+		if (vkAllocateMemory(vk.device, &allocate, NULL, &memory->memory) == VK_SUCCESS)
+		{
+			memory->size = requirements.size;
+			if (vkMapMemory(vk.device, memory->memory, 0, VK_WHOLE_SIZE, 0, mapped) == VK_SUCCESS)
+				bar_mapped = 1;
+			else
+				memory_release(memory);
+		}
+		else
+			memory->memory = VK_NULL_HANDLE;
+		type = -1;
+	}
+	if (!memory->memory && type < 0)
 		type = host ? memory_type(requirements.memoryTypeBits,
 			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0) :
 			memory_type(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
-	if (type < 0 || !memory_dedicated(requirements.size, (uint32_t)type, memory))
+	if (!memory->memory && (type < 0 || !memory_dedicated(requirements.size, (uint32_t)type, memory)))
 	{
 		vkDestroyBuffer(vk.device, *buffer, NULL);
 		*buffer = VK_NULL_HANDLE;
 		return 0;
 	}
 	if (!check(vkBindBufferMemory(vk.device, *buffer, memory->memory, 0), "vkBindBufferMemory") ||
-		(host && !check(vkMapMemory(vk.device, memory->memory, 0, VK_WHOLE_SIZE, 0, mapped), "vkMapMemory")))
+		(host && !bar_mapped && !check(vkMapMemory(vk.device, memory->memory, 0, VK_WHOLE_SIZE, 0, mapped), "vkMapMemory")))
 	{
 		vkDestroyBuffer(vk.device, *buffer, NULL);
 		memory_release(memory);
@@ -2355,6 +2478,7 @@ static void recording_begin(void)
 	vk.segment_open = 0;
 	vk.bound_pipeline = VK_NULL_HANDLE;
 	memset(&vk.bound, 0, sizeof(vk.bound));
+	vk.pushed_textures_valid = 0;
 	vk.last_texture_valid = 0;
 	/* (without discards the main command buffer is recorded as drawn: its
 	timestamps written as it is, segments_play's otherwise) */
@@ -3777,7 +3901,9 @@ static void timing_mark(VkCommandBuffer main, const struct segment *segment, int
 	else
 	{
 		image = segment->color.image ? segment->color.image : segment->depth.image;
-		snprintf(timing.passes[timing.pass_count].label, TIMING_LABEL, "%s%ux%u%s%s%s", aside ? "aside " : "pass ",
+		/* (a setting's pass named by its owner first, where the passes' owners are kept: HALO_PASS_TIMES) */
+		snprintf(timing.passes[timing.pass_count].label, TIMING_LABEL, "%s%s%s%ux%u%s%s%s",
+			segment->owner ? segment->owner : "", segment->owner ? " " : "", aside ? "aside " : "pass ",
 			segment->area.extent.width, segment->area.extent.height, segment->color.image ? " colour" : "",
 			segment->depth.image ? " depth" : "", image && image->description.samples > 1 ? " msaa" : "");
 		timing.passes[timing.pass_count].width = segment->area.extent.width;
@@ -4628,6 +4754,9 @@ void xgpu_vulkan_image_destroy(struct xgpu_vulkan_image *image)
 				vk.last_texture_valid = 0;
 		}
 	}
+	/* (a command buffer that had pushed this view cannot keep it after the
+	image has been let go of) */
+	vk.pushed_textures_valid = 0;
 	memset(&item, 0, sizeof(item));
 	/* (after the submission being recorded, which may use it) */
 	item.serial = vk.serial;
@@ -4848,15 +4977,24 @@ void xgpu_vulkan_image_copy(struct xgpu_vulkan_image *source, uint32_t source_le
 
 int xgpu_vulkan_image_copy_depth(struct xgpu_vulkan_image *source, struct xgpu_vulkan_image *destination)
 {
+	uint32_t layer;
+
 	if (!source || !destination || !(source->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ||
 		source->aspect != destination->aspect || source->description.format != destination->description.format ||
 		source->description.samples > 1 || destination->description.samples > 1 ||
 		source->description.width != destination->description.width ||
-		source->description.height != destination->description.height)
+		source->description.height != destination->description.height ||
+		source->description.depth_or_layers != destination->description.depth_or_layers)
 	{
 		return 0;
 	}
-	return image_copy(source, 0, 0, destination, 0, 0, 1);
+	/* (each layer: the VR mode's eyes) */
+	for (layer = 0; layer < (source->description.depth_or_layers ? source->description.depth_or_layers : 1); layer++)
+	{
+		if (!image_copy(source, 0, layer, destination, 0, layer, 1))
+			return 0;
+	}
+	return 1;
 }
 
 static int image_copy(struct xgpu_vulkan_image *source, uint32_t source_level, uint32_t source_layer,
@@ -4978,6 +5116,7 @@ void xgpu_vulkan_outside_end(VkCommandBuffer commands)
 	took the bind point's descriptor sets' place in the command buffer) */
 	vk.bound_pipeline = VK_NULL_HANDLE;
 	memset(&vk.bound, 0, sizeof(vk.bound));
+	vk.pushed_textures_valid = 0;
 }
 
 VkImage xgpu_vulkan_image_handle(const struct xgpu_vulkan_image *image)
@@ -5315,6 +5454,45 @@ static int readback(struct xgpu_vulkan_image *image, uint32_t layer, VkDeviceSiz
 	return 1;
 }
 
+/* a 2D colour image's first level's bytes' digest (64-bit FNV-1a), after
+the work recorded so far (waits for the GPU): the replay's checks that two
+plays leave the same state (rt_state); 0 where it cannot be read */
+uint64_t xgpu_vulkan_image_digest(struct xgpu_vulkan_image *image)
+{
+	uint64_t digest = 0xcbf29ce484222325ull;
+	size_t size, index;
+	uint32_t texel;
+
+	if (!image)
+		return 0;
+	switch (image->description.format)
+	{
+	case XGPU_VULKAN_FORMAT_RGBA32F:
+	case XGPU_VULKAN_FORMAT_RGBA32_UINT:
+		texel = 16;
+		break;
+	case XGPU_VULKAN_FORMAT_RGBA16F:
+	case XGPU_VULKAN_FORMAT_RG32_UINT:
+	case XGPU_VULKAN_FORMAT_RGBA16:
+		texel = 8;
+		break;
+	case XGPU_VULKAN_FORMAT_RGBA8:
+		texel = 4;
+		break;
+	default:
+		return 0;
+	}
+	size = (size_t)image->description.width * image->description.height * texel;
+	if (image->description.type != XGPU_VULKAN_IMAGE_2D || !readback(image, 0, (VkDeviceSize)size))
+		return 0;
+	for (index = 0; index < size; index++)
+	{
+		digest ^= vk.readback_mapped[index];
+		digest *= 0x100000001b3ull;
+	}
+	return digest ? digest : 1;
+}
+
 int xgpu_vulkan_read_halves(struct xgpu_vulkan_image *image, uint32_t layer, uint16_t **halves)
 {
 	size_t size = (size_t)image->description.width * image->description.height * 8;
@@ -5393,26 +5571,209 @@ int xgpu_vulkan_read_pixels(struct xgpu_vulkan_image *image, uint32_t layer, voi
 	return 1;
 }
 
+/* ---------- readbacks without a wait (xgpu_vulkan_readback_begin)
+
+The copy is recorded after the frame's work so far and submitted with it,
+not waited for; the thread that writes the picture waits for it on the
+timeline, as the timeline's watcher does, and reads the buffer where the
+GPU left it. A
+buffer let go of is used again once the GPU is past its copy, kept at the
+largest size asked for. */
+
+#define LATER_READBACKS 2
+
+struct xgpu_vulkan_readback
+{
+	VkBuffer buffer;
+	struct allocation memory;
+	unsigned char *mapped;
+	VkDeviceSize size;
+	/* the submission that copies into it (the render thread's) */
+	uint64_t serial;
+	/* handed out and not yet let go of (with the lock) */
+	int held;
+};
+
+static struct
+{
+	pthread_mutex_t lock;
+	pthread_cond_t released;
+	struct xgpu_vulkan_readback buffers[LATER_READBACKS];
+	/* (the renderer shutting down: none handed out) */
+	int stopping;
+} readbacks = { .lock = PTHREAD_MUTEX_INITIALIZER, .released = PTHREAD_COND_INITIALIZER };
+
+struct xgpu_vulkan_readback *xgpu_vulkan_readback_begin(struct xgpu_vulkan_image *image, uint32_t layer, int *format)
+{
+	struct xgpu_vulkan_readback *readback = NULL;
+	VkCommandBuffer commands;
+	VkBufferImageCopy copy;
+	VkDeviceSize size;
+	uint64_t done;
+	uint32_t index;
+
+	if (!image || image->description.samples > 1 || (image->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ||
+		(image->description.format != XGPU_VULKAN_FORMAT_RGBA16F && image->description.format != XGPU_VULKAN_FORMAT_RGBA16 &&
+		image->description.format != XGPU_VULKAN_FORMAT_BGRA8))
+	{
+		return NULL;
+	}
+	*format = image->description.format;
+	size = (VkDeviceSize)image->description.width * image->description.height *
+		(image->description.format == XGPU_VULKAN_FORMAT_BGRA8 ? 4 : 8);
+	done = completed_serial();
+	pthread_mutex_lock(&readbacks.lock);
+	for (index = 0; index < LATER_READBACKS && !readbacks.stopping && !readback; index++)
+	{
+		if (!readbacks.buffers[index].held && readbacks.buffers[index].serial <= done)
+			readback = &readbacks.buffers[index];
+	}
+	if (readback)
+		readback->held = 1;
+	pthread_mutex_unlock(&readbacks.lock);
+	if (!readback)
+		return NULL;
+	if (size > readback->size)
+	{
+		if (readback->buffer)
+		{
+			vkDestroyBuffer(vk.device, readback->buffer, NULL);
+			memory_release(&readback->memory);
+			readback->buffer = VK_NULL_HANDLE;
+			readback->size = 0;
+		}
+		if (!buffer_make(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, BUFFER_READBACK, &readback->buffer, &readback->memory,
+			(void **)&readback->mapped))
+		{
+			readback->buffer = VK_NULL_HANDLE;
+			xgpu_vulkan_readback_release(readback);
+			return NULL;
+		}
+		readback->size = size;
+	}
+	commands = main_commands();
+	image_use(image);
+	memset(&copy, 0, sizeof(copy));
+	copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	copy.imageSubresource.baseArrayLayer = layer;
+	copy.imageSubresource.layerCount = 1;
+	copy.imageExtent.width = image->description.width;
+	copy.imageExtent.height = image->description.height;
+	copy.imageExtent.depth = 1;
+	vkCmdCopyImageToBuffer(commands, image->image, VK_IMAGE_LAYOUT_GENERAL, readback->buffer, 1, &copy);
+	/* (what draws or copies into the image again in this submission comes
+	after the copy, which no wait for the GPU now ends) */
+	image_read_done(commands, image);
+	barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+		VK_ACCESS_HOST_READ_BIT);
+	/* (submitted now, not waited for, as read_pixels submits it: the copy
+	is on its way whatever the render thread does next, quitting too, so
+	that its waiter, which the game's exit waits for, never waits on work
+	not submitted) */
+	readback->serial = xgpu_vulkan_fence();
+	return readback;
+}
+
+const void *xgpu_vulkan_readback_wait(struct xgpu_vulkan_readback *readback)
+{
+	VkSemaphoreWaitInfo info;
+	uint64_t serial = readback->serial;
+
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+	info.semaphoreCount = 1;
+	info.pSemaphores = &vk.timeline;
+	info.pValues = &serial;
+	for (;;)
+	{
+		/* (waits that end by themselves, not through the calls' watch, which
+		counts the render thread's: the timeline's watcher's) */
+		VkResult result = (calls_installed ? vkWaitSemaphores_unwatched : vkWaitSemaphores)(vk.device, &info,
+			50000000ULL);
+		int stopping;
+
+		if (result == VK_SUCCESS)
+			return readback->mapped;
+		if (result != VK_TIMEOUT)
+			return NULL;
+		/* (shutting down, the GPU idle: a copy not done by now never is) */
+		pthread_mutex_lock(&readbacks.lock);
+		stopping = readbacks.stopping;
+		pthread_mutex_unlock(&readbacks.lock);
+		if (stopping)
+			return NULL;
+	}
+}
+
+void xgpu_vulkan_readback_release(struct xgpu_vulkan_readback *readback)
+{
+	if (!readback)
+		return;
+	pthread_mutex_lock(&readbacks.lock);
+	readback->held = 0;
+	pthread_cond_broadcast(&readbacks.released);
+	pthread_mutex_unlock(&readbacks.lock);
+}
+
+/* (the device idle) every buffer handed out let go of, and freed */
+static void readbacks_stop(void)
+{
+	uint32_t index;
+
+	pthread_mutex_lock(&readbacks.lock);
+	readbacks.stopping = 1;
+	for (index = 0; index < LATER_READBACKS; index++)
+	{
+		while (readbacks.buffers[index].held)
+			pthread_cond_wait(&readbacks.released, &readbacks.lock);
+	}
+	pthread_mutex_unlock(&readbacks.lock);
+	for (index = 0; index < LATER_READBACKS; index++)
+	{
+		struct xgpu_vulkan_readback *readback = &readbacks.buffers[index];
+
+		if (readback->buffer)
+		{
+			vkDestroyBuffer(vk.device, readback->buffer, NULL);
+			memory_release(&readback->memory);
+		}
+		memset(readback, 0, sizeof(*readback));
+	}
+}
+
 /* ---------- buffers */
 
 #define BUFFER_USAGE (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | \
 	VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | \
 	VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
 
-struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create(uint32_t size)
+static struct xgpu_vulkan_buffer *buffer_create(uint32_t size, int host)
 {
 	struct xgpu_vulkan_buffer *buffer = calloc(1, sizeof(*buffer));
 
 	if (!buffer)
 		return NULL;
-	if (!buffer_make(size, BUFFER_USAGE, 1, &buffer->buffer, &buffer->memory, &buffer->mapped))
+	if (!buffer_make(size, BUFFER_USAGE, host, &buffer->buffer, &buffer->memory, &buffer->mapped))
 	{
 		free(buffer);
 		return NULL;
 	}
+	buffer->host = (uint8_t)host;
 	buffer->size = size;
 	memset(buffer->mapped, 0, size);
 	return buffer;
+}
+
+struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create(uint32_t size)
+{
+	return buffer_create(size, BUFFER_HOST);
+}
+
+/* (the mirror's segments, in bar memory where there is some: what the CPU
+reads back of them, xgpu_vulkan_buffer_contents, it reads slowly there) */
+struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_mirror(uint32_t size)
+{
+	return buffer_create(size, BUFFER_MIRROR);
 }
 
 VkBuffer xgpu_vulkan_buffer_handle(struct xgpu_vulkan_buffer *buffer)
@@ -5453,6 +5814,7 @@ struct buffer_spare
 	struct allocation memory;
 	void *mapped;
 	uint32_t size;
+	uint8_t host;
 	/* the last submission that may read it */
 	uint64_t serial;
 };
@@ -5468,14 +5830,15 @@ static int buffer_rename(struct xgpu_vulkan_buffer *buffer)
 	memset(&fresh, 0, sizeof(fresh));
 	for (index = 0; index < vk.spare_count; index++)
 	{
-		if (vk.spares[index].size == buffer->size && vk.spares[index].serial <= done)
+		if (vk.spares[index].size == buffer->size && vk.spares[index].host == buffer->host &&
+			vk.spares[index].serial <= done)
 		{
 			fresh = vk.spares[index];
 			vk.spares[index] = vk.spares[--vk.spare_count];
 			break;
 		}
 	}
-	if (!fresh.buffer && !buffer_make(buffer->size, BUFFER_USAGE, 1, &fresh.buffer, &fresh.memory, &fresh.mapped))
+	if (!fresh.buffer && !buffer_make(buffer->size, BUFFER_USAGE, buffer->host, &fresh.buffer, &fresh.memory, &fresh.mapped))
 		return 0;
 	if (vk.spare_count == vk.spare_capacity)
 	{
@@ -5501,6 +5864,7 @@ static int buffer_rename(struct xgpu_vulkan_buffer *buffer)
 	old.memory = buffer->memory;
 	old.mapped = buffer->mapped;
 	old.size = buffer->size;
+	old.host = buffer->host;
 	old.serial = vk.serial;
 	commands = early_commands();
 	memset(&copy, 0, sizeof(copy));
@@ -6333,9 +6697,30 @@ VkPipeline xgpu_vulkan_pipeline(const struct xgpu_vulkan_pipeline_description *d
 	return entry->pipeline;
 }
 
+/* debug.frame_time (HALO_FRAME_TIME: each frame a fixed game time, for runs
+that must draw the same pictures every time: the determinism check,
+tools/rt2_clips.py): a pipeline asked for is made and waited for, never
+skipped for as many frames as its compiler takes */
+static int pipeline_frames_fixed(void)
+{
+	static int fixed = -1;
+
+	if (fixed < 0)
+	{
+		const char *seconds = getenv("HALO_FRAME_TIME");
+
+		fixed = seconds && atof(seconds) > 0.0;
+	}
+	return fixed;
+}
+
 VkPipeline xgpu_vulkan_pipeline_ready(const struct xgpu_vulkan_pipeline_description *description)
 {
-	struct pipeline_entry *entry = pipeline_find_apart(description, 1);
+	struct pipeline_entry *entry;
+
+	if (pipeline_frames_fixed())
+		return xgpu_vulkan_pipeline(description);
+	entry = pipeline_find_apart(description, 1);
 
 	if (!entry)
 		return VK_NULL_HANDLE;
@@ -6459,6 +6844,7 @@ static void pass_segment_begin(const VkRenderingInfo *rendering)
 	played after other passes' commands) */
 	vk.bound_pipeline = VK_NULL_HANDLE;
 	memset(&vk.bound, 0, sizeof(vk.bound));
+	vk.pushed_textures_valid = 0;
 }
 
 /* ---------- a pass kept to the part of its target it covers
@@ -7282,9 +7668,10 @@ occlusion binds it: the last one, where it is of the same field and
 submission, else one written now */
 static VkDescriptorSet occlusion_set(void)
 {
-	VkDescriptorImageInfo field_image, table_image, scenery_image, objects_image, pixels_image, shadows_image;
+	VkDescriptorImageInfo field_image, table_image, scenery_image, objects_image, pixels_image, shadows_image, bounce_image;
+	VkDescriptorImageInfo lt_table_image;
 	VkDescriptorBufferInfo block;
-	VkWriteDescriptorSet writes[8];
+	VkWriteDescriptorSet writes[10];
 	VkWriteDescriptorSetAccelerationStructureKHR scene_write;
 	VkAccelerationStructureKHR scene = VK_NULL_HANDLE;
 	struct xgpu_vulkan_image *field = xgpu_vulkan_world_ao_field_image();
@@ -7293,12 +7680,14 @@ static VkDescriptorSet occlusion_set(void)
 	struct xgpu_vulkan_image *objects = xgpu_vulkan_world_ao_objects_image();
 	struct xgpu_vulkan_image *pixels = xgpu_vulkan_world_ao_pixels_image();
 	struct xgpu_vulkan_image *shadows = vk.light_shadows ? vk.light_shadows : vk.light_shadows_stand_in;
+	struct xgpu_vulkan_image *bounce = vk.rt_bounce ? vk.rt_bounce : vk.rt_bounce_stand_in;
+	struct xgpu_vulkan_image *lt_table = vk.lt_table && vk.lt_table->sampled ? vk.lt_table : bounce;
 	uint64_t serial = vk.serial;
 	int index;
 
 	if (!field || !field->sampled || !table || !table->sampled || !scenery || !scenery->sampled ||
 		!objects || !objects->sampled || !pixels || !pixels->sampled || !shadows || !shadows->sampled ||
-		!vk.occlusion_layout)
+		!bounce || !bounce->sampled || !vk.occlusion_layout)
 		return VK_NULL_HANDLE;
 	/* (display.ambient_occlusion "world"'s block in this submission's ring) */
 	if (!xgpu_vulkan_world_ao_block(serial, &block))
@@ -7317,6 +7706,8 @@ static VkDescriptorSet occlusion_set(void)
 	objects->used = vk.serial;
 	pixels->used = vk.serial;
 	shadows->used = vk.serial;
+	bounce->used = vk.serial;
+	lt_table->used = vk.serial;
 	if (vk.occlusion_set && vk.occlusion_serial == vk.serial && vk.occlusion_world_number == xgpu_vulkan_world_ao_number())
 		return vk.occlusion_set;
 	vk.occlusion_set = set_allocate(vk.occlusion_layout);
@@ -7338,8 +7729,12 @@ static VkDescriptorSet occlusion_set(void)
 	pixels_image.imageView = pixels->sampled;
 	shadows_image = field_image;
 	shadows_image.imageView = shadows->sampled;
+	bounce_image = field_image;
+	bounce_image.imageView = bounce->sampled;
+	lt_table_image = field_image;
+	lt_table_image.imageView = lt_table->sampled;
 	memset(writes, 0, sizeof(writes));
-	for (index = 0; index < 7; index++)
+	for (index = 0; index < 9; index++)
 	{
 		writes[index].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 		writes[index].dstSet = vk.occlusion_set;
@@ -7361,20 +7756,24 @@ static VkDescriptorSet occlusion_set(void)
 	writes[5].pImageInfo = &pixels_image;
 	writes[6].dstBinding = XGPU_VULKAN_BINDING_LIGHT_SHADOWS;
 	writes[6].pImageInfo = &shadows_image;
+	writes[7].dstBinding = XGPU_VULKAN_BINDING_RT_BOUNCE;
+	writes[7].pImageInfo = &bounce_image;
+	writes[8].dstBinding = XGPU_VULKAN_BINDING_LT_TABLE;
+	writes[8].pImageInfo = &lt_table_image;
 	if (scene)
 	{
 		memset(&scene_write, 0, sizeof(scene_write));
 		scene_write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
 		scene_write.accelerationStructureCount = 1;
 		scene_write.pAccelerationStructures = &scene;
-		writes[7].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-		writes[7].pNext = &scene_write;
-		writes[7].dstSet = vk.occlusion_set;
-		writes[7].dstBinding = XGPU_VULKAN_BINDING_WORLD_AO_SCENE;
-		writes[7].descriptorCount = 1;
-		writes[7].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+		writes[9].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writes[9].pNext = &scene_write;
+		writes[9].dstSet = vk.occlusion_set;
+		writes[9].dstBinding = XGPU_VULKAN_BINDING_WORLD_AO_SCENE;
+		writes[9].descriptorCount = 1;
+		writes[9].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
 	}
-	vkUpdateDescriptorSets(vk.device, scene ? 8 : 7, writes, 0, NULL);
+	vkUpdateDescriptorSets(vk.device, scene ? 10 : 9, writes, 0, NULL);
 	return vk.occlusion_set;
 }
 
@@ -7392,6 +7791,48 @@ void xgpu_vulkan_light_shadows_set(struct xgpu_vulkan_image *image)
 int xgpu_vulkan_light_shadows_bound(const struct xgpu_vulkan_image *image)
 {
 	return image && vk.light_shadows == image;
+}
+
+/* display.rt_bounce: the bounced light the occlusion's sets name from now
+on (xgpu_vulkan_gi.c; NULL: the stand-in, none) */
+void xgpu_vulkan_rt_bounce_set(struct xgpu_vulkan_image *image)
+{
+	if (vk.rt_bounce == image)
+		return;
+	vk.rt_bounce = image;
+	xgpu_vulkan_world_ao_touch();
+}
+
+int xgpu_vulkan_rt_bounce_bound(const struct xgpu_vulkan_image *image)
+{
+	return image && vk.rt_bounce == image;
+}
+
+/* the light-transport pass's light table the occlusion's sets name from
+now on (xgpu_vulkan_lt.c; NULL: none) */
+void xgpu_vulkan_lt_table_set(struct xgpu_vulkan_image *image)
+{
+	if (vk.lt_table == image)
+		return;
+	vk.lt_table = image;
+	xgpu_vulkan_world_ao_touch();
+}
+
+static int rt_bounce_stand_in_make(void)
+{
+	static const unsigned char none[4] = { 0, 0, 0, 0 };
+	struct xgpu_vulkan_image_description description;
+
+	memset(&description, 0, sizeof(description));
+	description.type = XGPU_VULKAN_IMAGE_2D;
+	description.format = XGPU_VULKAN_FORMAT_RGBA8;
+	description.usage = XGPU_VULKAN_USAGE_SAMPLED;
+	description.width = description.height = description.depth_or_layers = description.levels = 1;
+	vk.rt_bounce_stand_in = xgpu_vulkan_image_create(&description);
+	if (!vk.rt_bounce_stand_in)
+		return 0;
+	xgpu_vulkan_image_upload(vk.rt_bounce_stand_in, 0, 0, 0, 0, 0, 1, 1, 1, none, 4, 4);
+	return 1;
 }
 
 static int light_shadows_stand_in_make(void)
@@ -7515,23 +7956,14 @@ static struct texture_set_entry *texture_set_take(const struct texture_set_key *
 	return entry;
 }
 
-/* the descriptor set of the stages' textures: the last draw's, one kept
-with the same views and samplers (the game's draws come back to the same
-few, frame after frame), or one written now */
-static VkDescriptorSet texture_set(const struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES])
+/* (the stages' images: their views and samplers, and what this submission
+uses for a descriptor set or a pushed set) */
+static int texture_images(const struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES],
+	VkDescriptorImageInfo images[XGPU_VULKAN_TEXTURES])
 {
-	VkDescriptorImageInfo images[XGPU_VULKAN_TEXTURES];
-	VkWriteDescriptorSet writes[XGPU_VULKAN_TEXTURES];
 	struct xgpu_vulkan_image *sampled[XGPU_VULKAN_TEXTURES];
-	VkDescriptorSet set = VK_NULL_HANDLE;
-	struct texture_set_key key;
-	struct texture_set_entry *entry;
-	uint32_t bucket;
 	int stage;
 
-	if (vk.last_texture_valid && !memcmp(vk.last_textures, textures, sizeof(vk.last_textures)))
-		return vk.last_texture_set;
-	memset(&key, 0, sizeof(key));
 	for (stage = 0; stage < XGPU_VULKAN_TEXTURES; stage++)
 	{
 		const struct xgpu_vulkan_texture *texture = &textures[stage];
@@ -7545,18 +7977,43 @@ static VkDescriptorSet texture_set(const struct xgpu_vulkan_texture textures[XGP
 			if (!image->sampled_2d)
 				image->sampled_2d = view_make(image, VK_IMAGE_VIEW_TYPE_2D, 0, 1, 1);
 			if (!image->sampled_2d)
-				return VK_NULL_HANDLE;
+				return 0;
 			images[stage].imageView = image->sampled_2d;
 		}
 		images[stage].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 		sampled[stage] = image;
-		key.views[stage] = images[stage].imageView;
-		key.samplers[stage] = images[stage].sampler;
-		key.numbers[stage] = image->number;
 	}
 	/* (its images used by this submission: destroyed after it) */
 	for (stage = 0; stage < XGPU_VULKAN_TEXTURES; stage++)
 		sampled[stage]->used = vk.serial;
+	return 1;
+}
+
+/* the descriptor set of the stages' textures: the last draw's, one kept
+with the same views and samplers (the game's draws come back to the same
+few, frame after frame), or one written now */
+static VkDescriptorSet texture_set(const struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES])
+{
+	VkDescriptorImageInfo images[XGPU_VULKAN_TEXTURES];
+	VkWriteDescriptorSet writes[XGPU_VULKAN_TEXTURES];
+	VkDescriptorSet set = VK_NULL_HANDLE;
+	struct texture_set_key key;
+	struct texture_set_entry *entry;
+	uint32_t bucket;
+	int stage;
+
+	if (vk.last_texture_valid && !memcmp(vk.last_textures, textures, sizeof(vk.last_textures)))
+		return vk.last_texture_set;
+	if (!texture_images(textures, images))
+		return VK_NULL_HANDLE;
+	memset(&key, 0, sizeof(key));
+	for (stage = 0; stage < XGPU_VULKAN_TEXTURES; stage++)
+	{
+		key.views[stage] = images[stage].imageView;
+		key.samplers[stage] = images[stage].sampler;
+		key.numbers[stage] = (textures[stage].image && textures[stage].image->sampled ? textures[stage].image :
+			vk.stand_ins[textures[stage].kind & 3])->number;
+	}
 	bucket = (uint32_t)(bytes_hash64(&key, sizeof(key)) % TEXTURE_SET_BUCKETS);
 	entry = texture_set_find(&key, bucket);
 	if (entry)
@@ -7600,6 +8057,35 @@ static VkDescriptorSet texture_set(const struct xgpu_vulkan_texture textures[XGP
 	vk.last_texture_valid = 1;
 	vk.statistics.texture_sets_written++;
 	return set;
+}
+
+/* (the stages' textures pushed into this command buffer, unless its previous
+draw pushed the same ones) */
+static int texture_push(VkCommandBuffer commands, const struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES])
+{
+	VkDescriptorImageInfo images[XGPU_VULKAN_TEXTURES];
+	VkWriteDescriptorSet writes[XGPU_VULKAN_TEXTURES];
+	int stage;
+
+	if (vk.pushed_textures_valid && !memcmp(vk.pushed_textures, textures, sizeof(vk.pushed_textures)))
+		return 1;
+	if (!texture_images(textures, images))
+		return 0;
+	memset(writes, 0, sizeof(writes));
+	/* (one write per binding: PowerVR does not reliably advance over a
+	multi-binding write, as texture_set) */
+	for (stage = 0; stage < XGPU_VULKAN_TEXTURES; stage++)
+	{
+		writes[stage].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writes[stage].dstBinding = (uint32_t)stage;
+		writes[stage].descriptorCount = 1;
+		writes[stage].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		writes[stage].pImageInfo = &images[stage];
+	}
+	vkCmdPushDescriptorSetKHR(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.pipeline_layout, 1, XGPU_VULKAN_TEXTURES, writes);
+	memcpy(vk.pushed_textures, textures, sizeof(vk.pushed_textures));
+	vk.pushed_textures_valid = 1;
+	return 1;
 }
 
 static VkPrimitiveTopology topology_of(uint8_t topology)
@@ -8128,9 +8614,12 @@ static void draw_body(const struct xgpu_vulkan_draw *draw)
 		return;
 	/* (the texture set first: it may begin the recording) */
 	recording_begin();
-	sets[1] = texture_set(draw->textures);
-	if (!sets[1])
-		return;
+	if (!vk.push_textures)
+	{
+		sets[1] = texture_set(draw->textures);
+		if (!sets[1])
+			return;
+	}
 	/* A draw that samples the depth attachment it is tested against (the
 	VR mode's effects) is drawn in a pass of its own that writes no depth
 	or stencil, which draws that read none of them may share; one that
@@ -8155,7 +8644,10 @@ static void draw_body(const struct xgpu_vulkan_draw *draw)
 		/* (and the enhanced dynamic lights' cells, which the draws' set
 		names: no upload of them put aside before this pass) */
 		if (draw->dynamic_lights)
+		{
 			image_use(vk.lights_cells);
+			image_use(vk.flashlight_shadow);
+		}
 		/* (and display.ambient_occlusion "world"'s) */
 		if (draw->ambient_occlusion)
 		{
@@ -8171,6 +8663,8 @@ static void draw_body(const struct xgpu_vulkan_draw *draw)
 		vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, draw->pipeline);
 		vk.bound_pipeline = draw->pipeline;
 	}
+	if (vk.push_textures && !texture_push(commands, draw->textures))
+		return;
 	viewport.x = (float)dynamic->viewport[0];
 	viewport.y = (float)dynamic->viewport[1];
 	viewport.width = (float)dynamic->viewport[2];
@@ -8314,11 +8808,24 @@ static void draw_body(const struct xgpu_vulkan_draw *draw)
 	}
 	/* (the lights written after this are written after it: in order) */
 	if (draw->dynamic_lights)
+	{
 		vk.lights_block->used = vk.lights_cells->used = vk.serial;
+		if (vk.flashlight_shadow)
+			vk.flashlight_shadow->used = vk.serial;
+	}
 	sets[0] = vk.draw_set;
 	offsets[0] = (uint32_t)draw->constants.offset;
 	offsets[1] = (uint32_t)draw->uniforms.offset;
-	if (memcmp(vk.bound.sets, sets, sizeof(sets)) || memcmp(vk.bound.offsets, offsets, sizeof(offsets)))
+	if (vk.push_textures)
+	{
+		if (vk.bound.sets[0] != sets[0] || memcmp(vk.bound.offsets, offsets, sizeof(offsets)))
+		{
+			vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.pipeline_layout, 0, 1, sets, 2, offsets);
+			vk.bound.sets[0] = sets[0];
+			memcpy(vk.bound.offsets, offsets, sizeof(offsets));
+		}
+	}
+	else if (memcmp(vk.bound.sets, sets, sizeof(sets)) || memcmp(vk.bound.offsets, offsets, sizeof(offsets)))
 	{
 		vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.pipeline_layout, 0, 2, sets, 2, offsets);
 		memcpy(vk.bound.sets, sets, sizeof(sets));
@@ -8880,7 +9387,7 @@ static void hdr_metadata_set(int made);
 void xgpu_vulkan_hdr_state(int active, int mode, int paper_white_nits, int paper_white, int ui_nits)
 {
 	vk.hdr_active = active != 0;
-	vk.hdr_mode = mode == XGPU_HDR_MODE_PUNCHY ? XGPU_HDR_MODE_PUNCHY : XGPU_HDR_MODE_FAITHFUL;
+	vk.hdr_mode = mode == XGPU_HDR_MODE_PUNCHY || mode == XGPU_HDR_MODE_CAMERA ? mode : XGPU_HDR_MODE_FAITHFUL;
 	vk.hdr_paper_white_nits = paper_white_nits > 0 ? paper_white_nits : 0;
 	vk.hdr_paper_white = paper_white > 0 ? paper_white : 100;
 	vk.hdr_ui_nits = ui_nits > 0 ? ui_nits : 0;
@@ -9206,10 +9713,15 @@ static int swapchain_make(void)
 	presents): the least, two at least, so that the swapchain itself bounds
 	the frames queued ahead of the display, beside the GPU's bound
 	(xgpu_vulkan_pacing_frames_ahead). Else one more than the least, for
-	the frames queued ahead) */
+	the frames queued ahead. VRR: two may wait for it, so four, the render
+	thread never held for an image while the display is slow to let one go) */
 	info.minImageCount = capabilities.minImageCount + 1;
 	if (vk.paced && vk.interval <= 1)
-		info.minImageCount = capabilities.minImageCount > 3 ? capabilities.minImageCount : 3;
+	{
+		uint32_t least = vk.paced == XGPU_VULKAN_PACING_VARIABLE ? 4 : 3;
+
+		info.minImageCount = capabilities.minImageCount > least ? capabilities.minImageCount : least;
+	}
 	else if (!vk.paced && vk.present_mode == VK_PRESENT_MODE_FIFO_KHR)
 		info.minImageCount = capabilities.minImageCount > 2 ? capabilities.minImageCount : 2;
 	if (capabilities.maxImageCount && info.minImageCount > capabilities.maxImageCount)
@@ -9299,7 +9811,7 @@ void xgpu_vulkan_window_hidden(int hidden)
 
 void xgpu_vulkan_window_low_latency(int mode)
 {
-	__atomic_store_n(&vk.low_latency, (uint32_t)(mode >= 0 && mode <= 2 ? mode : 0), __ATOMIC_RELEASE);
+	__atomic_store_n(&vk.low_latency, (uint32_t)(mode >= 0 && mode <= 3 ? mode : 0), __ATOMIC_RELEASE);
 }
 
 void xgpu_vulkan_window_interval(int interval)
@@ -10528,7 +11040,8 @@ static void frame_pacing_update(void)
 	fifo = vk.swapchain ? vk.present_mode == VK_PRESENT_MODE_FIFO_KHR : vk.interval > 0;
 	paced = xgpu_vulkan_pacing_mode((int)__atomic_load_n(&vk.low_latency, __ATOMIC_ACQUIRE), vk.interval, fifo,
 		vk.frame % 120 ? 0 : host_vulkan_display_period());
-	if (!paced != !vk.paced && vk.swapchain && vk.interval <= 1)
+	if ((!paced != !vk.paced || (paced == XGPU_VULKAN_PACING_VARIABLE) != (vk.paced == XGPU_VULKAN_PACING_VARIABLE)) &&
+		vk.swapchain && vk.interval <= 1)
 		vk.swapchain_stale = 1;
 	vk.paced = paced;
 }
@@ -10718,6 +11231,15 @@ static void environment_write(const char *name, const char *value)
 #endif
 }
 
+static void environment_clear(const char *name)
+{
+#ifdef _WIN32
+	SetEnvironmentVariableA(name, NULL);
+#else
+	unsetenv(name);
+#endif
+}
+
 /* (the loader's layer filters' globs are not case-sensitive) */
 static int text_has_folded(const char *text, const char *part)
 {
@@ -10734,32 +11256,106 @@ static int text_has_folded(const char *text, const char *part)
 	return 0;
 }
 
-static int load_functions(void)
-{
-	char value[1024], appended[1100];
+/* The implicit layers that can take GPUs out of the loader's device list,
+which the game turns off, as the loader looks for layers, so that every GPU
+is listed and the game chooses its device itself (physical_choose):
 
-	/* AMD's driver for a Ryzen's integrated GPU brings an implicit layer,
-	VK_LAYER_AMD_switchable_graphics_64 (and _32; amdvlk's on Linux too),
-	which can take the other vendors' GPUs out of the device list: #1269's
-	RTX 5070, its monitor's, was not listed, and the game drew with the
-	integrated Radeon. The game chooses its device itself (physical_choose),
-	so the layer is turned off before the loader looks for layers: by its
-	manifest's disable_environment, and (#1283, where the GPU was still not
-	listed) by the loader's own filter too, VK_LOADER_LAYERS_DISABLE (loaders
-	of 1.3.234 on), its glob added to any the player's value has. A player
-	who has set the layer's variable already keeps the layer as that says. */
-	if (!environment_read("DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1", value, sizeof(value)))
+AMD's, VK_LAYER_AMD_switchable_graphics_64 (and _32; amdvlk's on Linux
+too), which a Ryzen's integrated GPU's driver brings: #1269's RTX 5070, its
+monitor's, was not listed, and the game drew with the integrated Radeon.
+
+NVIDIA's, VK_LAYER_NV_optimus (nv-vk64.json on Windows), which sorts and
+can filter the devices by the GPU Windows and NVIDIA's profile give the
+program (#1283, where the 5070 was still not listed with AMD's off).
+Windows only: Linux's is on only for PRIME's render offload, which the
+player asks for (prime-run), and is left as it is. A laptop's dGPU is then
+listed with its iGPU, and the game's rule takes the discrete one, which
+NVIDIA's driver presents through the iGPU's display (a device that cannot
+present to the window is not usable: the iGPU then). A player who sets
+__VK_LAYER_NV_optimus keeps the layer as that says.
+
+Each by its manifest's disable_environment and by the loader's own filter,
+VK_LOADER_LAYERS_DISABLE (loaders of 1.3.234 on), its glob added to any the
+player's value has. A player who has set the layer's variable already keeps
+the layer as that says. */
+enum { LAYER_FILTER_AMD = 1, LAYER_FILTER_NV = 2 };
+
+static const struct layer_filter
+{
+	int bit;
+	const char *variable, *glob, *part, *name;
+} layer_filters[] =
+{
+	{ LAYER_FILTER_AMD, "DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1", "VK_LAYER_AMD_switchable_graphics*",
+		"switchable_graphics", "AMD's VK_LAYER_AMD_switchable_graphics" },
+	{ LAYER_FILTER_NV, "DISABLE_LAYER_NV_OPTIMUS_1", "VK_LAYER_NV_optimus", "nv_optimus",
+		"NVIDIA's VK_LAYER_NV_optimus" },
+};
+
+/* the loader's environment as the player had it (read once: the game's own
+values are not the player's after), and the filters the game adds */
+static struct
+{
+	int known;
+	int filters;
+	int disable_set;
+	char disable[1024];
+} loader_environment;
+
+/* the loader's environment: the player's, with the game's filters of
+filters (LAYER_FILTER_*, of loader_environment.filters) */
+static void loader_environment_set(int filters)
+{
+	char value[1300];
+	size_t index;
+
+	snprintf(value, sizeof(value), "%s", loader_environment.disable_set ? loader_environment.disable : "");
+	for (index = 0; index < sizeof(layer_filters) / sizeof(layer_filters[0]); index++)
 	{
-		environment_write("DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1", "1");
-		if (!environment_read("VK_LOADER_LAYERS_DISABLE", value, sizeof(value)) || !value[0])
-			environment_write("VK_LOADER_LAYERS_DISABLE", "VK_LAYER_AMD_switchable_graphics*");
-		else if (!text_has_folded(value, "switchable_graphics") && !text_has_folded(value, "~implicit~") &&
+		const struct layer_filter *filter = &layer_filters[index];
+
+		if (!(loader_environment.filters & filter->bit))
+			continue;
+		if (!(filters & filter->bit))
+		{
+			environment_clear(filter->variable);
+			continue;
+		}
+		environment_write(filter->variable, "1");
+		if (!value[0])
+			snprintf(value, sizeof(value), "%s", filter->glob);
+		else if (!text_has_folded(value, filter->part) && !text_has_folded(value, "~implicit~") &&
 			!text_has_folded(value, "~all~"))
 		{
-			snprintf(appended, sizeof(appended), "%s,VK_LAYER_AMD_switchable_graphics*", value);
-			environment_write("VK_LOADER_LAYERS_DISABLE", appended);
+			size_t length = strlen(value);
+
+			snprintf(value + length, sizeof(value) - length, ",%s", filter->glob);
 		}
 	}
+	if (value[0] || loader_environment.disable_set)
+		environment_write("VK_LOADER_LAYERS_DISABLE", value);
+	else
+		environment_clear("VK_LOADER_LAYERS_DISABLE");
+}
+
+static int load_functions(void)
+{
+	char value[1024];
+
+	if (!loader_environment.known)
+	{
+		loader_environment.known = 1;
+		loader_environment.disable_set = environment_read("VK_LOADER_LAYERS_DISABLE", loader_environment.disable,
+			sizeof(loader_environment.disable)) != NULL;
+		if (!environment_read("DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1", value, sizeof(value)))
+			loader_environment.filters |= LAYER_FILTER_AMD;
+#ifdef _WIN32
+		if (!environment_read("DISABLE_LAYER_NV_OPTIMUS_1", value, sizeof(value)) &&
+			!environment_read("__VK_LAYER_NV_optimus", value, sizeof(value)))
+			loader_environment.filters |= LAYER_FILTER_NV;
+#endif
+	}
+	loader_environment_set(loader_environment.filters);
 #ifdef _WIN32
 	if (!vk.library)
 		vk.library = LoadLibraryExW(L"vulkan-1.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -11043,10 +11639,660 @@ static void layers_log(VkPhysicalDevice device)
 		disable ? disable : "");
 }
 
-/* #1283: the adapters Windows' DXGI lists, in one line, and a warning for an
-NVIDIA or AMD one the loader does not list (the same card by the LUID, or by
-its PCI vendor and device IDs): Windows has its driver, but not that driver's Vulkan
-part, or a broken one */
+/* whether the loader has any layer of a vendor's (its name's prefix:
+VK_LAYER_NV_, VK_LAYER_AMD_), as the player's environment leaves it: one
+fact in a missing card's log (#1293), not its cause */
+static int vendor_layer_present(const char *prefix)
+{
+	VkLayerProperties layers[64];
+	uint32_t count = 64, index;
+	size_t length = strlen(prefix);
+	int present = 0;
+
+	loader_environment_set(0);
+	if (vkEnumerateInstanceLayerProperties(&count, layers) < 0)
+		count = 0;
+	loader_environment_set(loader_environment.filters);
+	for (index = 0; index < count && !present; index++)
+		present = !strncmp(layers[index].layerName, prefix, length);
+	return present;
+}
+
+/* #1293: what the loader itself says of the drivers (ICDs) it searches for,
+finds, tries and skips, asked only where a card is missing: a small instance
+of its own with a VK_EXT_debug_utils messenger chained into its create info
+(the loader implements the extension and hands such a messenger all of its
+messages while it makes the instance, whatever VK_LOADER_DEBUG says, which
+filters only its standard error: Vulkan-Loader's log.c), and a messenger
+while it lists the devices (Windows' loader asks each driver then for the
+devices of each of DXGI's adapters). The lines about drivers, each once, the
+first LOADER_LINES (a warning or error in an informational line's place
+where they are full) */
+enum { LOADER_LINES = 16, LOADER_LINE = 320 };
+
+struct loader_lines
+{
+	char line[LOADER_LINES][LOADER_LINE];
+	int serious[LOADER_LINES];
+	int count, dropped, asked;
+};
+
+static int loader_line_relevant(const char *message)
+{
+	static const char *const parts[] = { "icd", "driver", "manifest", "registry", "dxgi", "library", ".dll", ".so",
+		"shared object" };
+	size_t index;
+
+	/* (the layer call stack's indented lines, and the layers' own) */
+	if (!message[0] || isspace((unsigned char)message[0]) ||
+		(text_has_folded(message, "layer") && !text_has_folded(message, "icd")))
+		return 0;
+	for (index = 0; index < sizeof(parts) / sizeof(parts[0]); index++)
+	{
+		if (text_has_folded(message, parts[index]))
+			return 1;
+	}
+	return 0;
+}
+
+static VKAPI_ATTR VkBool32 VKAPI_CALL loader_message(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+	VkDebugUtilsMessageTypeFlagsEXT types, const VkDebugUtilsMessengerCallbackDataEXT *data, void *context)
+{
+	struct loader_lines *lines = context;
+	int serious = severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT, index, place = -1;
+
+	(void)types;
+	if (!data || !data->pMessage || !loader_line_relevant(data->pMessage))
+		return VK_FALSE;
+	for (index = 0; index < lines->count; index++)
+	{
+		if (!strncmp(lines->line[index], data->pMessage, LOADER_LINE - 1))
+			return VK_FALSE;
+	}
+	if (lines->count < LOADER_LINES)
+		place = lines->count++;
+	else
+	{
+		for (index = 0; index < LOADER_LINES && serious && place < 0; index++)
+		{
+			if (!lines->serious[index])
+				place = index;
+		}
+		lines->dropped++;
+	}
+	if (place >= 0)
+	{
+		snprintf(lines->line[place], LOADER_LINE, "%s", data->pMessage);
+		lines->serious[place] = serious;
+	}
+	return VK_FALSE;
+}
+
+static void loader_ask(struct loader_lines *lines)
+{
+	VkApplicationInfo application;
+	VkInstanceCreateInfo info;
+	VkDebugUtilsMessengerCreateInfoEXT messenger;
+	VkInstance instance = VK_NULL_HANDLE;
+	VkDebugUtilsMessengerEXT listening = VK_NULL_HANDLE;
+	const char *extension = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+	PFN_vkCreateDebugUtilsMessengerEXT create_messenger;
+	PFN_vkDestroyDebugUtilsMessengerEXT destroy_messenger;
+	PFN_vkEnumeratePhysicalDevices enumerate;
+	PFN_vkDestroyInstance destroy;
+	uint32_t count = 0;
+	VkResult result;
+
+	if (lines->asked)
+		return;
+	memset(lines, 0, sizeof(*lines));
+	lines->asked = 1;
+	memset(&messenger, 0, sizeof(messenger));
+	messenger.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
+	messenger.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT |
+		VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+	messenger.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
+		VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+	messenger.pfnUserCallback = loader_message;
+	messenger.pUserData = lines;
+	memset(&application, 0, sizeof(application));
+	application.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+	application.apiVersion = VK_API_VERSION_1_1;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+	info.pNext = &messenger;
+	info.pApplicationInfo = &application;
+	if (has_instance_extension(extension))
+	{
+		info.enabledExtensionCount = 1;
+		info.ppEnabledExtensionNames = &extension;
+	}
+	result = vkCreateInstance(&info, NULL, &instance);
+	if (result != VK_SUCCESS)
+	{
+		host_logf(HOST_LOG_INFO, "vulkan: the loader's probe instance: %s (%d)", result_name(result), (int)result);
+		return;
+	}
+	create_messenger = (PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(instance, "vkCreateDebugUtilsMessengerEXT");
+	destroy_messenger = (PFN_vkDestroyDebugUtilsMessengerEXT)vkGetInstanceProcAddr(instance,
+		"vkDestroyDebugUtilsMessengerEXT");
+	enumerate = (PFN_vkEnumeratePhysicalDevices)vkGetInstanceProcAddr(instance, "vkEnumeratePhysicalDevices");
+	destroy = (PFN_vkDestroyInstance)vkGetInstanceProcAddr(instance, "vkDestroyInstance");
+	if (info.enabledExtensionCount && create_messenger && destroy_messenger &&
+		create_messenger(instance, &messenger, NULL, &listening) != VK_SUCCESS)
+		listening = VK_NULL_HANDLE;
+	if (enumerate)
+		enumerate(instance, &count, NULL);
+	if (listening)
+		destroy_messenger(instance, listening, NULL);
+	if (destroy)
+		destroy(instance, NULL);
+}
+
+/* (a path's file name: after its last slash) */
+static const char *path_file(const char *path)
+{
+	const char *name = path;
+
+	for (; *path; path++)
+	{
+		if (*path == '/' || *path == '\\')
+			name = path + 1;
+	}
+	return name;
+}
+
+/* the loader's line that says it failed with a driver of the card's: one
+naming the manifest's or the library's file (NULL: none, or neither known,
+since another vendor's driver's failures are not this card's) */
+static const char *loader_failure(const struct loader_lines *lines, const char *manifest, const char *library)
+{
+	static const char *const failures[] = { "fail", "error", "skip", "ignor", "wrong", "doesn't support", "could not",
+		"unable", "invalid", "not found" };
+	const char *names[2];
+	int index, name;
+	size_t failure;
+
+	names[0] = manifest && manifest[0] ? path_file(manifest) : "";
+	names[1] = library && library[0] ? path_file(library) : "";
+	for (index = 0; index < lines->count; index++)
+	{
+		int named = 0, failed = 0;
+
+		for (name = 0; name < 2; name++)
+			named |= names[name][0] && text_has_folded(lines->line[index], names[name]);
+		for (failure = 0; failure < sizeof(failures) / sizeof(failures[0]) && named; failure++)
+			failed |= text_has_folded(lines->line[index], failures[failure]);
+		if (failed)
+			return lines->line[index];
+	}
+	return NULL;
+}
+
+/* (the loader's lines that name the manifest's or library's file, " | "
+between them; "none" where none do) */
+static void loader_naming(const struct loader_lines *lines, const char *manifest, const char *library, char *text,
+	size_t size)
+{
+	const char *names[2];
+	size_t length = 0;
+	int index, name;
+
+	names[0] = manifest && manifest[0] ? path_file(manifest) : "";
+	names[1] = library && library[0] ? path_file(library) : "";
+	text[0] = 0;
+	for (index = 0; index < lines->count; index++)
+	{
+		int named = 0;
+
+		for (name = 0; name < 2; name++)
+			named |= names[name][0] && text_has_folded(lines->line[index], names[name]);
+		if (named && length + 4 < size)
+			length += (size_t)snprintf(text + length, size - length, "%s%s", length ? " | " : "", lines->line[index]);
+		if (length >= size)
+			length = size - 1;
+	}
+	if (!text[0])
+		snprintf(text, size, "none of its lines names the driver's manifest or library");
+}
+
+#ifdef _WIN32
+/* #1293: the card's Vulkan registration, read where the loader reads it:
+the display adapter's key, by D3DKMTQueryAdapterInfo (KMTQAITYPE_QUERYREGISTRY,
+the adapter key's VulkanDriverName, the paths translated) of the adapter
+DXGI gives the LUID of (Vulkan-Loader's loader_windows.c,
+windows_read_manifest_from_d3d_adapters); where that cannot be asked, the
+display class's driver key of the card (by MatchingDeviceId, else
+DriverDesc). The structures are D3DKMT's (d3dkmthk.h), given here as the
+loader gives them, since not every SDK's header has them */
+struct kmt_open_luid
+{
+	LUID luid;
+	UINT adapter;
+};
+
+struct kmt_close
+{
+	UINT adapter;
+};
+
+struct kmt_query
+{
+	UINT adapter;
+	int type;
+	void *data;
+	UINT size;
+};
+
+struct kmt_registry
+{
+	int query_type;
+	UINT flags;
+	WCHAR value_name[MAX_PATH];
+	ULONG value_type, physical_adapter_index, output_value_size;
+	int status;
+	union
+	{
+		DWORD dword;
+		UINT64 qword;
+		WCHAR string[1];
+		BYTE binary[1];
+	} output;
+};
+
+typedef LONG (APIENTRY *kmt_function)(void *);
+
+enum
+{
+	KMT_QUERY_REGISTRY = 48, KMT_REGISTRY_ADAPTER_KEY = 1, KMT_REGISTRY_TRANSLATE_PATH = 1,
+	KMT_REGISTRY_SUCCESS = 0, KMT_REGISTRY_BUFFER_OVERFLOW = 1,
+	REGISTRY_TEXT = 2048, REGISTRY_PATH = 520
+};
+
+static void wide_to_utf8(const WCHAR *wide, char *text, size_t size)
+{
+	if (!WideCharToMultiByte(CP_UTF8, 0, wide, -1, text, (int)size, NULL, NULL))
+		text[0] = 0;
+	text[size - 1] = 0;
+}
+
+static int file_present(const WCHAR *path)
+{
+	DWORD attributes = GetFileAttributesW(path);
+
+	return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+/* the adapter's VulkanDriverName as the loader reads it: 1 read into text
+(REG_MULTI_SZ: the paths one after another; "" where it is longer than
+the room), 0 the adapter has none, -1 not asked (no D3DKMT, or no adapter
+of that LUID) */
+static int registration_by_luid(const unsigned char luid[8], WCHAR *text, size_t count)
+{
+	static const ULONG types[] = { REG_MULTI_SZ, REG_SZ };
+	static const WCHAR name[] = L"VulkanDriverName";
+	HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+	kmt_function open, query, close;
+	struct kmt_open_luid adapter;
+	struct kmt_close closing;
+	struct kmt_query asking;
+	struct kmt_registry *info;
+	size_t size = sizeof(*info) + count * sizeof(WCHAR), type;
+	int found = 0;
+
+	if (!gdi)
+		gdi = LoadLibraryExW(L"gdi32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+	if (!gdi)
+		return -1;
+	open = (kmt_function)(void *)GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid");
+	query = (kmt_function)(void *)GetProcAddress(gdi, "D3DKMTQueryAdapterInfo");
+	close = (kmt_function)(void *)GetProcAddress(gdi, "D3DKMTCloseAdapter");
+	if (!open || !query || !close)
+		return -1;
+	memset(&adapter, 0, sizeof(adapter));
+	memcpy(&adapter.luid, luid, 8);
+	if (open(&adapter) != 0)
+		return -1;
+	info = calloc(1, size);
+	for (type = 0; info && type < sizeof(types) / sizeof(types[0]) && !found; type++)
+	{
+		memset(info, 0, sizeof(*info));
+		info->query_type = KMT_REGISTRY_ADAPTER_KEY;
+		info->flags = KMT_REGISTRY_TRANSLATE_PATH;
+		memcpy(info->value_name, name, sizeof(name));
+		info->value_type = types[type];
+		asking.adapter = adapter.adapter;
+		asking.type = KMT_QUERY_REGISTRY;
+		asking.data = info;
+		asking.size = (UINT)size;
+		if (query(&asking) != 0)
+			continue;
+		if (info->status == KMT_REGISTRY_SUCCESS)
+		{
+			size_t chars = info->output_value_size / sizeof(WCHAR);
+
+			if (chars > count - 2)
+				chars = count - 2;
+			memcpy(text, info->output.string, chars * sizeof(WCHAR));
+			text[chars] = text[chars + 1] = 0;
+			found = 1;
+		}
+		else if (info->status == KMT_REGISTRY_BUFFER_OVERFLOW)
+		{
+			text[0] = text[1] = 0;
+			found = 1;
+		}
+	}
+	free(info);
+	closing.adapter = adapter.adapter;
+	close(&closing);
+	return found;
+}
+
+/* the same value of the display class's driver key of the card: 1, 0 or
+-1 as registration_by_luid's; where names the key */
+static int registration_by_class(const struct xgpu_vulkan_adapter *adapter, WCHAR *text, size_t count, char *where,
+	size_t where_size)
+{
+	HKEY class_key;
+	WCHAR name[64], value[512];
+	char wanted[32], narrow[512];
+	DWORD index, length, type, bytes;
+	int result = -1;
+
+	if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+		L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}", 0, KEY_READ,
+		&class_key) != ERROR_SUCCESS)
+		return -1;
+	snprintf(wanted, sizeof(wanted), "ven_%04x&dev_%04x", adapter->vendor, adapter->device);
+	for (index = 0; result < 0; index++)
+	{
+		HKEY key;
+		LSTATUS status;
+		int match = 0;
+
+		length = sizeof(name) / sizeof(name[0]);
+		if (RegEnumKeyExW(class_key, index, name, &length, NULL, NULL, NULL, NULL) != ERROR_SUCCESS)
+			break;
+		if (RegOpenKeyExW(class_key, name, 0, KEY_READ, &key) != ERROR_SUCCESS)
+			continue;
+		bytes = sizeof(value) - sizeof(WCHAR);
+		if (RegQueryValueExW(key, L"MatchingDeviceId", NULL, &type, (BYTE *)value, &bytes) == ERROR_SUCCESS &&
+			type == REG_SZ)
+		{
+			value[bytes / sizeof(WCHAR)] = 0;
+			wide_to_utf8(value, narrow, sizeof(narrow));
+			match = text_has_folded(narrow, wanted);
+		}
+		bytes = sizeof(value) - sizeof(WCHAR);
+		if (!match && RegQueryValueExW(key, L"DriverDesc", NULL, &type, (BYTE *)value, &bytes) == ERROR_SUCCESS &&
+			type == REG_SZ)
+		{
+			value[bytes / sizeof(WCHAR)] = 0;
+			wide_to_utf8(value, narrow, sizeof(narrow));
+			match = !strcmp(narrow, adapter->name);
+		}
+		if (match)
+		{
+			bytes = (DWORD)((count - 2) * sizeof(WCHAR));
+			status = RegQueryValueExW(key, L"VulkanDriverName", NULL, &type, (BYTE *)text, &bytes);
+			if (status == ERROR_SUCCESS && (type == REG_SZ || type == REG_MULTI_SZ))
+			{
+				text[bytes / sizeof(WCHAR)] = text[bytes / sizeof(WCHAR) + 1] = 0;
+				result = 1;
+			}
+			else if (status == ERROR_MORE_DATA)
+			{
+				text[0] = text[1] = 0;
+				result = 1;
+			}
+			else
+				result = 0;
+			wide_to_utf8(name, narrow, sizeof(narrow));
+			snprintf(where, where_size, "the display class's driver key %s", narrow);
+		}
+		RegCloseKey(key);
+	}
+	RegCloseKey(class_key);
+	return result;
+}
+
+/* the "library_path" of a driver's JSON manifest, its escapes undone; 0 if
+it has none */
+static int manifest_library(const char *json, char *text, size_t size)
+{
+	const char *at = strstr(json, "\"library_path\"");
+	size_t length = 0;
+
+	if (!at)
+		return 0;
+	at += strlen("\"library_path\"");
+	while (isspace((unsigned char)*at))
+		at++;
+	if (*at++ != ':')
+		return 0;
+	while (isspace((unsigned char)*at))
+		at++;
+	if (*at++ != '"')
+		return 0;
+	for (; *at && *at != '"' && length + 1 < size; at++)
+	{
+		if (*at == '\\' && at[1])
+			at++;
+		text[length++] = *at;
+	}
+	text[length] = 0;
+	return length > 0;
+}
+
+struct registration
+{
+	/* -1 not read, 0 no VulkanDriverName, 1 one */
+	int state;
+	char where[96];
+	/* the first manifest the value names ("" none known), whether it is there */
+	char manifest[REGISTRY_PATH];
+	int manifest_present;
+	/* its library_path as written ("" none), the path the loader opens,
+	whether that is there (-1 not known: a bare name, which Windows'
+	search finds) */
+	char library[REGISTRY_PATH], library_path[REGISTRY_PATH];
+	int library_present;
+};
+
+static void registration_read(const struct xgpu_vulkan_options *options, const struct xgpu_vulkan_adapter *adapter,
+	struct registration *found)
+{
+	WCHAR text[REGISTRY_TEXT], path[REGISTRY_TEXT], full[REGISTRY_TEXT];
+	int index;
+
+	memset(found, 0, sizeof(*found));
+	found->state = -1;
+	found->library_present = -1;
+	/* (each of DXGI's adapters of the card, by its LUID: #1293's was
+	listed twice) */
+	for (index = 0; index < options->adapter_count && found->state < 1; index++)
+	{
+		const struct xgpu_vulkan_adapter *same = &options->adapters[index];
+		int state;
+
+		if (same->vendor != adapter->vendor || same->device != adapter->device)
+			continue;
+		state = registration_by_luid(same->luid, text, REGISTRY_TEXT);
+		if (state > found->state)
+		{
+			found->state = state;
+			snprintf(found->where, sizeof(found->where), "the display adapter's key, by D3DKMT");
+		}
+	}
+	if (found->state < 0)
+		found->state = registration_by_class(adapter, text, REGISTRY_TEXT, found->where, sizeof(found->where));
+	if (found->state < 1 || !text[0])
+		return;
+	wide_to_utf8(text, found->manifest, sizeof(found->manifest));
+	found->manifest_present = file_present(text);
+	if (found->manifest_present)
+	{
+		HANDLE file = CreateFileW(text, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+		char json[16384];
+		DWORD read = 0;
+
+		if (file != INVALID_HANDLE_VALUE)
+		{
+			if (!ReadFile(file, json, sizeof(json) - 1, &read, NULL))
+				read = 0;
+			CloseHandle(file);
+		}
+		json[read] = 0;
+		manifest_library(json, found->library, sizeof(found->library));
+	}
+	if (!found->library[0] ||
+		!MultiByteToWideChar(CP_UTF8, 0, found->library, -1, path, REGISTRY_TEXT))
+		return;
+	/* (a full path; one relative to the manifest's folder; a bare name,
+	which LoadLibrary searches for: told where System32 has it) */
+	if ((path[0] && path[1] == L':') || path[0] == L'\\' || path[0] == L'/')
+		wcscpy(full, path);
+	else if (wcschr(path, L'\\') || wcschr(path, L'/'))
+	{
+		WCHAR *slash = NULL, *at;
+
+		wcscpy(full, text);
+		for (at = full; *at; at++)
+		{
+			if (*at == L'\\' || *at == L'/')
+				slash = at;
+		}
+		if (slash && (size_t)(slash + 1 - full) + wcslen(path) + 1 < REGISTRY_TEXT)
+			wcscpy(slash + 1, path);
+		else
+			wcscpy(full, path);
+	}
+	else
+	{
+		UINT length = GetSystemDirectoryW(full, REGISTRY_TEXT);
+
+		if (!length || length + wcslen(path) + 2 >= REGISTRY_TEXT)
+			return;
+		full[length] = L'\\';
+		wcscpy(full + length + 1, path);
+		wide_to_utf8(full, found->library_path, sizeof(found->library_path));
+		found->library_present = file_present(full) ? 1 : -1;
+		return;
+	}
+	if (GetFullPathNameW(full, REGISTRY_TEXT, path, NULL))
+		wcscpy(full, path);
+	wide_to_utf8(full, found->library_path, sizeof(found->library_path));
+	found->library_present = file_present(full);
+}
+#endif
+
+/* #1293: why a card DXGI lists is not in the loader's list, from evidence:
+the card's registration (Windows: its manifest and library, there or not)
+and the loader's own lines; the warning says what was found, then what
+follows from it. vk.adapter_missing_why: that in a few words, for the
+problem report's GPU line */
+static void adapter_missing_explain(const struct xgpu_vulkan_options *options, const struct xgpu_vulkan_adapter *adapter)
+{
+	static struct loader_lines lines;
+	const char *vendor = adapter->vendor == 0x10de ? "NVIDIA" : "AMD", *why = "not in Vulkan";
+	int index;
+
+	loader_ask(&lines);
+	for (index = 0; index < lines.count && !lines.dropped; index++)
+		host_logf(HOST_LOG_INFO, "vulkan: the loader: %s", lines.line[index]);
+	for (index = 0; index < lines.count && lines.dropped; index++)
+		host_logf(HOST_LOG_INFO, "vulkan: the loader: %s%s", lines.line[index],
+			index == lines.count - 1 ? " (and more lines of it, not kept)" : "");
+	/* (one fact among the rest: a vendor's driver registers its layers with
+	its Vulkan part) */
+	if (!vendor_layer_present(adapter->vendor == 0x10de ? "VK_LAYER_NV_" : "VK_LAYER_AMD_"))
+		host_logf(HOST_LOG_INFO, "vulkan: the loader has no %s layer either", vendor);
+#ifdef _WIN32
+	{
+		struct registration found;
+		const char *failure;
+		char naming[600];
+
+		registration_read(options, adapter, &found);
+		if (found.state < 0)
+			host_logf(HOST_LOG_INFO, "vulkan: %s's Vulkan registration: not readable (neither by D3DKMT nor in the "
+				"display class's keys)", adapter->name);
+		else if (!found.state)
+			host_logf(HOST_LOG_INFO, "vulkan: %s's Vulkan registration (%s): no VulkanDriverName", adapter->name,
+				found.where);
+		else
+			host_logf(HOST_LOG_INFO, "vulkan: %s's Vulkan registration (%s): VulkanDriverName %s%s; library_path "
+				"%s%s%s%s", adapter->name, found.where, found.manifest[0] ? found.manifest : "(too long to read)",
+				!found.manifest[0] ? "" : found.manifest_present ? " (there)" : " (missing)",
+				found.library[0] ? found.library : found.manifest_present ? "none" : "not known",
+				found.library_path[0] && strcmp(found.library_path, found.library) ? ", opened as " : "",
+				found.library_path[0] && strcmp(found.library_path, found.library) ? found.library_path : "",
+				!found.library[0] ? "" : found.library_present > 0 ? " (there)" : found.library_present < 0 ?
+				" (not in System32: Windows' search finds it, or not)" : " (missing)");
+		failure = loader_failure(&lines, found.manifest, found.library);
+		if (found.state == 0)
+		{
+			host_logf(HOST_LOG_WARN, "vulkan: %s is visible to Windows but not to Vulkan: %s's Vulkan driver isn't "
+				"registered for this card (%s has no VulkanDriverName). A clean reinstall of the %s driver is the fix",
+				adapter->name, vendor, found.where, vendor);
+			why = "Vulkan driver not registered";
+		}
+		else if (found.state > 0 && found.manifest[0] && !found.manifest_present)
+		{
+			host_logf(HOST_LOG_WARN, "vulkan: %s is visible to Windows but not to Vulkan: %s's Vulkan driver is "
+				"registered at %s, but that file is missing. A clean reinstall of the %s driver is the fix",
+				adapter->name, vendor, found.manifest, vendor);
+			why = "Vulkan manifest missing";
+		}
+		else if (found.state > 0 && found.manifest_present && !found.library[0])
+		{
+			host_logf(HOST_LOG_WARN, "vulkan: %s is visible to Windows but not to Vulkan: %s's Vulkan driver is "
+				"registered at %s, but that manifest names no library_path. A clean reinstall of the %s driver is "
+				"the fix", adapter->name, vendor, found.manifest, vendor);
+			why = "Vulkan manifest broken";
+		}
+		else if (found.state > 0 && found.library[0] && found.library_present == 0)
+		{
+			host_logf(HOST_LOG_WARN, "vulkan: %s is visible to Windows but not to Vulkan: %s's Vulkan driver is "
+				"registered at %s, which names %s, but that file is missing. A clean reinstall of the %s driver is "
+				"the fix", adapter->name, vendor, found.manifest, found.library_path, vendor);
+			why = "Vulkan driver DLL missing";
+		}
+		else if (failure)
+		{
+			host_logf(HOST_LOG_WARN, "vulkan: %s is visible to Windows but not to Vulkan: the loader tried %s and it "
+				"failed: %s. A clean reinstall of the %s driver is the fix", adapter->name,
+				found.library_path[0] ? found.library_path : found.manifest, failure, vendor);
+			why = "Vulkan driver failed to load";
+		}
+		else if (found.state > 0)
+		{
+			loader_naming(&lines, found.manifest, found.library, naming, sizeof(naming));
+			host_logf(HOST_LOG_WARN, "vulkan: %s is visible to Windows but not to Vulkan: %s's Vulkan driver is "
+				"registered and present (%s), but the loader didn't report the card: %s", adapter->name, vendor,
+				found.library_path[0] ? found.library_path : found.manifest, naming);
+			why = "Vulkan driver not reporting it";
+		}
+		else
+			host_logf(HOST_LOG_WARN, "vulkan: %s is visible to Windows but not to Vulkan, and its Vulkan registration "
+				"could not be read; the loader's own lines are above", adapter->name);
+	}
+#else
+	(void)options;
+	host_logf(HOST_LOG_WARN, "vulkan: %s is visible to the system but not to Vulkan; the loader's own lines about its "
+		"drivers are above", adapter->name);
+#endif
+	if (!vk.adapter_missing[0])
+	{
+		snprintf(vk.adapter_missing, sizeof(vk.adapter_missing), "%s", adapter->name);
+		snprintf(vk.adapter_missing_why, sizeof(vk.adapter_missing_why), "%s", why);
+	}
+}
+
+/* #1283: the adapters Windows' DXGI lists, in one line, and for an NVIDIA
+or AMD one the loader does not list (the same card by the LUID, or by its
+PCI vendor and device IDs), why: adapter_missing_explain */
 static void adapters_log(const struct xgpu_vulkan_options *options, const VkPhysicalDeviceProperties *properties,
 	unsigned char (*luids)[8], const int *luid_valid, uint32_t count)
 {
@@ -11056,6 +12302,7 @@ static void adapters_log(const struct xgpu_vulkan_options *options, const VkPhys
 	int index;
 
 	vk.adapter_missing[0] = 0;
+	vk.adapter_missing_why[0] = 0;
 	if (!options->adapter_count)
 		return;
 	text[0] = 0;
@@ -11073,7 +12320,7 @@ static void adapters_log(const struct xgpu_vulkan_options *options, const VkPhys
 	for (index = 0; index < options->adapter_count; index++)
 	{
 		const struct xgpu_vulkan_adapter *adapter = &options->adapters[index];
-		int listed = 0;
+		int listed = 0, other;
 
 		if (adapter->software || (adapter->vendor != 0x10de && adapter->vendor != 0x1002))
 			continue;
@@ -11084,14 +12331,173 @@ static void adapters_log(const struct xgpu_vulkan_options *options, const VkPhys
 		for (device = 0; device < count && !listed; device++)
 			listed = (luid_valid[device] && !memcmp(luids[device], adapter->luid, 8)) ||
 				(properties[device].vendorID == adapter->vendor && properties[device].deviceID == adapter->device);
-		if (listed)
-			continue;
-		host_logf(HOST_LOG_WARN, "vulkan: %s is visible to Windows but not to Vulkan, which usually means its driver's "
-			"Vulkan part is missing or broken: reinstalling that driver usually fixes it", adapter->name);
-		if (!vk.adapter_missing[0])
-			snprintf(vk.adapter_missing, sizeof(vk.adapter_missing), "%s", adapter->name);
+		/* (the same card twice in DXGI's list, #1293's: told once) */
+		for (other = 0; other < index && !listed; other++)
+			listed = options->adapters[other].vendor == adapter->vendor &&
+				options->adapters[other].device == adapter->device;
+		if (!listed)
+			adapter_missing_explain(options, adapter);
 	}
 }
+
+#ifdef _WIN32
+/* the PCI vendor and device IDs of the devices a bare instance lists with
+the game's layer filters of filters alone (LAYER_FILTER_*); their count, -1
+if there is no instance */
+static int probe_devices(int filters, uint32_t (*ids)[2], uint32_t most)
+{
+	VkApplicationInfo application;
+	VkInstanceCreateInfo info;
+	VkInstance instance = VK_NULL_HANDLE;
+	VkPhysicalDevice devices[16];
+	uint32_t count = most < 16 ? most : 16, index;
+	PFN_vkEnumeratePhysicalDevices enumerate;
+	PFN_vkGetPhysicalDeviceProperties describe;
+	PFN_vkDestroyInstance destroy;
+	VkResult result;
+
+	memset(&application, 0, sizeof(application));
+	application.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+	application.apiVersion = VK_API_VERSION_1_1;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+	info.pApplicationInfo = &application;
+	loader_environment_set(filters);
+	result = vkCreateInstance(&info, NULL, &instance);
+	if (result != VK_SUCCESS)
+	{
+		loader_environment_set(loader_environment.filters);
+		return -1;
+	}
+	enumerate = (PFN_vkEnumeratePhysicalDevices)vkGetInstanceProcAddr(instance, "vkEnumeratePhysicalDevices");
+	describe = (PFN_vkGetPhysicalDeviceProperties)vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties");
+	destroy = (PFN_vkDestroyInstance)vkGetInstanceProcAddr(instance, "vkDestroyInstance");
+	if (!enumerate || !describe || enumerate(instance, &count, devices) < 0)
+		count = 0;
+	for (index = 0; index < count; index++)
+	{
+		VkPhysicalDeviceProperties properties;
+
+		describe(devices[index], &properties);
+		ids[index][0] = properties.vendorID;
+		ids[index][1] = properties.deviceID;
+	}
+	if (destroy)
+		destroy(instance, NULL);
+	loader_environment_set(loader_environment.filters);
+	return (int)count;
+}
+
+static int probe_lists(const uint32_t (*ids)[2], int count, const struct xgpu_vulkan_adapter *adapter)
+{
+	int index;
+
+	for (index = 0; index < count; index++)
+	{
+		if (ids[index][0] == adapter->vendor && ids[index][1] == adapter->device)
+			return 1;
+	}
+	return 0;
+}
+
+/* whether a layer the game turns off is one the loader has, as the player's
+environment leaves it (its layers' manifests read, no instance made) */
+static int filtered_layer_present(void)
+{
+	VkLayerProperties layers[64];
+	uint32_t count = 64, index;
+	size_t filter;
+	int present = 0;
+
+	loader_environment_set(0);
+	if (vkEnumerateInstanceLayerProperties(&count, layers) < 0)
+		count = 0;
+	loader_environment_set(loader_environment.filters);
+	for (index = 0; index < count && !present; index++)
+	{
+		for (filter = 0; filter < sizeof(layer_filters) / sizeof(layer_filters[0]); filter++)
+			present |= (loader_environment.filters & layer_filters[filter].bit) &&
+				text_has_folded(layers[index].layerName, layer_filters[filter].part);
+	}
+	return present;
+}
+
+/* #1283: on a computer with more than one GPU, for each NVIDIA or AMD card
+DXGI lists that Vulkan lists too, which of the game's layer filters made it
+visible: the loader asked again (a bare instance, at the start alone) with
+none of them, and then with each alone. A report's log then says which layer
+hid it rather than that it is listed */
+static void layer_filters_explain(const struct xgpu_vulkan_options *options,
+	const VkPhysicalDeviceProperties *properties, uint32_t count)
+{
+	enum { MOST = 16 };
+	uint32_t none[MOST][2], alone[2][MOST][2];
+	int none_count = -2, alone_count[2] = { -2, -2 }, hardware = 0, index;
+	uint32_t device;
+	size_t filter;
+
+	for (index = 0; index < options->adapter_count; index++)
+		hardware += !options->adapters[index].software;
+	if (!loader_environment.filters || hardware < 2)
+		return;
+	/* (the extra instances cost the start's time: only where a card is
+	missing, or one of the layers the game turns off is there to turn off) */
+	if (!vk.adapter_missing[0] && !filtered_layer_present())
+		return;
+	for (index = 0; index < options->adapter_count; index++)
+	{
+		const struct xgpu_vulkan_adapter *adapter = &options->adapters[index];
+		char which[160];
+		int listed = 0, other;
+
+		if (adapter->software || (adapter->vendor != 0x10de && adapter->vendor != 0x1002))
+			continue;
+		for (device = 0; device < count && !listed; device++)
+			listed = properties[device].vendorID == adapter->vendor && properties[device].deviceID == adapter->device;
+		/* (the same card twice in DXGI's list: told once) */
+		for (other = 0; other < index && listed; other++)
+			listed = !(options->adapters[other].vendor == adapter->vendor &&
+				options->adapters[other].device == adapter->device);
+		if (none_count == -2)
+			none_count = probe_devices(0, none, MOST);
+		if (none_count < 0)
+			return;
+		if (!listed)
+		{
+			if (!probe_lists((const uint32_t (*)[2])none, none_count, adapter))
+				host_logf(HOST_LOG_INFO, "vulkan: %s is not in Vulkan's list with or without the game's layer "
+					"filters", adapter->name);
+			continue;
+		}
+		if (probe_lists((const uint32_t (*)[2])none, none_count, adapter))
+		{
+			host_logf(HOST_LOG_INFO, "vulkan: %s is in Vulkan's list without the game's layer filters too",
+				adapter->name);
+			continue;
+		}
+		/* (each filter alone: the one that lists the card is the layer that
+		hid it; neither alone, both together) */
+		which[0] = 0;
+		for (filter = 0; filter < sizeof(layer_filters) / sizeof(layer_filters[0]); filter++)
+		{
+			if (!(loader_environment.filters & layer_filters[filter].bit))
+				continue;
+			if (alone_count[filter] == -2)
+				alone_count[filter] = probe_devices(layer_filters[filter].bit, alone[filter], MOST);
+			if (alone_count[filter] >= 0 &&
+				probe_lists((const uint32_t (*)[2])alone[filter], alone_count[filter], adapter))
+			{
+				size_t length = strlen(which);
+
+				snprintf(which + length, sizeof(which) - length, "%s%s", length ? " and " : "",
+					layer_filters[filter].name);
+			}
+		}
+		host_logf(HOST_LOG_INFO, "vulkan: %s is in Vulkan's list because the game turned off %s; without that "
+			"it is hidden (#1283)", adapter->name, which[0] ? which : "the layers it filters, both together");
+	}
+}
+#endif
 
 /* a physical device of Vulkan 1.3 with a graphics queue (that can present to
 the surface, with one; VR's runtime's device may have none that can, and
@@ -11234,11 +12640,31 @@ static int physical_choose(const struct xgpu_vulkan_options *options)
 		host_logf(HOST_LOG_INFO, "vulkan: the loader lists no GPU");
 	layers_log(count ? devices[0] : VK_NULL_HANDLE);
 	adapters_log(options, properties, luids, luid_valid, count);
+#ifdef _WIN32
+	if (!options->choose_physical)
+		layer_filters_explain(options, properties, count);
+#endif
 	if (chosen < 0)
 	{
 		host_logf(HOST_LOG_ERROR, "vulkan: no device of Vulkan 1.3 with a graphics queue%s (%u listed)",
 			vk.surface ? " that presents to the window" : "", count);
 		return 0;
+	}
+	/* (the usable devices, in the loader's order, each with display.gpu's
+	value that chooses it: its name, or its index beside a twin) */
+	memset(&vk.gpus, 0, sizeof(vk.gpus));
+	vk.gpus.chosen = -1;
+	for (index = 0; index < count && !options->choose_physical; index++)
+	{
+		int32_t at = vk.gpus.count;
+
+		if (!gpus[index].usable || at >= XGPU_STREAM_GPUS_MOST)
+			continue;
+		xgpu_gpu_setting(gpus, (int)count, (int)index, vk.gpus.values[at], sizeof(vk.gpus.values[at]));
+		snprintf(vk.gpus.names[at], sizeof(vk.gpus.names[at]), "%s", properties[index].deviceName);
+		if ((int)index == chosen)
+			vk.gpus.chosen = at;
+		vk.gpus.count++;
 	}
 	vk.gpu_index = (uint32_t)chosen;
 	vk.gpu_count = count;
@@ -11249,6 +12675,11 @@ static int physical_choose(const struct xgpu_vulkan_options *options)
 	vkGetPhysicalDeviceMemoryProperties(vk.physical, &vk.memory_properties);
 	vk.capabilities.gpu_timestamps = vk.timestamp_bits > 0 && vk.properties.limits.timestampPeriod > 0.0f;
 	return 1;
+}
+
+void xgpu_vulkan_gpus(struct xgpu_stream_gpus *gpus)
+{
+	*gpus = vk.gpus;
 }
 
 static int device_make(const struct xgpu_vulkan_options *options)
@@ -11300,6 +12731,10 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	int present_ids = device_has_extension(VK_KHR_PRESENT_ID_EXTENSION_NAME) &&
 		device_has_extension(VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
 	int display_timing = device_has_extension(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+	/* (debug.vulkan_push_textures: the per-draw texture set pushed into the
+	command buffer, where the device offers it: its images need no descriptor
+	set or descriptor-pool space) */
+	int push_descriptors = options->push_textures && device_has_extension(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
 	VkPhysicalDevicePresentIdFeaturesKHR available_id, present_id;
 	VkPhysicalDevicePresentWaitFeaturesKHR available_wait, present_wait;
 	/* (display.ambient_occlusion "ray_traced": ray queries through
@@ -11437,6 +12872,8 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	where the device has it) */
 	if (vk.surface || (vk.surface_create && device_has_extension(VK_KHR_SWAPCHAIN_EXTENSION_NAME)))
 		extensions[extension_count++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+	if (push_descriptors)
+		extensions[extension_count++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
 	chain = &rendering.pNext;
 	if (custom_border && available_border.customBorderColors && available_border.customBorderColorWithoutFormat)
 	{
@@ -11610,6 +13047,7 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	if (vk.hdr_metadata)
 		LOAD(vkSetHdrMetadataEXT)
 #undef LOAD
+	vk.push_textures = push_descriptors && vkCmdPushDescriptorSetKHR != NULL;
 	vkGetDeviceQueue(vk.device, vk.queue_family, 0, &vk.queue);
 	if (vk.capabilities.ray_queries)
 	{
@@ -11630,6 +13068,29 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		device.scratch_alignment = structure_properties.minAccelerationStructureScratchOffsetAlignment;
 		device.timestamp_period = vk.capabilities.gpu_timestamps ? vk.properties.limits.timestampPeriod : 0.0f;
 		vk.capabilities.ray_queries = xgpu_vulkan_rt_create(&device);
+		/* (the render geometry's budget by the GPU's class: a discrete
+		card's by its memory, an integrated one's, which shares the
+		system's, smaller; the Steam Deck's class the least) */
+		if (vk.capabilities.ray_queries)
+		{
+			VkDeviceSize local = 0;
+			uint32_t heap;
+			int discrete = vk.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+
+			for (heap = 0; heap < vk.memory_properties.memoryHeapCount; heap++)
+			{
+				if (vk.memory_properties.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+					local += vk.memory_properties.memoryHeaps[heap].size;
+			}
+			if (discrete)
+				vk.capabilities.rt_budget = local >= ((VkDeviceSize)12 << 30) ? 512 : local >= ((VkDeviceSize)6 << 30) ?
+					256 : 128;
+			else
+				vk.capabilities.rt_budget = local >= ((VkDeviceSize)8 << 30) ? 256 : local >= ((VkDeviceSize)2 << 30) ?
+					128 : 64;
+			host_logf(HOST_LOG_INFO, "vulkan: the ray-traced scene's budget %d MB (%s, %.1f GB device-local)",
+				vk.capabilities.rt_budget, discrete ? "discrete" : "integrated", (double)local / 1073741824.0);
+		}
 	}
 
 	vk.capabilities.largest_target = vk.properties.limits.maxImageDimension2D;
@@ -11728,6 +13189,51 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		vk.own_memory = own_memory && *own_memory ? atoi(own_memory) != 0 : v3d;
 		vk.capabilities.completion_told = !(fence_wait && *fence_wait) || atoi(fence_wait) == 0;
 	}
+	/* (bar memory: the ring and the mirror's segments, which the CPU writes
+and the GPU reads every frame, in the device's own memory where the CPU can
+write all of it, a heap larger than the old 256 MB window, and where the
+host's memory isn't the device's already (not an integrated GPU).
+debug.vulkan_bar_uploads, on by default; off, neither) */
+	vk.bar_type = -1;
+	if (options->bar_uploads)
+	{
+		int host = memory_type(~0u, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
+		uint32_t index;
+
+		/* (not on an integrated GPU, whose "device" memory is the host's own:
+		omarchy's Radeon 8060S measured no faster with it, a little slower
+		(1% low 122 against 131 fps), and the Steam Deck's is a small carve-out
+		the textures need; RADV lists the host's GTT type first, so the test
+		below on the first host type does not catch it) */
+		int integrated = vk.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+
+		vk.bar_uploads = integrated ? 0 : BAR_RING | BAR_MIRROR;
+		for (index = 0; vk.bar_uploads && host >= 0 && index < vk.memory_properties.memoryTypeCount; index++)
+		{
+			const VkMemoryType *type = &vk.memory_properties.memoryTypes[index];
+			VkMemoryPropertyFlags wanted = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+				VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+			if (vk.memory_properties.memoryTypes[host].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+				break;
+			if ((type->propertyFlags & wanted) == wanted &&
+				vk.memory_properties.memoryHeaps[type->heapIndex].size > BAR_HEAP_LEAST)
+			{
+				vk.bar_type = (int)index;
+				break;
+			}
+		}
+		if (vk.bar_type >= 0)
+			host_logf(HOST_LOG_INFO, "vulkan: bar memory (type %d, heap of %llu MB) for the%s%s%s",
+				vk.bar_type, (unsigned long long)(vk.memory_properties.memoryHeaps[
+				vk.memory_properties.memoryTypes[vk.bar_type].heapIndex].size >> 20),
+				vk.bar_uploads & BAR_RING ? " ring" : "", vk.bar_uploads == (BAR_RING | BAR_MIRROR) ? " and the" : "",
+				vk.bar_uploads & BAR_MIRROR ? " mirror" : "");
+		else
+			host_logf(HOST_LOG_INFO, "vulkan: no bar memory used (%s)", integrated ? "an integrated GPU" :
+				host >= 0 && (vk.memory_properties.memoryTypes[host].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ?
+				"the host's memory is the device's" : "none larger than 2 GB");
+	}
 	vk.capabilities.scaled_shorts = format_has(VK_FORMAT_R16G16_SSCALED, 1, VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) &&
 		format_has(VK_FORMAT_R16G16B16_SSCALED, 1, VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) &&
 		format_has(VK_FORMAT_R16G16B16A16_SSCALED, 1, VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) &&
@@ -11754,13 +13260,12 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		/* (the problem report's GPU line: which of the GPUs listed was
 		chosen first, where the driver's long text cannot cut it off) */
 		if (vk.adapter_missing[0])
-			/* (#1283: the GPU Windows has that Vulkan does not list, before
-			the driver's text, which the line's room would cut it off by) */
-			snprintf(vk.capabilities.device, sizeof(vk.capabilities.device),
-				"%s (GPU %u of %u, Vulkan %u.%u.%u; not in Vulkan: %s)", vk.properties.deviceName, vk.gpu_index,
-				vk.gpu_count, VK_API_VERSION_MAJOR(vk.properties.apiVersion),
-				VK_API_VERSION_MINOR(vk.properties.apiVersion), VK_API_VERSION_PATCH(vk.properties.apiVersion),
-				vk.adapter_missing);
+			/* (#1283, #1293: the GPU Windows has that Vulkan does not list,
+			and why, in place of the driver's text and Vulkan's version,
+			which the line's room would cut them off by; the why before
+			the name, which the room may cut instead) */
+			snprintf(vk.capabilities.device, sizeof(vk.capabilities.device), "%s (GPU %u of %u); %s: %s",
+				vk.properties.deviceName, vk.gpu_index, vk.gpu_count, vk.adapter_missing_why, vk.adapter_missing);
 		else
 			snprintf(vk.capabilities.device, sizeof(vk.capabilities.device), "%s (GPU %u of %u, Vulkan %u.%u.%u, %s%s%s)",
 				vk.properties.deviceName, vk.gpu_index, vk.gpu_count, VK_API_VERSION_MAJOR(vk.properties.apiVersion),
@@ -11782,7 +13287,7 @@ static int device_make(const struct xgpu_vulkan_options *options)
 
 static int layouts_make(void)
 {
-	VkDescriptorSetLayoutBinding draw[5], textures[8];
+	VkDescriptorSetLayoutBinding draw[6], textures[10];
 	VkDescriptorSetLayoutCreateInfo info;
 	VkPipelineLayoutCreateInfo layout;
 	VkDescriptorSetLayout sets[5];
@@ -11812,9 +13317,14 @@ static int layouts_make(void)
 	draw[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	draw[4].descriptorCount = 1;
 	draw[4].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	/* (the enhanced flashlight's shadow map: xgpu.h's XGPU_DYNAMIC_LIGHTS_FLASHLIGHT) */
+	draw[5].binding = XGPU_VULKAN_BINDING_FLASHLIGHT_SHADOW;
+	draw[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	draw[5].descriptorCount = 1;
+	draw[5].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	info.bindingCount = 5;
+	info.bindingCount = 6;
 	info.pBindings = draw;
 	if (!check(vkCreateDescriptorSetLayout(vk.device, &info, NULL, &vk.draw_layout), "vkCreateDescriptorSetLayout"))
 		return 0;
@@ -11828,6 +13338,7 @@ static int layouts_make(void)
 	}
 	info.bindingCount = XGPU_VULKAN_TEXTURES;
 	info.pBindings = textures;
+	info.flags = vk.push_textures ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0;
 	if (!check(vkCreateDescriptorSetLayout(vk.device, &info, NULL, &vk.texture_layout), "vkCreateDescriptorSetLayout"))
 		return 0;
 	sets[0] = vk.draw_layout;
@@ -11840,6 +13351,7 @@ static int layouts_make(void)
 	the device can: XGPU_SPIRV_SET_INPUT) */
 	if (vk.capabilities.color_read)
 	{
+		info.flags = 0;
 		textures[0].binding = 0;
 		textures[0].descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
 		textures[0].descriptorCount = 1;
@@ -11855,6 +13367,7 @@ static int layouts_make(void)
 	}
 	else
 	{
+		info.flags = 0;
 		info.bindingCount = 0;
 		info.pBindings = NULL;
 		if (!check(vkCreateDescriptorSetLayout(vk.device, &info, NULL, &vk.empty_layout), "vkCreateDescriptorSetLayout"))
@@ -11890,17 +13403,25 @@ static int layouts_make(void)
 	/* (and display.shadows "ray_traced"'s dynamic lights' shadows' mask) */
 	textures[6] = textures[5];
 	textures[6].binding = XGPU_VULKAN_BINDING_LIGHT_SHADOWS;
-	info.bindingCount = 7;
+	/* (and display.rt_bounce's bounced light) */
+	textures[7] = textures[5];
+	textures[7].binding = XGPU_VULKAN_BINDING_RT_BOUNCE;
+	/* (and the light-transport pass's light table, for the one light
+	model's forward receivers) */
+	textures[8] = textures[5];
+	textures[8].binding = XGPU_VULKAN_BINDING_LT_TABLE;
+	info.flags = 0;
+	info.bindingCount = 9;
 	/* (and display.ambient_occlusion "ray_traced"'s scene, where the device
 	has ray queries) */
 	if (vk.capabilities.ray_queries)
 	{
-		textures[7].binding = XGPU_VULKAN_BINDING_WORLD_AO_SCENE;
-		textures[7].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-		textures[7].descriptorCount = 1;
-		textures[7].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-		textures[7].pImmutableSamplers = NULL;
-		info.bindingCount = 8;
+		textures[9].binding = XGPU_VULKAN_BINDING_WORLD_AO_SCENE;
+		textures[9].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+		textures[9].descriptorCount = 1;
+		textures[9].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+		textures[9].pImmutableSamplers = NULL;
+		info.bindingCount = 10;
 	}
 	info.pBindings = textures;
 	if (!check(vkCreateDescriptorSetLayout(vk.device, &info, NULL, &vk.occlusion_layout), "vkCreateDescriptorSetLayout"))
@@ -11917,6 +13438,37 @@ static int layouts_make(void)
 	return check(vkCreatePipelineLayout(vk.device, &layout, NULL, &vk.pipeline_layout), "vkCreatePipelineLayout");
 }
 
+/* the enhanced flashlight's shadow map (xgpu.h's XGPU_DYNAMIC_LIGHTS_FLASHLIGHT,
+xgpu_vulkan_light_shadows.c draws it), which the draw set names: made once,
+every texel as far as a half float goes (nothing shadowed until drawn); 1 by
+1 without ray queries, where it is never drawn nor read */
+static int flashlight_shadow_make(void)
+{
+	struct xgpu_vulkan_image_description description;
+	uint32_t size = vk.capabilities.ray_queries ? XGPU_VULKAN_FLASHLIGHT_SHADOW_SIZE : 1, index;
+	/* (not "far": Windows' headers define it away) */
+	uint16_t *texels;
+
+	memset(&description, 0, sizeof(description));
+	description.type = XGPU_VULKAN_IMAGE_2D;
+	description.format = XGPU_VULKAN_FORMAT_RGBA16F;
+	description.usage = XGPU_VULKAN_USAGE_SAMPLED | (vk.capabilities.ray_queries ? XGPU_VULKAN_USAGE_TARGET : 0);
+	description.width = description.height = size;
+	description.depth_or_layers = description.levels = 1;
+	vk.flashlight_shadow = xgpu_vulkan_image_create(&description);
+	texels = malloc((size_t)size * size * 8);
+	if (!vk.flashlight_shadow || !texels)
+	{
+		free(texels);
+		return 0;
+	}
+	for (index = 0; index < size * size * 4; index++)
+		texels[index] = 0x7bffu;
+	xgpu_vulkan_image_upload(vk.flashlight_shadow, 0, 0, 0, 0, 0, size, size, 1, texels, size * 8, size * size * 8);
+	free(texels);
+	return 1;
+}
+
 /* the draw set: the ring's ranges (dynamic offsets) of the constants and
 uniforms, the lights' block and cells, the visibility counters */
 static int draw_set_make(void)
@@ -11925,8 +13477,8 @@ static int draw_set_make(void)
 	VkDescriptorPoolCreateInfo pool;
 	VkDescriptorSetAllocateInfo allocate;
 	VkDescriptorBufferInfo buffers[4];
-	VkDescriptorImageInfo cells;
-	VkWriteDescriptorSet writes[5];
+	VkDescriptorImageInfo cells, flashlight;
+	VkWriteDescriptorSet writes[6];
 	struct xgpu_vulkan_image_description description;
 	int index;
 
@@ -11935,7 +13487,7 @@ static int draw_set_make(void)
 	sizes[1].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
 	sizes[1].descriptorCount = 1;
 	sizes[2].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	sizes[2].descriptorCount = 1;
+	sizes[2].descriptorCount = 2;
 	sizes[3].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	sizes[3].descriptorCount = 1;
 	memset(&pool, 0, sizeof(pool));
@@ -11965,7 +13517,7 @@ static int draw_set_make(void)
 	description.levels = 1;
 	vk.lights_cells = xgpu_vulkan_image_create(&description);
 	vk.lights_cells_uploaded = 0;
-	if (!vk.lights_block || !vk.samples || !vk.lights_cells)
+	if (!vk.lights_block || !vk.samples || !vk.lights_cells || !flashlight_shadow_make())
 		return 0;
 	/* (no world yet: its header's node count 0) */
 	{
@@ -11992,8 +13544,11 @@ static int draw_set_make(void)
 	cells.sampler = vk.stand_in_sampler;
 	cells.imageView = vk.lights_cells->sampled;
 	cells.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+	flashlight.sampler = vk.stand_in_sampler;
+	flashlight.imageView = vk.flashlight_shadow->sampled;
+	flashlight.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 	memset(writes, 0, sizeof(writes));
-	for (index = 0; index < 5; index++)
+	for (index = 0; index < 6; index++)
 	{
 		writes[index].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 		writes[index].dstSet = vk.draw_set;
@@ -12009,8 +13564,16 @@ static int draw_set_make(void)
 	writes[3].pImageInfo = &cells;
 	writes[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	writes[4].pBufferInfo = &buffers[3];
-	vkUpdateDescriptorSets(vk.device, 5, writes, 0, NULL);
+	writes[5].dstBinding = XGPU_VULKAN_BINDING_FLASHLIGHT_SHADOW;
+	writes[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	writes[5].pImageInfo = &flashlight;
+	vkUpdateDescriptorSets(vk.device, 6, writes, 0, NULL);
 	return 1;
+}
+
+struct xgpu_vulkan_image *xgpu_vulkan_flashlight_shadow_image(void)
+{
+	return vk.flashlight_shadow;
 }
 
 void xgpu_vulkan_dynamic_lights_upload(const void *block, uint32_t size, const void *cells, uint32_t first,
@@ -12101,6 +13664,9 @@ static int stand_ins_make(void)
 		return 0;
 	/* (display.shadows "ray_traced"'s mask of every light seen) */
 	if (!light_shadows_stand_in_make())
+		return 0;
+	/* (display.rt_bounce's none) */
+	if (!rt_bounce_stand_in_make())
 		return 0;
 	(void)sampler;
 	return 1;
@@ -12349,7 +13915,7 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 	if (!check(vkCreateSemaphore(vk.device, &semaphore, NULL, &vk.timeline), "vkCreateSemaphore"))
 		return 0;
 	semaphore.pNext = NULL;
-	vk.low_latency = (uint32_t)(options->low_latency >= 0 && options->low_latency <= 2 ? options->low_latency : 0);
+	vk.low_latency = (uint32_t)(options->low_latency >= 0 && options->low_latency <= 3 ? options->low_latency : 0);
 	if (vk.present_wait || vk.display_timing)
 	{
 		struct xgpu_vulkan_pacing_device pacing;
@@ -12395,7 +13961,7 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 	/* (past its end, the constants' range's tail: a range of 192 registers
 	at the ring's end is read through the descriptor's 384: draw_set_make) */
 	if (!buffer_make(RING_SIZE + RING_TAIL, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-		VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1, &vk.ring, &vk.ring_memory,
+		VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, BUFFER_RING, &vk.ring, &vk.ring_memory,
 		(void **)&vk.ring_mapped))
 		return 0;
 	memset(&queries, 0, sizeof(queries));
@@ -12506,6 +14072,8 @@ void xgpu_vulkan_shutdown(void)
 	if (vk.recording)
 		xgpu_vulkan_fence();
 	vkDeviceWaitIdle(vk.device);
+	/* (the pictures' threads done with what they read back) */
+	readbacks_stop();
 	xgpu_vulkan_pacing_stop();
 	xgpu_vulkan_pipeline_cache_save();
 	if (vk.validation)

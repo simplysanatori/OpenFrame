@@ -173,8 +173,11 @@ unsigned short xgpu_hdr_classify(const struct xgpu_hdr_draw *draw)
 
 	if (draw->kind & HALO_HDR_KIND_HUD_GLOW)
 		glow = XGPU_HDR_CEILING_HUD;
-	else if ((draw->kind & HALO_HDR_KIND_FIRST_PERSON) &&
-		((draw->kind & (HALO_HDR_KIND_NUMERIC | HALO_HDR_KIND_METER)) || additive))
+	/* (the weapon's numbers, its ammunition counter: a lit screen, past
+	its other glows) */
+	else if ((draw->kind & HALO_HDR_KIND_FIRST_PERSON) && (draw->kind & HALO_HDR_KIND_NUMERIC))
+		glow = XGPU_HDR_CEILING_NUMERIC;
+	else if ((draw->kind & HALO_HDR_KIND_FIRST_PERSON) && ((draw->kind & HALO_HDR_KIND_METER) || additive))
 		glow = XGPU_HDR_CEILING_WEAPON;
 	else if ((draw->kind & HALO_HDR_KIND_LIGHT) && additive && !draw->interface)
 		glow = XGPU_HDR_CEILING_LIGHT;
@@ -277,6 +280,17 @@ const char xgpu_hdr_functions_source[] =
 	"\tfloat hue = most > 0.0 ? gain * hdr_highlight(most, knee, peak, full) / most : 0.0;\n"
 	"\tfloat brightened = sdr_luminance > 0.0 ? hdr_highlight(gain * luminance / sdr_luminance, knee, peak, full) : 0.0;\n"
 	"\treturn hdr_encoded(mix(light * hue, sdr * brightened, clipped));\n"
+	"}\n"
+	"\n"
+	"vec3 hdr_camera(vec3 value, vec4 camera, float peak, float full)\n"
+	"{\n"
+	"\tvec3 light = hdr_linear(max(value, vec3(0.0))) * camera.y;\n"
+	"\tfloat luminance = dot(light, HDR_LUMA);\n"
+	"\tfloat knee = min(1.0, 0.75 * peak);\n"
+	"\tif (luminance > 0.0 && camera.x != 1.0)\n"
+	"\t\tlight *= 0.18 * pow(luminance / 0.18, camera.x) / luminance;\n"
+	"\treturn hdr_encoded(vec3(hdr_highlight(light.r, knee, peak, full), hdr_highlight(light.g, knee, peak, full),\n"
+	"\t\thdr_highlight(light.b, knee, peak, full)));\n"
 	"}\n"
 	"\n"
 	"vec3 hdr_sdr_light(vec3 value, float curve)\n"
@@ -393,6 +407,9 @@ static const char tone_map_source[] =
 	"layout(input_attachment_index = 0, set = 2, binding = 0) uniform subpassInput frame_input;\n"
 	"/* the mode, the peak, the UI's white, the full-frame peak */\n"
 	"uniform vec4 hdr;\n"
+	"/* (the next of the uniforms' block) the camera's (the mode's\n"
+	"XGPU_HDR_MODE_CAMERA, 2): its contrast, its exposure */\n"
+	"uniform vec4 window;\n"
 	"out vec4 result;\n"
 	"\n"
 	"void main()\n"
@@ -405,7 +422,7 @@ static const char tone_map_source[] =
 	"\tbvec3 not_number = notEqual(bits & uvec3(0x007fffffu), uvec3(0u));\n"
 	"\tbvec3 negative = notEqual(bits & uvec3(0x80000000u), uvec3(0u));\n"
 	"\tframe = mix(frame, mix(mix(vec3(65504.0), vec3(-65504.0), negative), vec3(0.0), not_number), special);\n"
-	"\tvec3 mapped = hdr_tone_map(frame, hdr.x, hdr.y, hdr.w);\n"
+	"\tvec3 mapped = hdr.x > 1.5 ? hdr_camera(frame, window, hdr.y, hdr.w) : hdr_tone_map(frame, hdr.x, hdr.y, hdr.w);\n"
 	"\tif (hdr.z > 0.0 && hdr.z != 1.0)\n"
 	"\t\tmapped = hdr_encoded(hdr_linear(mapped) / hdr.z);\n"
 	"\tresult = vec4(mapped, 1.0);\n"

@@ -174,6 +174,7 @@ char const *pc_menu_game_data_input_name(long function_index);
 void event_manager_post_button(short controller_index, short button_index);
 int config_text(char const *name, char *text, unsigned int size);
 int config_write(char const *name, char const *value);
+int config_set_for_run(char const *name, char const *value);
 int config_boolean(char const *name);
 long config_integer(char const *name);
 int config_default(char const *name, char *text, unsigned int size);
@@ -263,6 +264,9 @@ struct pc_menu_setting
 
 struct pc_menu_setting *pc_menu_setting_get(long definition_index);
 long pc_menu_setting_values(char const *setting, char const **values, long count);
+/* (display.gpu's devices, the renderer's: xgpu_backend.h) */
+int xgpu_backend_gpu_count(void);
+int xgpu_backend_gpus(int index, const char **value, const char **name);
 /* sdl_platform.c's: whether fullscreen can set the display's refresh rate */
 int platform_refresh_rates_settable(void);
 /* the menus' pointer, their latest click on an item and the latest place
@@ -466,6 +470,89 @@ static boolean profile_setting_boolean(short field)
 	return field != 0 && field != 4 && field != 5;
 }
 
+/* ---------- config.toml's writes held back (GOAT Settings' KEEP or REVERT,
+goat_keep_revert.inc): while held, setting_write sets its settings for this
+run alone (config_set_for_run) and keeps each one's value from before and
+the new one, so a display change shows but the file keeps the old values
+until KEEP writes them (settings_held_keep); REVERT sets the old ones back,
+again for this run alone (settings_held_revert). The game closing first
+leaves the file as it was. */
+
+#define SETTINGS_HELD_COUNT 16
+
+static struct
+{
+	boolean holding;
+	short count;
+	struct
+	{
+		char name[48];
+		char before[80];
+		char after[80];
+	} entries[SETTINGS_HELD_COUNT];
+} settings_held;
+
+/* setting_write's config.toml write of one setting: held back while
+settings_held.holding */
+static int setting_config_write(char const *name, char const *value)
+{
+	short index;
+
+	if (!settings_held.holding)
+		return config_write(name, value);
+	for (index = 0; index < settings_held.count; index++)
+	{
+		if (!strcmp(settings_held.entries[index].name, name))
+			break;
+	}
+	if (index == settings_held.count)
+	{
+		if (index == SETTINGS_HELD_COUNT || strlen(name) >= sizeof(settings_held.entries[0].name) ||
+			!config_text(name, settings_held.entries[index].before, sizeof(settings_held.entries[0].before)))
+		{
+			return 0;
+		}
+		snprintf(settings_held.entries[index].name, sizeof(settings_held.entries[0].name), "%s", name);
+	}
+	if (strlen(value) >= sizeof(settings_held.entries[0].after) || !config_set_for_run(name, value))
+		return 0;
+	snprintf(settings_held.entries[index].after, sizeof(settings_held.entries[0].after), "%s", value);
+	if (index == settings_held.count)
+		settings_held.count++;
+	return 1;
+}
+
+/* the held settings written into config.toml at their new values */
+static void settings_held_keep(void)
+{
+	short index;
+
+	for (index = 0; index < settings_held.count; index++)
+	{
+		if (!config_write(settings_held.entries[index].name, settings_held.entries[index].after))
+			platform_log("menus: could not save %s", settings_held.entries[index].name);
+	}
+	settings_held.count = 0;
+}
+
+/* the held settings back at their old values, config.toml left as it is */
+static void settings_held_revert(void)
+{
+	short index;
+
+	for (index = (short)(settings_held.count - 1); index >= 0; index--)
+	{
+		if (config_set_for_run(settings_held.entries[index].name, settings_held.entries[index].before))
+		{
+			platform_log("menus: %s = %s (reverted)", settings_held.entries[index].name,
+				settings_held.entries[index].before);
+		}
+		else
+			platform_log("menus: could not set %s back", settings_held.entries[index].name);
+	}
+	settings_held.count = 0;
+}
+
 /* ---------- Advanced Graphics' RENDER RESOLUTION row: three settings as one
 spinner, a setting named "display.render_resolution" (tools/port_settings.py):
 "original", display.resolution_scaling's Xbox 640x480, or the factor that
@@ -522,7 +609,7 @@ static boolean render_resolution_write(char const *value)
 
 	config_text("display.resolution_scaling", scaling, sizeof(scaling));
 	if (strcmp(scaling, original ? "original" : "native") &&
-		!config_write("display.resolution_scaling", original ? "original" : "native"))
+		!setting_config_write("display.resolution_scaling", original ? "original" : "native"))
 	{
 		return FALSE;
 	}
@@ -534,14 +621,14 @@ static boolean render_resolution_write(char const *value)
 	supersampling's, the render scale 1) */
 	config_text("display.render_scale", factor, sizeof(factor));
 	if (!(text_is_number(factor, &current) && current == (number < 1.0 ? number : 1.0)) &&
-		!config_write("display.render_scale", number < 1.0 ? value : "1.0"))
+		!setting_config_write("display.render_scale", number < 1.0 ? value : "1.0"))
 	{
 		return FALSE;
 	}
 	config_text("display.supersampling", factor, sizeof(factor));
 	if (text_is_number(factor, &current) && current == (number < 1.0 ? 1.0 : number))
 		return TRUE;
-	return config_write("display.supersampling", number < 1.0 ? "1.0" : value) != 0;
+	return setting_config_write("display.supersampling", number < 1.0 ? "1.0" : value) != 0;
 }
 
 /* ---------- First Person's THIS WEAPON rows (Weapon Position's): the
@@ -743,7 +830,7 @@ static boolean setting_write(char const *name, char const *value)
 	if (!strcmp(name, RENDER_RESOLUTION_SETTING))
 		return render_resolution_write(value);
 	if (strncmp(name, "profile.", 8))
-		return config_write(name, value);
+		return setting_config_write(name, value);
 	for (index = 0; index < NUMBEROF(profile_settings); index++)
 	{
 		struct player_profile *profile = player_ui_get_edit_player_profile();
@@ -2240,6 +2327,19 @@ static void settings_each_definition(struct widget_instance *widget,
 
 static void settings_search_each(boolean (*visit)(struct widget_instance *spinner,
 	struct pc_menu_setting *setting));
+static boolean settings_condition(struct widget_instance *list, char const *condition);
+static boolean settings_condition_runs(char const *condition);
+
+/* whether a row of the model is hidden on the page by its when, as
+settings_rows_conditions shows it: a setting's other rows in the same place
+(Anti-Aliasing's MSAA row on a computer, the Upscaler's DLSS rows without
+DLSS, Render Resolution's MetalFX row) are not the page's, so that their
+value, the setting's as loaded, never takes back the change made in the
+row shown (#1290) */
+static boolean settings_row_hidden(struct widget_instance *widget, struct halo_menu_model_row const *row)
+{
+	return row && row->when && settings_condition_runs(row->when) && !settings_condition(widget, row->when);
+}
 
 static void settings_each(struct widget_instance *widget, boolean (*visit)(struct widget_instance *spinner,
 	struct pc_menu_setting *setting))
@@ -2265,6 +2365,8 @@ static void settings_each(struct widget_instance *widget, boolean (*visit)(struc
 		if (!setting)
 			continue;
 		rows = TRUE;
+		if (settings_row_hidden(widget, row))
+			continue;
 		settings_widget_name(name, sizeof(name), "", row->key, "_spinner");
 		spinner = named(widget, name, 0);
 		if (spinner && spinner->type == 2 && !spinner_item(spinner))
@@ -3166,9 +3268,31 @@ static boolean settings_condition_term(struct widget_instance *list, char const 
 			(halo_temporal_dlss_drawn() && !strcmp(technique, "dlss")) ||
 			(halo_temporal_metalfx_drawn() && !strcmp(technique, "metalfx"));
 	}
+	/* (display.gpu: the renderer found devices to choose among, Vulkan's;
+	not the Mac's, whose one choice the system makes) */
+	if (!strcmp(name, "gpu_choice"))
+	{
+#if defined(__APPLE__) || defined(HALO_METAL)
+		return FALSE;
+#else
+		return xgpu_backend_gpu_count() > 0;
+#endif
+	}
 	/* (the renderer has ray queries: display.shadows "ray_traced") */
 	if (!strcmp(name, "ray_queries"))
 		return halo_world_ao_ray_queries() != 0;
+	/* (the ray-traced lighting on with the choices shown, its row on another
+	page: lt_lights.c's decision, display.dynamic_lights's choice too. It
+	traces its own shadows and occlusion, so display.shadows' and
+	display.ambient_occlusion's rows are dimmed, their values kept) */
+	if (!strcmp(name, "rt_lighting_on"))
+	{
+		char lighting[8], lights[16];
+
+		return lt_lights_pass_chosen(settings_value("display.ray_traced_lighting", lighting, sizeof(lighting)) &&
+			!strcmp(lighting, "true"), settings_value("display.dynamic_lights", lights, sizeof(lights)) ?
+			!strcmp(lights, "enhanced") : -1) != 0;
+	}
 	/* (the renderer draws display.contact_shadows: Vulkan's) */
 	if (!strcmp(name, "contact_drawn"))
 		return halo_contact_shadows_drawn() != 0;
@@ -4674,6 +4798,34 @@ static short settings_panel_wrap(struct settings_panel_wrapping *wrapping, struc
 	return wrapping->lines;
 }
 
+/* Graphics Card's device, which its row shows short (menu_tags.c's
+pc_menu_gpu_short_name), by its whole name in the panel, in capitals */
+static void settings_gpu_full_name(struct widget_instance *spinner, wchar_t *value)
+{
+	struct pc_menu_setting *setting = settings_setting_of(spinner);
+	short selected = spinner->parameters.list.selected_index;
+	char const *device_value, *name;
+	char text[SETTINGS_PANEL_VALUE_LENGTH];
+	int index, chosen;
+
+	if (!setting || strcmp(setting->setting, "display.gpu") || selected < 0 || selected >= setting->value_count)
+		return;
+	for (index = 0; (chosen = xgpu_backend_gpus(index, &device_value, &name)) >= 0; index++)
+	{
+		long at;
+
+		if (strcmp(device_value, setting->values[selected]))
+			continue;
+		for (at = 0; name[at] && at < (long)sizeof(text) - 12; at++)
+			text[at] = name[at] >= 'a' && name[at] <= 'z' ? (char)(name[at] - 'a' + 'A') : name[at];
+		snprintf(text + at, sizeof(text) - (size_t)at, "%s", chosen ? " (IN USE)" : "");
+		for (at = 0; text[at]; at++)
+			value[at] = (wchar_t)(unsigned char)text[at];
+		value[at] = 0;
+		return;
+	}
+}
+
 static void settings_panel_show(struct widget_instance *list, short tab)
 {
 	struct widget_instance *panel = list->parameters.list.extended_description;
@@ -4763,6 +4915,7 @@ static void settings_panel_show(struct widget_instance *list, short tab)
 		{
 			settings_wide_copy(value, settings_widget_text(spinner, spinner->parameters.list.selected_index),
 				SETTINGS_PANEL_VALUE_LENGTH);
+			settings_gpu_full_name(spinner, value);
 		}
 		else if (settings_slider_of(row))
 		{
@@ -16660,6 +16813,8 @@ boolean pc_menu_campaign_saved(char *level, char *difficulty, long size)
 /* ---------- Settings' search, the menu engine's */
 
 #include "settings_search_menu.inc"
+/* (GOAT Settings, display.goat_menus: screens/goat_settings.xml) */
+#include "goat_settings.inc"
 
 /* ---------- public code */
 
