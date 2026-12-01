@@ -1757,6 +1757,13 @@ static void hold_patch(unsigned char *bytes, const struct record *record)
 
 /* the records written to (not including) last; those before skip that
 draw or clear left out (a SKIP in their place, which restore knows) */
+/* within a map's preparation (its PREPARE to its PREPARED): its draws and
+clears are its pipelines' requests, never skipped, so that a play that
+skips its way to a frame has the map's pipelines made as the game had them
+(a skipped preparation left every pipeline to its first frame drawn whole,
+each said as one the preparation missed) */
+static int play_preparing;
+
 static void play_to_skipping(uint32_t last, uint32_t skip)
 {
 	uint32_t mask = ring->size - 1;
@@ -1766,7 +1773,11 @@ static void play_to_skipping(uint32_t last, uint32_t skip)
 		const struct record *record = &recording.records[next_record];
 		uint32_t at = record->position + play.offset;
 
-		if (next_record < skip && left_out(record->type))
+		if (record->type == XGPU_STREAM_PREPARE)
+			play_preparing = 1;
+		else if (record->type == XGPU_STREAM_PREPARED)
+			play_preparing = 0;
+		if (next_record < skip && !play_preparing && left_out(record->type))
 		{
 			skip_write(at, record->size);
 			continue;
@@ -1775,7 +1786,7 @@ static void play_to_skipping(uint32_t last, uint32_t skip)
 		memcpy((unsigned char *)host_pointer(ring->buffer) + (at & mask), record->data, record->bytes);
 		if (hold.active)
 			hold_patch((unsigned char *)host_pointer(ring->buffer) + (at & mask), record);
-		if (next_record < skip && record->type == XGPU_STREAM_DRAW_IMMEDIATE &&
+		if (next_record < skip && !play_preparing && record->type == XGPU_STREAM_DRAW_IMMEDIATE &&
 			record->bytes >= sizeof(struct xgpu_stream_draw_immediate))
 		{
 			struct xgpu_stream_draw_immediate *draw = (void *)((unsigned char *)host_pointer(ring->buffer) + (at & mask));
@@ -1834,6 +1845,7 @@ static void play_again(void)
 	play.offset = start - recording.records[0].position;
 	play.index = 0;
 	next_record = 0;
+	play_preparing = 0;
 	/* (the backend's temporal passes begun again, as at the stream's start:
 	their histories are the frames played since, as the game's were; the
 	light-list unit's inputs with them) */
@@ -2997,6 +3009,23 @@ static int inspected_take(uint32_t n)
 	return 0;
 }
 
+/* nonzero once the backend can no longer draw what the records ask
+(platform->failed): said once on stderr as a replay error */
+static char backend_why[256];
+
+static int backend_failed(void)
+{
+	static int said;
+
+	if (!platform->failed || !platform->failed(backend_why, sizeof(backend_why)))
+		return 0;
+	if (!said)
+		fprintf(stderr, "halo_replay: error: the backend cannot draw what the recording asks (%s): every picture "
+			"from here on is wrong\n", backend_why);
+	said = 1;
+	return 1;
+}
+
 /* (HALO_REPLAY_SEEK_SKIPS=0: every frame on the way played whole) */
 static int seek_skips = 1;
 /* the frames played whole before the one asked for (SEEK_WHOLE_FRAMES; an
@@ -3082,6 +3111,8 @@ static const char *frame_play_as(uint32_t n, int ids, int draws, int played)
 	inspect.draws = NULL;
 	inspect.draw_count = inspect.draw_capacity = 0;
 	kept.ms = (seconds_now() - started) * 1000.0;
+	if (backend_failed())
+		return "the backend failed: its picture is wrong (the backend's error above)";
 	if (!kept.pixels)
 		return "the frame's picture was not read";
 	if (ids && !kept.ids)
@@ -3322,6 +3353,12 @@ static void serve_info(struct text *text)
 		text_printf(text, ",\"loaded\":%s,\"rebuilt\":%u,\"same\":%u,\"differ\":%u,\"first_differ\":%u,"
 			"\"as_recorded\":%u}", unit.build ? "true" : "false", unit.rebuilt, unit.same, unit.differ, unit.first_differ,
 			unit.as_recorded);
+	}
+	/* (the light pass's denoiser: "rr" or "ours: <why>") */
+	if (platform->denoiser)
+	{
+		TEXT(text, ",\"denoiser\":");
+		text_string(text, platform->denoiser());
 	}
 	/* (what this service does: the requests beyond version 1's, and what a
 	backend may lack) */
@@ -4218,11 +4255,19 @@ static void serve_rt_frames(struct text *text, const struct request *request)
 
 /* ---------- rt_view: the light pass's internals of the last frame played (tools/rt2_bench.py view) */
 
+/* a pixel's flags: the denoiser's view's eighth field (1 drawn, 16 disoccluded, ...); a view of four fields (a
+guide's texel, the sample, the light: r g b a) has none, every pixel drawn (its alpha is its own value, never read
+as the flags: its next pixel's alpha was, which hid every pixel beside one whose alpha is not odd) */
+static int rt_view_flags(const struct host_render_replay_view *view, const float *at)
+{
+	return view->fields > 7 ? (int)at[7] : 1;
+}
+
 /* a view's field's or derived quantity's value at a pixel (fields: the backend's names; NAN where it has none) */
 static float rt_view_value(const struct host_render_replay_view *view, const float *at, const char *what)
 {
 	uint32_t field;
-	int flags = (int)at[7];
+	int flags = rt_view_flags(view, at);
 
 	if (!strcmp(what, "cut_share"))
 		return at[0] > 0.0f ? 1.0f - (at[2] < at[0] ? at[2] : at[0]) / at[0] : NAN;
@@ -4230,13 +4275,13 @@ static float rt_view_value(const struct host_render_replay_view *view, const flo
 		return flags & 16 ? 1.0f : 0.0f;
 	if (!strcmp(what, "history"))
 		return at[3];
-	if (!strcmp(what, "grad_change"))
+	if (!strcmp(what, "grad_change") && view->fields > 11)
 	{
 		float a = at[8], b = at[9], larger = a > b ? a : b;
 
 		return a >= 0.0f && larger > 1.0e-8f ? fabsf(b - a) / larger : NAN;
 	}
-	if (!strcmp(what, "lit_change"))
+	if (!strcmp(what, "lit_change") && view->fields > 11)
 	{
 		float a = at[10], b = at[11], larger = a > b ? a : b;
 
@@ -4280,7 +4325,7 @@ static void rt_view_box_json(struct text *text, const struct host_render_replay_
 		for (x = x0; x < x1; x++)
 		{
 			const float *at = &view->values[((size_t)y * view->width + x) * view->fields];
-			int flags = (int)at[7];
+			int flags = rt_view_flags(view, at);
 
 			inside++;
 			if (!(flags & 1))
@@ -4596,7 +4641,7 @@ static void serve_rt_view(struct text *text, const struct request *request)
 			{
 				const float *at = &view.values[pixel * view.fields];
 
-				values[pixel] = ((int)at[7] & 1) ? rt_view_value(&view, at, what) : NAN;
+				values[pixel] = (rt_view_flags(&view, at) & 1) ? rt_view_value(&view, at, what) : NAN;
 				if (!isfinite(values[pixel]))
 					values[pixel] = NAN;
 				else
@@ -4959,11 +5004,12 @@ static const char *const record_type_names[XGPU_STREAM_RECORD_TYPES] =
 	[XGPU_STREAM_PREPARED] = "prepared", [XGPU_STREAM_PREPARE] = "prepare", [XGPU_STREAM_LOADING] = "loading",
 	[XGPU_STREAM_HDR] = "hdr", [XGPU_STREAM_TONE_MAP] = "tone_map", [XGPU_STREAM_SCREENSHOT] = "screenshot",
 	[XGPU_STREAM_PICTURE_POSITION] = "picture_position", [XGPU_STREAM_GAMMA] = "gamma", [XGPU_STREAM_PANINI] = "panini",
+	[XGPU_STREAM_COLOR_FILTER] = "color_filter",
 	[XGPU_STREAM_SHARP_UPSCALE] = "sharp_upscale", [XGPU_STREAM_HDR_SDR_CURVE] = "hdr_sdr_curve",
 	[XGPU_STREAM_HDR_PEAK_NITS] = "hdr_peak_nits",
 	[XGPU_STREAM_HDR_GAMUT] = "hdr_gamut",
 	[XGPU_STREAM_PASS_TIMES] = "pass_times", [XGPU_STREAM_MOTION] = "motion", [XGPU_STREAM_RT_SHADOWS] = "rt_shadows",
-	[XGPU_STREAM_CONTACT_SHADOWS] = "contact_shadows", [XGPU_STREAM_GPUS] = "gpus", [XGPU_STREAM_RT_BOUNCE] = "rt_bounce", [XGPU_STREAM_LT_LIGHTS] = "lt_lights", [XGPU_STREAM_LT_INPUTS] = "lt_inputs",
+	[XGPU_STREAM_CONTACT_SHADOWS] = "contact_shadows", [XGPU_STREAM_GPUS] = "gpus", [XGPU_STREAM_RT_BOUNCE] = "rt_bounce", [XGPU_STREAM_LT_LIGHTS] = "lt_lights", [XGPU_STREAM_LT_INPUTS] = "lt_inputs", [XGPU_STREAM_FOG] = "fog", [XGPU_STREAM_VISIBILITY_RAYS] = "visibility_rays",
 	[XGPU_STREAM_WORLD_AO_WINDOW] = "world_ao_window", [XGPU_STREAM_WORLD_AO_FIELD] = "world_ao_field",
 	[XGPU_STREAM_PIPELINE_STAND_IN] = "pipeline_stand_in", [XGPU_STREAM_CATEGORY] = "category",
 	[XGPU_STREAM_DYNAMIC_LIGHTS_WORLD] = "dynamic_lights_world", [XGPU_STREAM_WORLD_AO_PREPASS] = "world_ao_prepass",
@@ -5726,10 +5772,19 @@ static int serve(void)
 			fprintf(stderr, "halo_replay: the stream stopped (error %u)\n", ring->error);
 			reply_error(&reply, "the stream stopped");
 		}
+		else if (backend_failed())
+		{
+			char said[384];
+
+			/* (its own reason: an image or buffer not made for want of
+			memory, a pipeline not made, a pass that could not draw) */
+			snprintf(said, sizeof(said), "the backend failed (%s): its pictures are wrong", backend_why);
+			reply_error(&reply, said);
+		}
 		text_add(&reply, "\n", 1);
 		fwrite(reply.data, 1, reply.used, stdout);
 		fflush(stdout);
-		if (ring->error)
+		if (ring->error || backend_failed())
 			break;
 	}
 	free(line);
@@ -5739,6 +5794,54 @@ static int serve(void)
 }
 
 /* ---------- main */
+
+/* the denoiser the recording's game drew with, by the game's log beside it
+(game.log, as tools/rt2_bench.py and tools/demo_to_recording.py keep it, or
+a run folder's halo.log): "rr" where it says DLSS Ray Reconstruction
+denoised the ray-traced lighting (xgpu_vulkan_dlss.c), "" where the log
+says nothing of it, NULL where there is no log beside the recording */
+static const char *recorded_denoiser(const char *path)
+{
+	static const char said[] = "denoised and upscaled by NVIDIA DLSS Ray Reconstruction";
+	static const char *const names[] = {"game.log", "halo.log"};
+	const size_t length = sizeof(said) - 1;
+	char log_path[4096], buffer[65536];
+	size_t folder = 0, index, name;
+
+	for (index = 0; path[index]; index++)
+	{
+		if (path[index] == '/' || path[index] == '\\')
+			folder = index + 1;
+	}
+	if (folder + 16 > sizeof(log_path))
+		return NULL;
+	for (name = 0; name < sizeof(names) / sizeof(*names); name++)
+	{
+		size_t kept = 0, got, at;
+		FILE *file;
+		int found = 0;
+
+		memcpy(log_path, path, folder);
+		strcpy(log_path + folder, names[name]);
+		if (!(file = fopen(log_path, "rb")))
+			continue;
+		/* (read in pieces, each piece's last bytes kept for a line across two) */
+		while (!found && (got = fread(buffer + kept, 1, sizeof(buffer) - kept, file)) > 0)
+		{
+			kept += got;
+			for (at = 0; at + length <= kept && !found; at++)
+				found = buffer[at] == said[0] && !memcmp(buffer + at, said, length);
+			if (kept >= length)
+			{
+				memmove(buffer, buffer + kept - (length - 1), length - 1);
+				kept = length - 1;
+			}
+		}
+		fclose(file);
+		return found ? "rr" : "";
+	}
+	return NULL;
+}
 
 static void usage(void)
 {
@@ -5850,6 +5953,32 @@ int host_render_replay_main(int argc, char *argv[], const struct host_render_rep
 		{
 			fprintf(stderr, "halo_replay: no %s device\n", platform->backend);
 			return 2;
+		}
+		/* (the light pass's denoiser said, and refused where it is not the
+		recording's: a recording whose game drew with Ray Reconstruction (its
+		log beside it says so) is never drawn with ours. HALO_REPLAY_DENOISER
+		asks for one instead: "rr", "ours" (the workbench's jobs that
+		measure the undenoised sample, tools/rt2_bench_hosts.py's
+		JOB_MEASURES) or "any") */
+		if (platform->denoiser)
+		{
+			const char *denoiser = platform->denoiser(), *wanted = getenv("HALO_REPLAY_DENOISER");
+			const char *recorded = recorded_denoiser(path);
+			int asked = wanted && *wanted;
+
+			fprintf(stderr, "halo_replay: denoiser: %s\n", denoiser);
+			fprintf(stderr, "halo_replay: the recording's denoiser: %s%s\n",
+				!recorded ? "unknown (no game log beside it)" : *recorded ? "rr (its game log)" :
+				"ours or none (its game log)", asked ? "; HALO_REPLAY_DENOISER asks instead" : "");
+			if (!asked)
+				wanted = recorded;
+			if (wanted && *wanted && strcmp(wanted, "any") && strncmp(denoiser, wanted, strlen(wanted)))
+			{
+				fprintf(stderr, "halo_replay: error: the recording asks for the %s denoiser (%s), this replay has %s"
+					"%s\n", wanted, asked ? "HALO_REPLAY_DENOISER" : "its game log", denoiser,
+					asked ? "" : "; HALO_REPLAY_DENOISER=ours draws it with ours on purpose");
+				return 6;
+			}
 		}
 	}
 	outer_install();

@@ -171,6 +171,7 @@ symbols in this file:
 #include "rasterizer/xbox/rasterizer_xbox_water.h"
 #include "rasterizer/xbox/shader_transparent_chicago_preprocessor.h"
 #include "view_fov.h" /* port: port/linux/game/view_fov.c */
+int lt_lights_pass_on(void); /* port: port/linux/game/lt_lights.h, the ray-traced lighting on */
 
 /* ---------- constants */
 
@@ -206,10 +207,13 @@ enum
 #endif
 
 /* port: sprites that are light, which display.hdr_highlight_boost gains
-(render_sprite.c: a self-illuminated particle, a glow; #1123) */
+(render_sprite.c: a self-illuminated particle, a glow; #1123); sprites the
+ray-traced lighting's light grid lights (render_sprite.h's
+_build_sprites_lit_bit) */
 enum
 {
 	_rasterizer_geometry_emitter_bit = NUMBER_OF_RASTERIZER_GEOMETRY_FLAGS + 1,
+	_rasterizer_geometry_lit_bit,
 };
 
 enum
@@ -1167,6 +1171,9 @@ static int transparent_hdr_kind(
 	if (TEST_FLAG(group->geometry_flags, _rasterizer_geometry_emitter_bit))
 		kind |= TEST_FLAG(group->geometry_flags, _rasterizer_geometry_first_person_bit) ?
 			HALO_HDR_KIND_EMITTER_FIRST_PERSON : HALO_HDR_KIND_EMITTER;
+	/* (sprites left unlit for the ray-traced lighting's light grid) */
+	if (TEST_FLAG(group->geometry_flags, _rasterizer_geometry_lit_bit))
+		kind |= HALO_HDR_KIND_LIT;
 	return kind;
 }
 
@@ -3112,8 +3119,24 @@ void rasterizer_transparent_geometry_group_draw(
 										_shader_type_transparent_glass);
 							short reflection_type = glass->reflection_type;
 							long result;
+							/* port: with the ray-traced lighting every glass's
+							reflection is its own mirror ray, traced from its
+							surface (HALO_RT_REFLECTION_GLASS), the level's
+							and an object's alike, a miss's as the opaque
+							reflections' misses; no mirror's window is drawn
+							(render.c), so a dynamic mirror's glass is drawn
+							as other glass, its reflection a cube map lookup
+							whose texel is that ray's */
+							boolean traced = lt_lights_pass_on();
+							boolean traced_mirror = reflection_type ==
+								_shader_transparent_glass_reflection_type_dynamic_mirror && traced;
 
-							if (reflection_type ==
+							if (traced_mirror)
+							{
+								reflection_type =
+									_shader_transparent_glass_reflection_type_flat_cube_map;
+							}
+							else if (reflection_type ==
 								_shader_transparent_glass_reflection_type_dynamic_mirror)
 							{
 								if (!global_window_parameters.has_mirror ||
@@ -3222,7 +3245,7 @@ void rasterizer_transparent_geometry_group_draw(
 
 							if ((glass->reflection_view_perpendicular_color.alpha > 0.0f ||
 									glass->reflection_view_parallel_color.alpha > 0.0f) &&
-								(glass->reflection_map.index != NONE ||
+								(glass->reflection_map.index != NONE || traced_mirror || /* port: (traced) */
 									reflection_type ==
 										_shader_transparent_glass_reflection_type_dynamic_mirror))
 							{
@@ -3423,8 +3446,10 @@ void rasterizer_transparent_geometry_group_draw(
 								/* port: display.rt_reflections: the reflection's cube
 								map (texture 3) traced, the level's glass (its vertices
 								in the world; not a dynamic mirror's target:
-								port/linux/src/d3d8_device.c) */
-								halo_rt_reflection(!group->node_matrices &&
+								port/linux/src/d3d8_device.c); with the ray-traced
+								lighting, every glass's own mirror ray */
+								halo_rt_reflection(traced ? HALO_RT_REFLECTION_GLASS :
+									!group->node_matrices &&
 									reflection_type != _shader_transparent_glass_reflection_type_dynamic_mirror ?
 									HALO_RT_REFLECTION_MIRROR : HALO_RT_REFLECTION_NONE);
 								rasterizer_transparent_geometry_group_draw__internal(group, FALSE);
@@ -4262,4 +4287,208 @@ void rasterizer_transparent_geometry_order_models(short *order, long count)
 	{
 		memcpy(order, result, count * sizeof(*order));
 	}
+}
+
+/* port: (the ray-traced lighting's glows: port/linux/game/world_rt_game.c's
+world_rt_source_glow, xgpu_stream.h's struct xgpu_world_rt_glow) a
+transparent generic or chicago shader drawn adding as an object's part, as
+rasterizer_transparent_geometry_group_draw above draws it for that object
+(animation its function values and change colours, at game_time): its
+combiners (shader_transparent_generic_create's or _chicago_create's, the
+draw's own; each generic stage's c0 as the draw sets it, its c1 the
+create's; a chicago shader's none), its maps' bitmaps (tag indices), flags
+(map k's bit k unfiltered, bit 4 + k its u clamped, bit 8 + k its v
+clamped) and coordinates' transforms (shader_texture_animation_evaluate's
+rows, by the map's own scales: the coordinates it is given are the model's
+already scaled by its base map scale), and the fade its draw's last stage
+multiplies by (its fade source's value, 1 none). Its maps' count; 0 where
+the draw is not one of a surface's own coordinates (a cube or screen-space
+first map, the first map scaled by distance, a numeric display, whose
+bitmap is its counter's) or not drawn adding */
+short rasterizer_transparent_glow(
+	struct shader *shader,
+	struct render_animation const *animation,
+	real game_time,
+	struct pixel_shader_definition *program,
+	long maps[4],
+	unsigned long *map_flags,
+	real transforms[4][2][4],
+	real *fade)
+{
+	struct tag_block const *map_block;
+	short fade_source;
+	short map_count;
+	short map_index;
+	short stage_index;
+	unsigned long flags = 0;
+	byte shader_flags;
+
+	if (!shader)
+	{
+		return 0;
+	}
+	if (shader->base.type == _shader_type_transparent_generic)
+	{
+		struct shader_transparent_generic const *generic =
+			&((struct shader_transparent_generic_definition const *)shader)->generic;
+
+		if (generic->type != _shader_transparent_generic_type_2d_map ||
+			generic->framebuffer_blend_function != _framebuffer_blend_function_add ||
+			!shader_transparent_generic_create(shader, program))
+		{
+			return 0;
+		}
+		shader_flags = generic->flags;
+		fade_source = generic->framebuffer_fade_source;
+		map_block = &generic->maps;
+		/* (each stage's c0 as the draw sets it: its function's value between
+		its colours, by its object's first function's where the stage says,
+		times its source's change colour) */
+		for (stage_index = 0;
+			stage_index < generic->stages.count && stage_index < MAXIMUM_SHADER_TRANSPARENT_GENERIC_STAGES;
+			stage_index++)
+		{
+			struct shader_transparent_generic_stage const *stage = TAG_BLOCK_GET_ELEMENT(
+				&generic->stages,
+				stage_index,
+				struct shader_transparent_generic_stage);
+			real_argb_color constant_color0;
+			real function_value;
+			long component_index;
+
+			if (animation &&
+				TEST_FLAG(stage->flags, _shader_transparent_generic_stage_flag_a_out_controls_color0_animation_bit))
+				function_value = animation->values[0];
+			else
+				function_value = periodic_function_evaluate(
+					stage->constant_color0_animation_function,
+					stage->constant_color0_animation_period != 0.0f ?
+						game_time/stage->constant_color0_animation_period : 0.0f);
+			for (component_index = 0;
+				component_index < NUMBEROF(constant_color0.n);
+				component_index++)
+				constant_color0.n[component_index] = PIN(function_value*(stage->constant_color1.n[component_index]-
+					stage->constant_color0.n[component_index]) + stage->constant_color0.n[component_index], 0.0f, 1.0f);
+			if (stage->constant_color0_animation_source > 0 &&
+				stage->constant_color0_animation_source < NUMBER_OF_SHADER_ANIMATION_SOURCES &&
+				animation &&
+				animation->colors)
+			{
+				real_rgb_color const *external_color =
+					&animation->colors[stage->constant_color0_animation_source-1];
+
+				for (component_index = 0;
+					component_index < NUMBEROF(external_color->n);
+					component_index++)
+					constant_color0.rgb.n[component_index] *= external_color->n[component_index];
+			}
+			program->constant_0[stage_index] = real_argb_color_to_pixel32(&constant_color0);
+		}
+	}
+	else if (shader->base.type == _shader_type_transparent_chicago)
+	{
+		struct shader_transparent_chicago const *chicago =
+			&((struct shader_transparent_chicago_definition const *)shader)->chicago;
+
+		if (chicago->type != _shader_transparent_chicago_type_2d_map ||
+			chicago->framebuffer_blend_function != _framebuffer_blend_function_add ||
+			!shader_transparent_chicago_create(shader, program))
+		{
+			return 0;
+		}
+		shader_flags = chicago->flags;
+		fade_source = chicago->framebuffer_fade_source;
+		map_block = &chicago->maps;
+	}
+	else
+	{
+		return 0;
+	}
+	if (TEST_FLAG(shader_flags, _shader_transparent_flag_first_map_is_in_screenspace_bit) ||
+		TEST_FLAG(shader_flags, _shader_transparent_flag_scale_first_map_with_distance_bit) ||
+		TEST_FLAG(shader_flags, _shader_transparent_flag_numeric_bit))
+	{
+		return 0;
+	}
+	map_count = (short)MIN(map_block->count, NUMBER_OF_SHADER_TRANSPARENT_MAPS);
+	if (map_count <= 0)
+	{
+		return 0;
+	}
+	for (map_index = 0; map_index < 4; map_index++)
+	{
+		maps[map_index] = NONE;
+		csmemset(transforms[map_index], 0, sizeof(transforms[map_index]));
+		transforms[map_index][0][0] = 1.0f;
+		transforms[map_index][1][1] = 1.0f;
+	}
+	for (map_index = 0; map_index < map_count; map_index++)
+	{
+		struct shader_texture_animation const *map_animation;
+		struct tag_reference const *map;
+		word map_flags_word;
+		real u_scale, v_scale, u_offset, v_offset, rotation;
+		short u_clamped, v_clamped;
+
+		if (shader->base.type == _shader_type_transparent_generic)
+		{
+			struct shader_transparent_generic_map const *generic_map = TAG_BLOCK_GET_ELEMENT(
+				map_block,
+				map_index,
+				struct shader_transparent_generic_map);
+
+			map_animation = &generic_map->map_animation;
+			map = &generic_map->map;
+			map_flags_word = generic_map->flags;
+			u_scale = generic_map->map_u_scale;
+			v_scale = generic_map->map_v_scale;
+			u_offset = generic_map->map_u_offset;
+			v_offset = generic_map->map_v_offset;
+			rotation = generic_map->map_rotation;
+			u_clamped = _shader_transparent_map_flag_u_clamped_bit;
+			v_clamped = _shader_transparent_map_flag_v_clamped_bit;
+		}
+		else
+		{
+			struct shader_transparent_chicago_map const *chicago_map = TAG_BLOCK_GET_ELEMENT(
+				map_block,
+				map_index,
+				struct shader_transparent_chicago_map);
+
+			map_animation = &chicago_map->map_animation;
+			map = &chicago_map->map;
+			map_flags_word = chicago_map->flags;
+			u_scale = chicago_map->map_u_scale;
+			v_scale = chicago_map->map_v_scale;
+			u_offset = chicago_map->map_u_offset;
+			v_offset = chicago_map->map_v_offset;
+			rotation = chicago_map->map_rotation;
+			u_clamped = _shader_transparent_chicago_map_flag_u_clamped_bit;
+			v_clamped = _shader_transparent_chicago_map_flag_v_clamped_bit;
+		}
+		maps[map_index] = map->index;
+		/* (the draw's address modes: a 2D first map wraps unless clamped, as
+		every other map does) */
+		if (TEST_FLAG(map_flags_word, _shader_transparent_map_flag_unfiltered_bit))
+			flags |= 1ul << map_index;
+		if (TEST_FLAG(map_flags_word, u_clamped))
+			flags |= 1ul << (4 + map_index);
+		if (TEST_FLAG(map_flags_word, v_clamped))
+			flags |= 1ul << (8 + map_index);
+		shader_texture_animation_evaluate(
+			map_animation,
+			animation,
+			u_scale,
+			v_scale,
+			u_offset,
+			v_offset,
+			rotation,
+			game_time,
+			(real_vector4d *)transforms[map_index][0],
+			(real_vector4d *)transforms[map_index][1]);
+	}
+	*map_flags = flags;
+	*fade = fade_source > 0 && fade_source < NUMBER_OF_SHADER_ANIMATION_SOURCES && animation && animation->values ?
+		animation->values[fade_source-1] : 1.0f;
+	return map_count;
 }

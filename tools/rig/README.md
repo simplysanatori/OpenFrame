@@ -14,6 +14,11 @@ tools/rig/goat-rig @omarchy run look --build my-branch --shots at:12 -- HALO_NET
 tools/rig/goat-rig fetch omarchy:look ~/Desktop/look  # pictures, video, logs back to the Mac
 ```
 
+Linux builds on an NVIDIA rig (the 5900X) and every Windows build are configured `--dlss`, and whatever targets a
+build asks for, the DLSS module and its runtimes are built beside the binaries (and copied into bosgame's VM). A
+`halo_replay` draws a recording with its own denoiser: one whose `game.log` beside it says Ray Reconstruction refuses
+to start without it (exit 6); `HALO_REPLAY_DENOISER=ours` draws it with ours on purpose (`any`: whatever it has).
+
 ## Recipes
 
 **1. One game, one picture** (12 s into the game; `at:12+4` keeps 5 frames):
@@ -153,12 +158,13 @@ python3 tools/rt2_bench.py run ... --checkpoint 120   # the new code's reach bef
 python3 tools/rt2_bench.py run ... --exact            # each try a fresh replay, every frame whole (~35 s)
 ```
 One replay serves every try, across separate `run` commands: the first `run` of a recording and replay build on a
-rig starts a kept replay there (`tools/rt2_bench_keep.py`, detached; ended by 20 idle minutes, the owner playing, a
-rebuild, or to keep at most 3), which plays the moment once exactly and keeps the light pass's whole state a
+rig starts a kept replay there (`tools/rt2_bench_keep.py`, detached; ended by 5 idle minutes, a run waiting for the GPU, the owner playing, a
+rebuild, to keep at most 3, or by hand: `python3 tools/rt2_bench_keep.py release --host 5900x [--build REF]
+[--name REC]`; it starts only with room on the GPU, about 1 GB a million pixels and 1.2 GB besides), which plays the moment once exactly and keeps the light pass's whole state a
 checkpoint (`--checkpoint` frames) before the measured frames; each try (this run's or a later one's) reloads the
 changed kernels (compiled on the Mac, sent to the rig) and settings, puts that state back and plays the rest whole,
 the last picture to `build/rt2_bench/v<N>.png`. Each run says `warm: from the kept checkpoint` or `cold (why)`
-(a50 on omarchy: cold 56 s, warm 6-10 s, the 90 frames drawn; the kept replay holds the GPU lock only during a run). Unchanged code gives the full replay's frames bit for bit (`verify` checks it);
+(a50 on omarchy: cold 56 s, warm 6-10 s, the 90 frames drawn; a kept replay holds the GPU lock shared and one of its 3 picture slots for as long as its replay lives, idle too, since its memory stays on the GPU; idle, it gives them up at once to a measuring run or a picture run waiting for a slot). Unchanged code gives the full replay's frames bit for bit (`verify` checks it);
 `verify --change VAR=value` shows how far a try strays by the frames since the checkpoint. How the light list is built
 (`port/linux/game/lt_lights_build.c`: the kinds, the k's, the spot conversion, the suns' and the sky's constants,
 the object lamps' choice) is tried with `--unit` on a recording made by a build with the list's inputs
@@ -186,7 +192,7 @@ light missing). The reference is the same kernels on the same held frame with th
 the bounce traced, no denoiser: its input sample accumulated, 2000 plays after 200, converged when the mean's error
 from 8 batches is under 1%); what stays is the data and the models (the sky, the materials, the lamps' power, one
 bounce from the hits' direct light, the bounce at half resolution, the first-person and forward receivers' paths).
-Everything stays on the rig; the 5900X (after the owner check) accumulates fastest.
+Everything stays on the rig; the 5900X (after the owner check) accumulates fastest. view, reference, terms and triage ask the recording's kept replay too (the one `run` keeps, started cold where there is none): each job from its checkpoint (`CHECKPOINT_FRAMES` or up to 240 more before the frame, played whole), one job after another, the job's settings given by `rt_reload`; no replay of a job's own but on bosgame or a classic recording (no light pass to keep), said loudly. Each summary names the denoiser. On a recording made with DLSS Ray Reconstruction, reference, terms and triage measure the light before any denoiser (our denoiser's views, which RR has none of): they draw it with ours by design and say so ("denoiser: ours (by design: ...)"), in a kept replay of their own; run, verify and view judge the denoised picture and require RR (`rt2_bench_hosts.JOB_MEASURES`).
 Each result (every accumulation, the denoiser's numbers, the presented pictures' numbers) is kept beside the
 recording (`<recording>/cache/<key>`) under a key of everything it depends on: the recording's bytes, the replay's
 binary (the backend's C and the built-in kernels' SPIR-V; only the commit label and the linker's build id left
@@ -197,16 +203,26 @@ rebuild or recording draws only what it changes; `--no-cache` draws everything. 
 `--kernels` gives view, reference, terms and triage the working tree's kernels, as `run` has them.
 
 **Shared recordings, one per moment and game side** (`tools/rt2_bench_hosts.py`): a recording holds what the game
-sent the renderer, so it stays valid for every build whose game side is the same. Recordings live in
-`~/goat-rig/rt2-bench/shared/<moment>[-classic][-at<s>]@<key>` on each rig, `<key>` a hash of the build's tree without
-the replay's side (port/linux/vulkan: the backend, the light pass's C and GLSL; xgpu_spirv.c; port/tools/replay;
-lt_lights_build.c, the light-list unit, once recordings carry LT_INPUTS), the docs and the workbench's Python, plus
-the moment's staging. Stale (a new key) when the game's C changes (lt_lights.c's gather, lt_emitters.c,
-dynamic_lights.c, xgpu_stream.h, lt_lights.h / lt_lights_inputs.h, the recorder), its assets or the staging.
+sent the renderer, so it stays valid for every build whose render side is the same. Recordings live in
+`~/goat-rig/rt2-bench/shared/<moment>[-classic][-at<s>]@<key>` on each rig, `<key>` a hash of the build's whole
+game side less the areas known not to touch the render stream (`NOT_RENDER_SIDE`: the replay side, port/linux/vulkan,
+xgpu_spirv.c, port/tools/replay, lt_lights_build.c; bots and AI, menus and their assets, audio, networking, saves,
+tools, docs), plus the moment's staging. A change there keeps every recording valid; anything else re-keys, an
+unlisted new file included (port_config.c too: it mixes render defaults in).
 `record` REFUSES when a valid recording of the moment exists on any rig and says which (`--force-new REASON` records
 a new generation anyway, the reason logged on the rig and a row added to `~/dev/rt2-recordings.md`); `--name NAME`
 becomes a link to the shared one. `run`, `view`, `reference`, `terms`, `triage` and `verify` find it by `--moment`
-(`--at S` picks one to another second), never record, and copy it from another Linux rig when that beats waiting.
+(`--at S` picks one to another second) and copy it from another Linux rig when that beats waiting; when this game
+side has none yet they record it first (the moment's own staging, to its end).
+
+**Recordings never go stale** (`tools/rt2_bench_remake.py`): when the replay build refuses a recording as another
+stream version (a change like #1451's), these commands remake it from its source on that rig and go on: a play-test's
+from its demo and span (`demo_to_recording.py`'s meta.json: the demo, the tick, the seek and stop, the player's
+config.toml) into `<stem>-r<key>` (and `-classic`; the build's game-side key, never the stream version: `--remake` makes one for a new game side though the replay reads the old), the old one kept for replays of its version; a moment's as
+this game side's shared recording. A demo the game itself refuses (another build's or platform's) cannot be
+remade: that moment needs a fresh F8. Anything that starts `halo_replay` on a rig recording by hand (the Inspector)
+asks first: `python3 tools/rt2_bench_remake.py --host 5900x --build master --recording <its path>` prints the path
+to use.
 Each record collects its rig's old shared recordings to a budget (least recently used first, none used within the
 hour; 60 GB free kept on the 5900X and omarchy).
 
@@ -215,6 +231,17 @@ load, a measuring run's lock, its owner's game: the 5900X only when its owner is
 every replay; the VM with no game in it) and the try sent to the least busy below its cap (`CAPS`), a rig with the
 recording first. `--host 5900x|omarchy|bosgame` still picks one.
 
+**Copies** (`tools/rt2_bench_copy.py`): `rt2_bench.py copy --name <recording> --from 5900x --to bosgame|omarchy
+[--pair]` copies a recording's folder (moment.hrpl, meta.json, manifest.json, config.toml, the game log, the demo;
+not the rig's pipeline cache) to another rig, bosgame's into the VM through omarchy, never through the Mac; with
+`--pair` its classic one too. Every file's size and SHA-256 and the header are checked on arrival, and the key it
+was made by is kept in the copy's `copy.json` and checked; anything different is refused and removed, and a
+different recording already under that name is never overwritten. Any command whose host lacks its recording
+(`--host bosgame`, or the host `--host auto` chose) copies it first the same way and says so. A copy is then
+checked like any recording: against the build's game side for the platform it was recorded on (a Linux
+recording in the VM against the build's Linux key), and the replay still refuses a stream version it does not
+read. Each copy gets a row in `~/dev/rt2-recordings.md`'s copies.
+
 `--host bosgame` runs the same commands on the Windows VM's RTX 3090: the Windows build and `windows_replay`
 cross-compiled on omarchy, the recording made by `goat-rig @bosgame run` (its own data folder in the VM, the maps and
 the MCC import linked; the import copied from omarchy's once), the replay (`halo_replay.exe`) run in the VM, its
@@ -222,6 +249,29 @@ recordings in the VM's `~/goat-rig/rt2-bench`. The VM is reached through omarchy
 (`RT2_BOSGAME_ROUTE` changes the hops), where the replay holds bosgame's and winvm's locks shared; its scripts run
 in Git Bash there. Nothing starts while a game runs in the VM. `reference`, `terms` and `triage` work out their
 numbers with the VM's Python 3.12 and numpy, their pictures brought back as a tar stream through the hops.
+
+## agent-link: messages to the player
+
+`tools/rig/agent-link` (run from a Mac checkout) lets an agent ask the person playing a question and read the
+answer, and see each F8 report the moment it is saved. It is a developer's tool: the game takes part only with
+`debug.agent_link = true` in its config.toml (or `HALO_AGENT_LINK=1`), never in player menus, and only through two
+files in its data root's `agent/` folder (`port/linux/src/agent_link.c`). No socket, no port.
+```sh
+tools/rig/agent-link @5900x say "Is the flicker back?" --choices yes,no --wait 300   # prints the id, then the answer
+tools/rig/agent-link @5900x watch                    # each answer and F8 report as a JSON line (for Monitor)
+tools/rig/agent-link @omarchy where --run my-label   # which game it would use
+```
+The message shows as chat lines of "Claude" in any game (in the menus on the console's lines too), staying up
+until it is answered. The player answers with **F5, F6, F7** (the first, second, third choice), or **T** and a typed
+reply (Enter sends, Esc drops it); in a network game T is the match's chat, so the reply is a chat line starting
+`@claude` (it goes to the outbox, not the players). A line goes to `agent/outbox.jsonl` for each answer,
+`{"id":"q1","reply":"yes","via":"key","choice":0,"time":...}` (`"via":"chat"` typed; `"id":null` for an `@claude`
+line with no message waiting), for each F8 report, `{"event":"f8","report":<zip>,"demo":<the demo being
+recorded>,"map":...,"ticks":...,"note":...}`, and `{"event":"start",...}` as the game starts. The script finds the
+game through `/tmp/openh1-agent-link-<user>/<pid>`, which each game with the link on writes (Linux and macOS): the
+owner's install (`~/Applications/OpenH1*`) first, else the only one; `--run <label>` picks a goat-rig run's,
+`--data <folder>` a folder by hand. It says which it used. A message sent before the game started is not shown.
+In a goat-rig run, pass `HALO_AGENT_LINK=1` after `--`.
 
 ## What it does for you
 

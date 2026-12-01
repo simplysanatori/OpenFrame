@@ -357,13 +357,35 @@ struct world_rt_texture
 void halo_world_rt_mesh(unsigned long id, void const *data, unsigned long size);
 /* ... a skinned mesh (the same, its positions in its model's default pose,
 each vertex's two nodes and its first's weight after: world_rt.c), which
-each object of it traces as its pose skins it; and the frame's poses
-(struct world_rt_pose, sent before its instances, which name them) */
+each object of it traces as its pose skins it, its nodes' default
+inverses after; and the poses that changed this frame (struct
+world_rt_pose, sent before its instances, which name them by key) */
 void halo_world_rt_skinned_mesh(unsigned long id, void const *data, unsigned long size);
 struct world_rt_pose;
 void halo_world_rt_poses(struct world_rt_pose const *poses, unsigned long count);
 void halo_world_rt_textures(struct world_rt_texture const *textures, unsigned long count);
+/* (world_rt.h's struct world_rt_material_eval, _frame) */
+struct world_rt_material_eval;
+struct world_rt_material_frame;
+void halo_world_rt_material_evals(struct world_rt_material_eval const *evals, unsigned long count);
+void halo_world_rt_material_frame(struct world_rt_material_frame const *frames, unsigned long count);
+/* the next draws' material for the material pass, its index among the
+ray-traced scene's plus one (0: none; ~/dev/rt2-material-pass.md, M1b),
+the view's axis (the camera's forward, three floats; NULL as it was), and
+whether the draw is the pre-pass's twin too, a model's own draw (1, the
+first-person weapon's 2) or the material pass's alone (0, the structure's
+texture pass drawn again) */
+void halo_world_rt_material_draw(unsigned long material, float const *view_axis, int twin);
 void halo_world_ao_instances(struct world_ao_instance const *instances, unsigned long count);
+/* ... the instances that moved since the last instances or moves handed
+(xgpu_stream.h's WORLD_AO_MESH _INSTANCE_MOVES: as its struct
+xgpu_world_ao_instance_move), the list otherwise as it was */
+struct world_ao_instance_move
+{
+	float transform[3][4];
+	unsigned int index, pad[3];
+};
+void halo_world_rt_instance_moves(struct world_ao_instance_move const *moves, unsigned long count);
 /* where the window's opaque surfaces are drawn (WORLD_AO_SPAN_*), whatever
 the setting and while a map's pipelines are prepared: the draws that take
 the world's light when it is on, which the renderer's manifest notes of

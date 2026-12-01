@@ -51,8 +51,12 @@ the game simulates, nothing sent between machines.
 #include "items/weapon_definitions.h"
 #include "light_sources.h"
 
-/* (port/linux/game/lt_lights.c: the ray-traced lighting on) */
+/* (port/linux/game/lt_lights.c: the ray-traced lighting on; an effect's
+glowing particles, which light as lamps then) */
 int lt_lights_pass_on(void);
+int lt_lights_effect_glows(long effect_index);
+int lt_lights_object_glows(long object_index);
+void lt_lights_particles_new_map(void);
 
 #include <math.h>
 #include <stdlib.h>
@@ -293,6 +297,7 @@ void light_sources_new_map(
 	void)
 {
 	light_sources.found = FALSE;
+	lt_lights_particles_new_map();
 }
 
 static void light_sources_find(
@@ -375,10 +380,12 @@ brightness (a Lambertian emitter of radiance L lights what touches it by pi
 L, which reflects albedo times L), so the light's peak, at its middle, is
 the display's color: its color^2.2 times BRIGHTNESS there is the color^2.2.
 As its color, in gamma (the game's lights' 0 to 1, which the renderer takes
-to the power 2.2) */
+to the power 2.2). With the ray-traced lighting the panel is a Lambertian
+disk whose radiance is the display's color as drawn (lt_lights_build.c):
+its strength 1 */
 static real light_sources_display_strength(void)
 {
-	return powf(1.0f / LIGHT_SOURCES_RENDER_BRIGHTNESS, 1.0f / 2.2f);
+	return lt_lights_pass_on() ? 1.0f : powf(1.0f / LIGHT_SOURCES_RENDER_BRIGHTNESS, 1.0f / 2.2f);
 }
 
 /* an object light's radius: the classic light model's where it has one of
@@ -477,6 +484,10 @@ static void light_sources_effects(
 		struct light_source_effect const *entry;
 
 		if (row < 0)
+			continue;
+		/* (with the ray-traced lighting, an effect whose particles glow
+		lights by them, its real source: lt_lights.c's glowing particles) */
+		if (lt_lights_effect_glows(effect_index))
 			continue;
 		entry = &light_source_effects[row];
 		light_sources_effect_position(object_index, &position);
@@ -672,6 +683,11 @@ static void light_sources_objects(
 			real_point3d position;
 
 			if (light_sources.object_definitions[row] != object->definition_index)
+				continue;
+			/* (with the ray-traced lighting, an object that glows lights by
+			its glow, its real source: lt_lights.c's lamps, the light tree's
+			emitters) */
+			if (lt_lights_object_glows(iterator.index))
 				continue;
 			if (TEST_FLAG(_object_mask_unit, object->object.type) && !(object->object.body_vitality > 0.0f))
 				continue;

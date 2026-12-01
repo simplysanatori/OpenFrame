@@ -25,15 +25,16 @@ The pass is a triangle over the window drawn as the light-shadow passes
 are (xgpu_vulkan_light_shadows.c: the backend's draw sets, the occlusion's
 with the ray-traced scene, the hit set), its kernels GLSL compiled offline
 (lt/e1.vert, lt/e1.frag; tools/vulkan_lt_shaders.py). Its image is then
-the one the surfaces read at display.rt_bounce's binding, which they add,
-in this mode, after the game's own lights, linearly (xgpu_spirv.c's
-lt_e1_add).
+the one the surfaces read at display.rt_bounce's binding, which the
+engine's compose applies once to the material pass's albedos (M3:
+lt/compose.frag, xgpu_vulkan_lt_compose).
 
 HALO_LT_E1_DUMP ("1-5,30,100-120": frames counted from the count's last
 start) writes the mean at those frames as half floats into HALO_LT_E1_DUMP_DIR
 (the current folder by default) as lt_e1_<frame>.rgba16f: a 16-byte header
 ("LTE1", width, height, frame as uint32) and RGBA rows from the first.
-HALO_LT_E1_UNSHADOWED=1 (checking) casts no shadow ray. Render thread alone.
+HALO_LT_E1_UNSHADOWED=1 (checking) casts no shadow ray; it and HALO_LT_TABLE_LOG are
+read again on each reload, as the other HALO_LT_* settings. Render thread alone.
 */
 
 #include "host.h"
@@ -55,6 +56,8 @@ HALO_LT_E1_UNSHADOWED=1 (checking) casts no shadow ray. Render thread alone.
 #include <string.h>
 
 #include "lt/xgpu_vulkan_lt_shaders.inc"
+/* (a sky light's sun or fill bound, the light list's) */
+#include "../game/lt_sky_fill.h"
 
 /* (debug.pass_times' name of the pass; HALO_VULKAN_DRAW_TIMES' kind) */
 #define LT_OWNER "LIGHT TRANSPORT"
@@ -62,21 +65,6 @@ HALO_LT_E1_UNSHADOWED=1 (checking) casts no shadow ray. Render thread alone.
 /* the counts' caps: E2's (the design's diffuse history), the accumulation's */
 #define LT_E2_CAP 64
 #define LT_ACCUMULATE_CAP (1 << 20)
-/* the disk's radius (world units: a lamp's lens, about 3 cm) */
-#define LT_DISK_RADIUS 0.01f
-/* the flashlight's linear power over the tag's decoding taken to linear, set once so that the beam's centre on the
-c20 corner's wall at about 3 m shows as bright as the original's gamma add, falling off physically from there
-(~/dev/rt2-calibration.json's flashlight_power_scale and its derivation, with the physical falloff of lt/e1.frag; the truth renderer uses the same) */
-#define LT_POWER_SCALE 1.009f
-/* a point light's k (lt_lights.c's lt_point_power_scale, the same rule:
-~/dev/rt2-calibration.json's dynamic_power_scales): the classic light
-model's own light (BRIGHTNESS x color^2.2 x W(d / r) / (1 + core d^2),
-core = max(CORE / r^2, 1 / CORE_MOST^2)) over the pass's at k = 1, at half
-the reach, so each light adds what the classic adds about it, whatever its
-reach (a muzzle flash, an explosion, a bolt, the port's own lights) */
-#define LT_CLASSIC_BRIGHTNESS 1.7f
-#define LT_CLASSIC_CORE 12.0f
-#define LT_CLASSIC_CORE_MOST 0.6f
 /* the lamp moved this far in a frame (world units): a jump, the count started again */
 #define LT_JUMP 0.25f
 /* where the parameters start in the draw set's uniforms (lt/e1.frag's) */
@@ -86,7 +74,9 @@ reach (a muzzle flash, an explosion, a bolt, the port's own lights) */
 _Static_assert(sizeof(struct xgpu_world_ao_pass) <= LT_PARAMS_OFFSET, "the pass's uniforms before the parameters");
 _Static_assert(XGPU_DYNAMIC_LIGHTS_GRID_Z == 16 && XGPU_DYNAMIC_LIGHTS_FLASHLIGHT_COOKIE_SIZE == 80 &&
 	XGPU_DYNAMIC_LIGHTS_FLASHLIGHT_FALLOFF == 32 && XGPU_WORLD_CASCADES == 4 && XGPU_WORLD_AO_INPUT_PRESENT == 0x400u &&
-	XGPU_SPIRV_RT_MASK_AO == 0x13u && XGPU_SPIRV_RT_HIT_TEXTURES == 512u, "lt/e1.frag's constants");
+	XGPU_SPIRV_RT_MASK_AO == 0x13u && XGPU_SPIRV_RT_HIT_TEXTURES == 512u &&
+	XGPU_SPIRV_RT_GELS == XGPU_VULKAN_RT_GELS && XGPU_SPIRV_BINDING_RT_GELS == 4 && XGPU_VULKAN_RT_GELS == 8u,
+	"lt/e1.frag's constants");
 
 /* lt/e1.frag's, std140 */
 struct lt_params
@@ -109,8 +99,9 @@ struct lt_params
 	/* the unified direct light (the default; HALO_LT_DI=old off, lt/di.glsl; lt_di_*):
 	its LT_DI_* flags, the frame's dynamic lights', dynamic groups' and
 	grid's first rows; the suns, dynamic lights, level's groups, dynamic
-	groups; the grid's middle and first cell; the classes' power and the
-	share of candidates drawn by it */
+	groups; the grid's middle and first cell; the classes' power, the
+	share of candidates drawn by it and the block's rows with a dynamic group
+	each (the first) */
 	int32_t di[4];
 	int32_t di_counts[4];
 	float di_grid[4];
@@ -142,7 +133,25 @@ enum
 	LT_EMITTER_VISIBILITY = 4096,
 	/* (the unified direct light's grid, lt/di.glsl's DI_GRID) */
 	LT_DI_GRID = 8192,
+	/* (the denoisers' guides, the main draw's extra outputs; with FINAL,
+	a guide shown in place of the light: lt/e1.frag's GUIDES, GUIDE_VIEW) */
+	LT_GUIDES = 268435456,
+	LT_GUIDE_VIEW = 536870912,
 };
+/* GUIDE_VIEW's control.z: how the guide is shown (lt/e1.frag's
+guide_shown), its texel at half the pixel's coordinates (the bounce's) */
+enum
+{
+	LT_SHOW_LIGHT, LT_SHOW_DISTANCE, LT_SHOW_RAW = 15, LT_SHOW_HALF = 16,
+	/* (the material check's: its alpha shown as grey, or its colour with an
+	alpha of 1, the views' "drawn": lt/e1.frag's GUIDE_VIEW) */
+	LT_SHOW_ALPHA_GREY = 32, LT_SHOW_ALPHA_ONE = 64
+};
+/* the main draw's guides (xgpu_vulkan_lt.h): direct_diffuse, then the
+surfaces' own from the engine's material evaluation at each pixel's
+primary ray (lt/material.glsl; ~/dev/rt2-material-pass.md, M1a):
+diffuse_albedo, specular_albedo, emission */
+#define LT_MAIN_GUIDES 4
 /* lights[2]'s (lt/e1.frag's LIGHTS_*) */
 enum
 {
@@ -236,15 +245,6 @@ _Static_assert(LT_TABLE_TEXELS == XGPU_SPIRV_LT_TABLE_TEXELS && LT_SUN_ROW == XG
 	LT_LAMP_ROW == XGPU_SPIRV_LT_LAMP_ROW && LT_LAMPS == XGPU_SPIRV_LT_LAMPS &&
 	LT_TABLE_ROWS == XGPU_SPIRV_LT_TABLE_ROWS, "the light table as the forward receivers read it (xgpu_spirv.h)");
 #define LT_ONLY_IDS 8
-/* the suns' direct share of the lightmap, a k for a sun (a narrow sky
-light) and one for a fill (a wide one, LT_FILL_DIAMETER across or more:
-b30's 50 degree sky light): ~/dev/rt2-calibration.json's sun_power_scale and
-fill_power_scale: the sun's from the lightmap's own sun shadows (its
-sunlit less its shadowed, b30), the fill's from the truth renderer's static
-fit with sun and fill apart (b30, the lightmap ^2.2)) */
-#define LT_SUN_POWER_SCALE 0.417f
-#define LT_FILL_POWER_SCALE 0.187f
-#define LT_FILL_DIAMETER 0.17453293f
 /* a level lit live: the radiosity tool's unit (lt_light_colour.h's
 LT_TOOL_K, 1 / pi; its records carry it; these for HALO_LT_REAL_SKY=1 on a
 recording made before) */
@@ -283,6 +283,12 @@ _Static_assert(LT_KIND_POINT == 0 && LT_KIND_SPOT == 1 && LT_KIND_PANEL == 2 && 
 static struct
 {
 	int mode, made, failed, said, prepared;
+	/* the gels the pass projects (xgpu_vulkan_rt_gels: each entry's texture
+	slot, 0 none), the table frame each was last named in, and that frame's
+	count; whether too many were named at once (said once) */
+	uint32_t gels[XGPU_VULKAN_RT_GELS];
+	unsigned long gel_named[XGPU_VULKAN_RT_GELS], gel_frame;
+	int gels_full_said;
 	VkShaderModule vertex, fragment;
 	VkSampler sampler;
 	struct xgpu_vulkan_pipeline_description pass, copy;
@@ -308,8 +314,21 @@ static struct
 	inputs and guides at the lighting's pixels, the light the surfaces read
 	at the output's; the light the pass bound last; the kernels) */
 	struct xgpu_vulkan_image *low_inputs, *low_guides, *full, *bound;
-	struct xgpu_vulkan_pipeline_description scale_down, scale_up;
+	struct xgpu_vulkan_pipeline_description scale_down, scale_up, scale_down_material;
+	/* (the compose, M3: its pipeline for the window's colour format last drawn) */
+	struct xgpu_vulkan_pipeline_description compose;
+	/* (the fog screen the compose applies: xgpu_vulkan_lt_fog_screen) */
+	struct xgpu_vulkan_lt_fog_screen fog_screen;
+	/* (the material pass's targets at the lighting's pixels, and whether
+	this frame's: lt_scaled) */
+	struct xgpu_vulkan_image *low_materials[3];
+	int low_materials_valid;
+	int material_rays;
 	int scale, scale_said;
+	/* the output's window corners (its pixels), the pass's own where it lights
+	at the output's resolution: the light grid's view row (the surfaces read
+	it by their gl_FragCoord, xgpu_vulkan_lt_indirect.c) */
+	int32_t output_corners[4];
 	/* (the forward table: this frame's rows, the flashlight's among them,
 	then the frame before's: the one light model's forward receivers' and
 	the denoiser's deterministic gradients', xgpu_vulkan_lt_table_halves) */
@@ -328,16 +347,19 @@ static struct
 	int rows[2], ids_current, reservoir_current, reservoirs_valid;
 	/* (the stream's frame, the pre-pass's history[1]: HALO_LT_TABLE_LOG's) */
 	unsigned long ids_frame;
-	/* the settings (read once): HALO_LT_ONLY, _HEROES, _RESTIR, _SUN,
-	_KIND_SCALE, _DROP */
+	/* the settings (read again on each reload: a kept replay's request,
+	lt_settings): HALO_LT_ONLY, _HEROES, _RESTIR, _SUN, _KIND_OFF, _DROP,
+	_TABLE_LOG, _E1_UNSHADOWED, _SKY_LIGHT */
 	int settings_read, only, heroes_on, restir_on, sun_on, reuse_on, only_ids, emitter_reservoirs_valid;
+	int table_log, unshadowed;
+	/* (HALO_LT_SKY_LIGHT: the drawn sky the scene's sky light, lt_sky_stand_in;
+	0 comparing, the tag's dome and fills in its place) */
+	int sky_light;
 	/* (HALO_LT_MASK's, the workbench's light by term: LT_MASK_*) */
 	int mask;
 	uint32_t only_id[LT_ONLY_IDS];
-	float kind_scale[6];
-	/* (HALO_LT_KIND_SCALE gave the kind's: a level lit live's sky rows
-	(their own real k) scaled only then) */
-	int kind_given[6];
+	/* (HALO_LT_KIND_OFF: the kinds left out, their lights' power none) */
+	int kind_off[6];
 	int drop_kind;
 	uint32_t drop_id;
 	/* the last pass lit its level live by the sky's traced lights, the
@@ -362,7 +384,21 @@ static struct
 	VkShaderModule di_fragment;
 	struct xgpu_vulkan_pipeline_description di_pass;
 	struct xgpu_vulkan_image *di_grid_image;
+	/* the denoisers' guides (HALO_LT_GUIDES, xgpu_vulkan_lt.h): on, the one
+	HALO_LT_GUIDE_VIEW shows (-1 none) and how; the main draw's (the direct
+	diffuse light), its pipelines with it, the ones this frame
+	drew (XGPU_VULKAN_LT_GUIDE_* bits), the lighting's corners; the view's
+	raw copy (RGBA16F, the replay's "guide_<name>" view) */
+	int guides_on, guide_view, guide_show;
+	struct xgpu_vulkan_image *guide_images[LT_MAIN_GUIDES], *guide_raw;
+	struct xgpu_vulkan_pipeline_description pass_guides, di_guides;
+	uint32_t guides_valid;
+	int32_t guide_corners[4];
 } lt = { -1 };
+
+const char *const xgpu_vulkan_lt_guide_names[XGPU_VULKAN_LT_GUIDES] = { "direct_diffuse", "direct_specular",
+	"indirect_diffuse", "indirect_specular", "normal_roughness", "depth", "motion", "diffuse_albedo", "specular_albedo",
+	"emission", "color" };
 
 void xgpu_vulkan_lt_guides(struct xgpu_vulkan_image *guides)
 {
@@ -472,6 +508,16 @@ void xgpu_vulkan_lt_shaders_reload(const char *folder)
 	__atomic_store_n(&lt_reload_asked, 1, __ATOMIC_RELEASE);
 }
 
+/* the kernels made and their sources' names (string constants), for
+xgpu_vulkan_lt_kernel_name; a reload's too (the same words, the same
+module) */
+#define LT_NAMED 64
+static struct
+{
+	VkShaderModule module;
+	const char *source;
+} lt_named[LT_NAMED];
+
 static VkShaderModule lt_shader(const char *source, const uint32_t *words, size_t count)
 {
 	VkShaderModule module;
@@ -479,6 +525,7 @@ static VkShaderModule lt_shader(const char *source, const uint32_t *words, size_
 	char path[1100];
 	FILE *file;
 	long size;
+	size_t named;
 
 	if (!lt_shader_folder_read)
 	{
@@ -502,6 +549,14 @@ static VkShaderModule lt_shader(const char *source, const uint32_t *words, size_
 		fclose(file);
 	module = xgpu_vulkan_shader(words, count);
 	free(read);
+	/* (its name kept: xgpu_vulkan_lt_kernel_name) */
+	for (named = 0; module && named < LT_NAMED; named++)
+		if (!lt_named[named].module || lt_named[named].module == module)
+		{
+			lt_named[named].module = module;
+			lt_named[named].source = source;
+			break;
+		}
 	return module;
 }
 
@@ -536,18 +591,44 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		{ "denoise_guide_fold.frag", lt_denoise_guide_fold_spirv, sizeof(lt_denoise_guide_fold_spirv) / sizeof(uint32_t) },
 		/* (the indirect light and reflections: xgpu_vulkan_lt_indirect.c) */
 		{ "e1_indirect.frag", lt_indirect_spirv, sizeof(lt_indirect_spirv) / sizeof(uint32_t) },
+		/* (its modes that light hits, a kernel each: lt/indirect.glsl's LT_PART_*) */
+		{ "e1_indirect_grid.frag", lt_indirect_grid_spirv, sizeof(lt_indirect_grid_spirv) / sizeof(uint32_t) },
+		{ "e1_indirect_bounce.frag", lt_indirect_bounce_spirv, sizeof(lt_indirect_bounce_spirv) / sizeof(uint32_t) },
+		{ "e1_indirect_specular.frag", lt_indirect_specular_spirv,
+			sizeof(lt_indirect_specular_spirv) / sizeof(uint32_t) },
+		{ "e1_indirect_cache.frag", lt_indirect_cache_spirv, sizeof(lt_indirect_cache_spirv) / sizeof(uint32_t) },
 		/* (the unified direct light: lt/di.glsl) */
 		{ "e1_di.frag", lt_e1_di_spirv, sizeof(lt_e1_di_spirv) / sizeof(uint32_t) },
 		/* (the lighting at a reduced resolution: lt_scaled) */
 		{ "scale_down.frag", lt_scale_down_spirv, sizeof(lt_scale_down_spirv) / sizeof(uint32_t) },
 		{ "scale_up.frag", lt_scale_up_spirv, sizeof(lt_scale_up_spirv) / sizeof(uint32_t) },
+		{ "scale_down_material.frag", lt_scale_down_material_spirv,
+			sizeof(lt_scale_down_material_spirv) / sizeof(uint32_t) },
+		/* (the engine's material pass: xgpu_vulkan_stream.c's material_draw) */
+		{ "material_draw.frag", lt_material_draw_spirv, sizeof(lt_material_draw_spirv) / sizeof(uint32_t) },
+		{ "material_draw_model.frag", lt_material_draw_model_spirv,
+			sizeof(lt_material_draw_model_spirv) / sizeof(uint32_t) },
+		/* (the light applied once: xgpu_vulkan_lt_compose) */
+		{ "compose.frag", lt_compose_spirv, sizeof(lt_compose_spirv) / sizeof(uint32_t) },
+		/* (the sky map: xgpu_vulkan_lt_sky.c) */
+		{ "sky.frag", lt_sky_spirv, sizeof(lt_sky_spirv) / sizeof(uint32_t) },
 	};
 	size_t index;
 
 	for (index = 0; index < sizeof(kernels) / sizeof(kernels[0]); index++)
 		if (!strcmp(kernels[index].source, source))
-			return lt_shader(source, kernels[index].words, kernels[index].count);
+			return lt_shader(kernels[index].source, kernels[index].words, kernels[index].count);
 	return VK_NULL_HANDLE;
+}
+
+const char *xgpu_vulkan_lt_kernel_name(VkShaderModule module)
+{
+	size_t named;
+
+	for (named = 0; module && named < LT_NAMED && lt_named[named].module; named++)
+		if (lt_named[named].module == module)
+			return lt_named[named].source;
+	return NULL;
 }
 
 static struct xgpu_vulkan_image *lt_image_free(struct xgpu_vulkan_image *image);
@@ -694,6 +775,17 @@ static int lt_shaders(void)
 	lt.di_pass = lt.pass;
 	lt.di_pass.pixel_shader = lt.di_fragment;
 	lt.di_prepared = 0;
+	/* (the main draws with the guide's extra output: the direct diffuse
+	light, xgpu_vulkan_lt.h's format) */
+	lt.pass_guides = lt.pass;
+	lt.pass_guides.motion_format = XGPU_VULKAN_FORMAT_RGBA16F;
+	lt.pass_guides.motion_mask = 15;
+	/* (the materials' three: LT_MAIN_GUIDES') */
+	lt.pass_guides.extra_formats[0] = XGPU_VULKAN_FORMAT_RGBA16F;
+	lt.pass_guides.extra_formats[1] = XGPU_VULKAN_FORMAT_RGBA16F;
+	lt.pass_guides.extra_formats[2] = XGPU_VULKAN_FORMAT_RGBA16F;
+	lt.di_guides = lt.pass_guides;
+	lt.di_guides.pixel_shader = lt.di_fragment;
 	/* (the lighting at a reduced resolution, lt_scaled: the inputs and
 	guides shrunk, two outputs; the light upsampled) */
 	memset(&lt.scale_down, 0, sizeof(lt.scale_down));
@@ -705,6 +797,17 @@ static int lt_shaders(void)
 	lt.scale_down.motion_format = XGPU_VULKAN_FORMAT_RGBA32_UINT;
 	lt.scale_down.motion_mask = 15;
 	lt.scale_down.samples = 1;
+	/* (the material pass's targets at them: three RGBA16F) */
+	memset(&lt.scale_down_material, 0, sizeof(lt.scale_down_material));
+	lt.scale_down_material.vertex_shader = lt.vertex;
+	lt.scale_down_material.pixel_shader = xgpu_vulkan_lt_kernel("scale_down_material.frag");
+	lt.scale_down_material.primitive_class = XGPU_VULKAN_CLASS_TRIANGLES;
+	lt.scale_down_material.color_mask = 15;
+	lt.scale_down_material.color_format = XGPU_VULKAN_FORMAT_RGBA16F;
+	lt.scale_down_material.motion_format = XGPU_VULKAN_FORMAT_RGBA16F;
+	lt.scale_down_material.motion_mask = 15;
+	lt.scale_down_material.extra_formats[0] = XGPU_VULKAN_FORMAT_RGBA16F;
+	lt.scale_down_material.samples = 1;
 	lt.scale_up = lt.pass;
 	lt.scale_up.pixel_shader = xgpu_vulkan_lt_kernel("scale_up.frag");
 	/* (half floats: the output's light is written and read once a frame, its
@@ -776,9 +879,12 @@ static int lt_light(const unsigned char *cells, const struct xgpu_dynamic_lights
 	memcpy(params->forward, lt_texel(cells, XGPU_DYNAMIC_LIGHTS_FLASHLIGHT + 2 + 3 * slot), sizeof(float) * 3);
 	memcpy(params->up, lt_texel(cells, XGPU_DYNAMIC_LIGHTS_FLASHLIGHT + 3 + 3 * slot), sizeof(float) * 3);
 	memcpy(params->left, lt_texel(cells, XGPU_DYNAMIC_LIGHTS_FLASHLIGHT + 4 + 3 * slot), sizeof(float) * 3);
-	params->forward[3] = LT_DISK_RADIUS;
+	/* (forward.w, its emitter's radius: the list's record's, lt_table) */
+	params->forward[3] = 0.0f;
 	memcpy(params->lamp, lt_texel(cells, XGPU_DYNAMIC_LIGHTS_FLASHLIGHT + 23), sizeof(float) * 3);
-	params->lamp[3] = LT_POWER_SCALE;
+	/* (lamp.w, its power over its colour taken to linear: the list's record's,
+	lt_table) */
+	params->lamp[3] = 0.0f;
 	params->owners[0] = lt_texel(cells, XGPU_DYNAMIC_LIGHTS_FLASHLIGHT + 14)[3];
 	for (index = 0; index < XGPU_DYNAMIC_LIGHTS_FLASHLIGHT_FALLOFF / 4; index++)
 		memcpy(&params->falloff[index * 4], lt_texel(cells, XGPU_DYNAMIC_LIGHTS_ATTENUATION + index), 16);
@@ -799,7 +905,7 @@ skipped). The suns are the list's directional lights. */
 /* HALO_LT_MASK ("emitters,objects", checking: the workbench's light by term,
 tools/rt2_bench.py terms): the level's light sources (the solved lamps) and
 the objects' own lamps left out of the pass and its bounce, by their counts
-in the pass's uniforms; the table's lights are HALO_LT_KIND_SCALE's, the
+in the pass's uniforms; the table's lights are HALO_LT_KIND_OFF's, the
 flashlight HALO_LT_DROP's */
 enum
 {
@@ -807,9 +913,10 @@ enum
 	LT_MASK_OBJECTS = 2,
 };
 
-/* HALO_LT_KIND_SCALE's kinds (a sun's "sun", a wide sky light's "fill", a
-level lit live's outdoor ambient dome "dome"; a level lit live's sky rows
-carry their own real k, scaled by the kind's only where it is given) */
+/* HALO_LT_KIND_OFF's kinds (checking, the workbench's terms: the kinds named,
+by commas, left out of the pass; a sun's "sun", a wide sky light's "fill", a
+level lit live's outdoor ambient dome "dome"). It isolates a kind's light;
+it scales nothing: every light's power is its record's */
 #define LT_KINDS_SCALED 6
 #define LT_KIND_SCALE_DOME 5
 static const char *const lt_kind_names[LT_KINDS_SCALED] = { "point", "spot", "panel", "sun", "fill", "dome" };
@@ -823,6 +930,42 @@ static void lt_settings(void)
 		return;
 	lt.settings_read = (int)xgpu_vulkan_lt_settings_generation();
 	lt.only_ids = 0;
+	/* (the denoisers' guides: HALO_LT_GUIDES=1, or a guide shown,
+	HALO_LT_GUIDE_VIEW=<name>[.a]: .a its alpha, the indirect ones' hit
+	distance) */
+	lt.guide_view = -1;
+	given = getenv("HALO_LT_GUIDE_VIEW");
+	if (given && *given)
+	{
+		size_t length = strcspn(given, ".");
+		int alpha = given[length] == '.';
+
+		for (kind = 0; kind < XGPU_VULKAN_LT_GUIDES; kind++)
+			if (strlen(xgpu_vulkan_lt_guide_names[kind]) == length &&
+				!strncmp(given, xgpu_vulkan_lt_guide_names[kind], length))
+				lt.guide_view = kind;
+		/* (HALO_LT_MATERIAL_CHECK's images: past the guides) */
+		if (!strncmp(given, "material_fused", length) && length == 14)
+			lt.guide_view = XGPU_VULKAN_LT_GUIDES;
+		if (!strncmp(given, "material_classic", length) && length == 16)
+			lt.guide_view = XGPU_VULKAN_LT_GUIDES + 1;
+		if (!strncmp(given, "material_class", length) && length == 14)
+			lt.guide_view = XGPU_VULKAN_LT_GUIDES + 2;
+		lt.guide_show = alpha ? LT_SHOW_DISTANCE : LT_SHOW_LIGHT;
+		if (lt.guide_view >= XGPU_VULKAN_LT_GUIDES)
+			lt.guide_show = alpha ? LT_SHOW_ALPHA_GREY : LT_SHOW_ALPHA_ONE;
+		if (lt.guide_view == XGPU_VULKAN_LT_GUIDE_INDIRECT_DIFFUSE)
+			lt.guide_show |= LT_SHOW_HALF;
+		host_logf(HOST_LOG_WARN, "vulkan: light transport: %s guide view "
+			"\"%s\" (checking)", lt.guide_view >= 0 ? "the" : "no such", given);
+	}
+	given = getenv("HALO_LT_GUIDES");
+	/* (and always for DLSS Ray Reconstruction, which reads them) */
+	lt.guides_on = (given && strcmp(given, "0")) || lt.guide_view >= 0 || xgpu_vulkan_dlss_lt_selected();
+	/* (HALO_LT_MATERIAL_RAYS=1, checking: the guides' materials the main
+	draw's primary rays', not the material pass's: xgpu_vulkan_lt_guides_get) */
+	given = getenv("HALO_LT_MATERIAL_RAYS");
+	lt.material_rays = given && atoi(given) == 1;
 	given = getenv("HALO_LT_ONLY");
 	lt.only = given && !strcmp(given, "flashlight") ? 1 : given && !strcmp(given, "others") ? 2 : 0;
 	/* (ids:<hex>,<hex>: those lights alone, by their id's low word, the
@@ -845,6 +988,7 @@ static void lt_settings(void)
 	lt.heroes_on = !getenv("HALO_LT_HEROES") || strcmp(getenv("HALO_LT_HEROES"), "0");
 	lt.restir_on = !getenv("HALO_LT_RESTIR") || strcmp(getenv("HALO_LT_RESTIR"), "0");
 	lt.sun_on = !getenv("HALO_LT_SUN") || strcmp(getenv("HALO_LT_SUN"), "0");
+	lt.sky_light = !getenv("HALO_LT_SKY_LIGHT") || strcmp(getenv("HALO_LT_SKY_LIGHT"), "0");
 	/* (HALO_LT_REUSE=0: RIS alone each frame, no reservoirs kept: unbiased,
 	the reuse's check) */
 	lt.reuse_on = !getenv("HALO_LT_REUSE") || strcmp(getenv("HALO_LT_REUSE"), "0");
@@ -860,38 +1004,23 @@ static void lt_settings(void)
 				on ? "on" : "off (HALO_LT_DI=old, comparing)");
 		lt.di_on = on;
 	}
+	given = getenv("HALO_LT_KIND_OFF");
 	for (kind = 0; kind < LT_KINDS_SCALED; kind++)
 	{
-		lt.kind_scale[kind] = -1.0f;
-		lt.kind_given[kind] = 0;
-	}
-	/* (the suns' k: the lightmap's direct share's, ~/dev/rt2-calibration.json's
-	sun_power_scale and fill_power_scale, whatever k the record was given) */
-	lt.kind_scale[3] = LT_SUN_POWER_SCALE;
-	lt.kind_scale[4] = LT_FILL_POWER_SCALE;
-	given = getenv("HALO_LT_KIND_SCALE");
-	while (given && *given)
-	{
-		for (kind = 0; kind < LT_KINDS_SCALED; kind++)
-		{
-			size_t length = strlen(lt_kind_names[kind]);
+		const char *at = given ? strstr(given, lt_kind_names[kind]) : NULL;
+		size_t length = strlen(lt_kind_names[kind]);
 
-			if (!strncmp(given, lt_kind_names[kind], length) && given[length] == '=')
-			{
-				lt.kind_scale[kind] = (float)atof(given + length + 1);
-				lt.kind_given[kind] = 1;
-				break;
-			}
-		}
-		given = strchr(given, ',');
-		if (given)
-			given++;
+		lt.kind_off[kind] = at && (at == given || at[-1] == ',') && (at[length] == ',' || !at[length]);
 	}
 	given = getenv("HALO_LT_MASK");
 	lt.mask = (given && strstr(given, "emitters") ? LT_MASK_EMITTERS : 0) |
 		(given && strstr(given, "objects") ? LT_MASK_OBJECTS : 0);
 	if (lt.mask)
 		host_logf(HOST_LOG_WARN, "vulkan: light transport: mask %d (checking)", lt.mask);
+	/* (checking: HALO_LT_TABLE_LOG=1 each frame's lights as the pass has
+	them, HALO_LT_E1_UNSHADOWED=1 no shadow rays) */
+	lt.table_log = getenv("HALO_LT_TABLE_LOG") && strcmp(getenv("HALO_LT_TABLE_LOG"), "0");
+	lt.unshadowed = getenv("HALO_LT_E1_UNSHADOWED") && strcmp(getenv("HALO_LT_E1_UNSHADOWED"), "0");
 	given = getenv("HALO_LT_DROP");
 	lt.drop_kind = !given || !*given ? -2 : !strcmp(given, "all") ? 9 : !strcmp(given, "flashlight") ? 8 : -2;
 	/* (id:<hex>: that light alone, by its id's low word) */
@@ -903,16 +1032,57 @@ static void lt_settings(void)
 	for (kind = 0; kind < 3; kind++)
 		if (given && !strcmp(given, lt_kind_names[kind]))
 			lt.drop_kind = kind;
-	if (lt.only || !lt.heroes_on || !lt.restir_on || !lt.sun_on || getenv("HALO_LT_KIND_SCALE") || lt.drop_kind != -2)
-		host_logf(HOST_LOG_WARN, "vulkan: light transport: only %d, heroes %d, ReSTIR %d, sun %d, kind scales %g %g %g "
-			"%g %g %g, drop %d (checking)", lt.only, lt.heroes_on, lt.restir_on, lt.sun_on, (double)lt.kind_scale[0],
-			(double)lt.kind_scale[1], (double)lt.kind_scale[2], (double)lt.kind_scale[3], (double)lt.kind_scale[4],
-			(double)lt.kind_scale[5], lt.drop_kind);
+	if (!lt.sky_light)
+		host_logf(HOST_LOG_WARN, "vulkan: light transport: the sky tag's dome and fills the sky light, not the drawn "
+			"sky (HALO_LT_SKY_LIGHT=0, comparing)");
+	if (lt.only || !lt.heroes_on || !lt.restir_on || !lt.sun_on || getenv("HALO_LT_KIND_OFF") || lt.drop_kind != -2)
+		host_logf(HOST_LOG_WARN, "vulkan: light transport: only %d, heroes %d, ReSTIR %d, sun %d, kinds off %d %d %d "
+			"%d %d %d, drop %d (checking)", lt.only, lt.heroes_on, lt.restir_on, lt.sun_on, lt.kind_off[0],
+			lt.kind_off[1], lt.kind_off[2], lt.kind_off[3], lt.kind_off[4], lt.kind_off[5], lt.drop_kind);
 }
 
 /* (HALO_LT_TABLE_LOG: each row's record's flags this frame, its object's
-absence in the top bit; 0 a row from the block alone) */
-static uint32_t lt_row_flags[XGPU_DYNAMIC_LIGHTS_MAXIMUM];
+absence in the top bit; 0 a row from the block alone; and its record's
+object (0xffffffff none) and owner) */
+static uint32_t lt_row_flags[XGPU_DYNAMIC_LIGHTS_MAXIMUM], lt_row_object[XGPU_DYNAMIC_LIGHTS_MAXIMUM],
+	lt_row_owner[XGPU_DYNAMIC_LIGHTS_MAXIMUM];
+
+/* a record's gel (its gel_slot past XGPU_LT_GEL_TEXTURE: the scene's
+texture slot of its cube map) among the gels the pass projects: its entry
+plus 1 for the table's texel 6's z, 0 none; -1 where its cube map is not
+found yet (the light waits a frame for it, dark, never lit without its gel);
+an entry kept for its slot while named this frame or the last */
+static int lt_gel(const struct xgpu_stream_lt_light *light)
+{
+	uint32_t texture, entry, free = XGPU_VULKAN_RT_GELS;
+
+	if (light->gel_slot < XGPU_LT_GEL_TEXTURE)
+		return 0;
+	texture = (uint32_t)(light->gel_slot - XGPU_LT_GEL_TEXTURE);
+	if (!xgpu_vulkan_rt_gel_found(texture))
+		return -1;
+	for (entry = 0; entry < XGPU_VULKAN_RT_GELS; entry++)
+	{
+		if (lt.gels[entry] == texture)
+		{
+			lt.gel_named[entry] = lt.gel_frame;
+			return (int)entry + 1;
+		}
+		if (free == XGPU_VULKAN_RT_GELS && (!lt.gels[entry] || lt.gel_named[entry] + 1 < lt.gel_frame))
+			free = entry;
+	}
+	if (free == XGPU_VULKAN_RT_GELS)
+	{
+		if (!lt.gels_full_said)
+			host_logf(HOST_LOG_WARN, "vulkan: light transport: more than %u gels in a frame: a light waits for "
+				"room", XGPU_VULKAN_RT_GELS);
+		lt.gels_full_said = 1;
+		return -1;
+	}
+	lt.gels[free] = texture;
+	lt.gel_named[free] = lt.gel_frame;
+	return (int)free + 1;
+}
 
 /* the list's record of the block's light at position (its 1 / radius in
 w): the same place (within a millimetre) and reach; NULL none */
@@ -934,48 +1104,15 @@ static const struct xgpu_stream_lt_light *lt_record(const struct xgpu_stream_lt_
 	return NULL;
 }
 
-/* a point light's k: the classic's light at half its reach over the
-pass's there at k = 1, BRIGHTNESS max(d^2, emitter^2) / (1 + core d^2) at
-d = r / 2 (both have the same range window): so it adds what the classic
-adds where most of what it lights is seen; tools/rt2_effect_k.py measured
-the light each kind adds over its held frames' pixels against the classic's
-(~/dev/rt2-calibration.json's dynamic_power_scales: the need over this k
-0.57 to 1.2, about 1 on average; the classic's whole flux over the reach
-was 0.8 to 1.6); lt_lights.c's lt_point_power_scale, operation for operation */
-static float lt_point_k(float range, float emitter_radius)
-{
-	float core = LT_CLASSIC_CORE / (range * range);
-	float least = 1.0f / (LT_CLASSIC_CORE_MOST * LT_CLASSIC_CORE_MOST);
-	float d2 = 0.25f * range * range, r2 = emitter_radius * emitter_radius;
-
-	if (!(range > 0.0f))
-		return 0.0f;
-	core = core > least ? core : least;
-	return LT_CLASSIC_BRIGHTNESS * (d2 > r2 ? d2 : r2) / (1.0f + core * d2);
-}
-
-/* a light's k by its kind (lt_lights.c's lt_power_scale, the same rule): a
-point's from its reach (a recording made before carries its kind's old k,
-taken off by the record's power_scale), the rest the flashlight's */
-static float lt_kind_k(const struct xgpu_stream_lt_light *light)
-{
-	if ((light->flags & XGPU_LT_LIGHT_FLASHLIGHT) || light->kind != XGPU_LT_LIGHT_POINT)
-		return LT_POWER_SCALE;
-	return lt_point_k(light->range, light->emitter_radius);
-}
-
-/* a record's power as the pass uses it: its kind's k (a recording made
-before the kinds were measured carries the flashlight's), or
-HALO_LT_KIND_SCALE's where given */
+/* a record's power as the pass uses it: the record's own, its flux from the
+game's light worked out once by the list (lt_lights_build.c); none where
+HALO_LT_KIND_OFF leaves its kind out (checking) */
 static void lt_power(const struct xgpu_stream_lt_light *light, int kind, float power[3])
 {
 	int channel;
-	/* (a sun's: its kind's scale, the lightmap's direct share's) */
-	float k = lt.kind_scale[kind] >= 0.0f ? lt.kind_scale[kind] : lt_kind_k(light);
-	float scale = light->power_scale > 0.0f ? k / light->power_scale : 1.0f;
 
 	for (channel = 0; channel < 3; channel++)
-		power[channel] = light->power[channel] * scale;
+		power[channel] = lt.kind_off[kind] ? 0.0f : light->power[channel];
 }
 
 static void lt_set(float texel[4], float x, float y, float z, float w)
@@ -1661,6 +1798,66 @@ static void lt_object_lamp_halves(int count)
 			1 + 2 * LT_OBJECT_LAMP_ROWS, 1, rows, LT_TABLE_TEXELS * 16, LT_TABLE_TEXELS * (1 + 2 * LT_OBJECT_LAMP_ROWS) * 16);
 }
 
+/* a level lit live: whether a sky record is the tag's stand-in for the
+visible sky's light, the dome (its outdoor ambient radiosity) or a fill (a
+sky light LT_SKY_FILL_NARROWEST wide or wider: b30's 50 degree blue
+zenith). The lightmap tool never saw the sky the game draws; these were its
+model of it. With the pass the sky map is that light (xgpu_vulkan_lt_sky.c:
+the sky as drawn, a ray that leaves the scene sees it, lt/e1.frag's
+sky_direct samples it), so the stand-ins are no light of the pass's:
+counted too, they would light the scene twice. A deliberate departure from
+the bake, which the tool lit by them. The narrow suns stay: the sky draws
+its sun as a disk of at most 1, not its light. HALO_LT_SKY_LIGHT=0
+(comparing, lt.sky_light): the stand-ins kept and the map no light,
+master's light before the sky was */
+static int lt_sky_stand_in(const struct xgpu_stream_lt_light *light)
+{
+	return lt.sky_light && (light->flags & XGPU_LT_LIGHT_REAL_SKY) &&
+		((light->flags & XGPU_LT_LIGHT_SKY_DOME) || light->angular_diameter >= LT_SKY_FILL_NARROWEST);
+}
+
+/* the fog's reference light (lt/fog.glsl's fog_step_scatter): the
+open-air, unshadowed e0 the sky's own lights give, in the pass's units,
+from the list's records as the pass's sun rows take them
+(lt_lights_build.c's powers, the k of each kind there: one definition).
+Halo's fog colour is a lit colour (the sky tags' fog colours track their
+own maps' light): the colour of open air in that light. So a step scatters
+the colour x (its own e0 / this): relative light, not an albedo. The
+ratio colour / this tops 1 on several maps (b30's blue 1.5, b40 2.1): the
+air is also lit by the visible sky (a blue sky makes blue haze), which the
+tag's lights here leave out, so it is not clamped. A sun's row lights a
+plane by its power x the cosine at its axis (lt/indirect.glsl's
+suns_rows), so over every normal its e0 is power / 4. The visible sky's
+(the dome's and the fills' in the tag: lt_sky_stand_in) is the sky map's,
+added by the shader (lt/indirect.glsl's fog_reference). Taken before the
+workbench's kinds are turned off, so the medium stays the same. The rows'
+first LT_SUNS only, as the pass has them; zero where the level is not lit
+live (the shader then reads the colour as lit by e0 = 1, as before) */
+static void lt_fog_sky(const struct xgpu_stream_lt_light *list, int listed)
+{
+	float e0[3] = { 0.0f, 0.0f, 0.0f };
+	int index, suns = 0, channel;
+
+	for (index = 0; index < listed && suns < LT_SUNS; index++)
+	{
+		const struct xgpu_stream_lt_light *light = &list[index];
+		float share;
+
+		/* (counted as lt_table keeps them: the fills that stand in for the
+		sky no row, the dome's row its mark alone, no light) */
+		if (light->kind != XGPU_LT_LIGHT_DIRECTIONAL || !(light->flags & XGPU_LT_LIGHT_LIGHTMAP_DIRECT) ||
+			(lt_sky_stand_in(light) && !(light->flags & XGPU_LT_LIGHT_SKY_DOME)))
+			continue;
+		suns++;
+		if (!(light->flags & XGPU_LT_LIGHT_REAL_SKY) || lt_sky_stand_in(light))
+			continue;
+		share = light->flags & XGPU_LT_LIGHT_SKY_DOME ? 0.5f : 0.25f;
+		for (channel = 0; channel < 3; channel++)
+			e0[channel] += light->power[channel] * share;
+	}
+	xgpu_vulkan_lt_fog_sky(e0);
+}
+
 /* the frame's light table into lt.texels (and the GPU's), its rows' and
 suns' counts into params; skip: the view's shadowed flashlight's index in
 the block (-1 none), E1's own */
@@ -1690,6 +1887,7 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 		lt.texels[row][4][3] = (float)LT_KIND_SKIP;
 		lt.texels[row][6][0] = lt.texels[row][6][1] = -1.0f;
 	}
+	lt.gel_frame++;
 	for (row = 0; row < rows && lt.only != 1; row++)
 	{
 		const float *position = block->position[row];
@@ -1697,13 +1895,17 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 		float (*t)[4] = lt.texels[row];
 		int kind;
 
-		/* (models only: the structure lit by the game's own gel pass, the
-		models by the game's lights; a light of no colour) */
-		if (row == skip || !(position[3] > 0.0f) || !(block->color[row][0] > 0.0f || block->color[row][1] > 0.0f ||
+		/* (a light of no colour. A models-only light (w below 0: a spot's
+		or a gel's, whose structure light the classic game draws in its gel
+		pass) is lit here as every other: with the pass on, the compose
+		leaves that gel pass out and lights the models itself) */
+		if (row == skip || !(fabsf(position[3]) > 0.0f) || !(block->color[row][0] > 0.0f || block->color[row][1] > 0.0f ||
 			block->color[row][2] > 0.0f))
 			continue;
 		light = lt_record(list, listed, position);
 		lt_row_flags[row] = light ? light->flags | (light->object == 0xffffffffu ? 0x80000000u : 0u) : 0u;
+		lt_row_object[row] = light ? light->object : 0xffffffffu;
+		lt_row_owner[row] = light ? light->owner : 0u;
 		if (lt.only == 3)
 		{
 			int kept = 0;
@@ -1715,7 +1917,9 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 		}
 		if (light)
 		{
-			if (light->flags & XGPU_LT_LIGHT_MODELS_ONLY)
+			int gel = lt_gel(light);
+
+			if (gel < 0)
 				continue;
 			kind = light->kind == XGPU_LT_LIGHT_SPOT ? LT_KIND_SPOT : light->kind == XGPU_LT_LIGHT_PANEL ?
 				LT_KIND_PANEL : LT_KIND_POINT;
@@ -1734,29 +1938,40 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 			instance among the ray-traced scene's: world_rt_owner's
 			arithmetic on the object's handle for records made before
 			lt_lights.c gave every light its owner) */
-			lt_set(t[5], (float)light->owner, (float)light->gel_slot, light->gel_width,
+			lt_set(t[5], (float)light->owner, light->gel_slot < XGPU_LT_GEL_TEXTURE ? (float)light->gel_slot : -1.0f,
+				light->gel_width,
 				(light->flags & (XGPU_LT_LIGHT_PROJECTILE | XGPU_LT_LIGHT_NOT_OWN_OBJECT)) &&
 				(light->owner || light->object != 0xffffffffu) ?
 				(float)(light->owner ? light->owner : (light->object & 0xFFFFu) + 1u) : 0.0f);
+			/* (z: its gel's entry plus 1 among the pass's cube maps, 0 none:
+			lt/e1.frag's gel_cube, in its frame (texels 1 to 3) from its
+			position) */
+			t[6][2] = (float)gel;
 			lt.first_person[row] = (light->flags & XGPU_LT_LIGHT_FIRST_PERSON) != 0;
 			lt.ids[now][row][0] = light->id[0];
 			lt.ids[now][row][1] = light->id[1] | 1u << 23;
 			/* (its stable id, 20 bits of it: the radiance cache's light-id
 			hash, lt/indirect.glsl) */
 			t[7][0] = (float)((light->id[0] ^ light->id[1] * 0x9e3779b9u) & 0xFFFFFu);
+			/* (w: the instance of the object it is on, 0 none: its shadow
+			rays leave it out, as its owner (its top parent) is: a light on an
+			attached part (a burning wreck's flames) sits inside that part.
+			world_rt_owner's arithmetic on the handle, as the scene's
+			instances have it) */
+			t[7][3] = light->object != 0xffffffffu ? (float)((light->object & 0xFFFFu) + 1u) : 0.0f;
 		}
 		else
 		{
 			/* (the block alone: its cone (scale, offset: cos's ramp), its
 			colour, lt_lights.c's disk) */
-			float reach = 1.0f / position[3], disk = reach * LT_DISK_SCALE, scale = block->cone[row][3];
+			float reach = 1.0f / fabsf(position[3]), disk = reach * LT_DISK_SCALE, scale = block->cone[row][3];
 			const float *axis = block->cone[row];
 
 			disk = disk < LT_DISK_LEAST ? LT_DISK_LEAST : disk > LT_DISK_MOST ? LT_DISK_MOST : disk;
 			kind = panels[row >> 5] & (1u << (row & 31)) ? LT_KIND_PANEL : scale > 0.0f ? LT_KIND_SPOT : LT_KIND_POINT;
 			lt_set(t[0], position[0], position[1], position[2], kind == LT_KIND_PANEL && block->color[row][3] > 0.0f ?
 				sqrtf(block->color[row][3]) : disk);
-			lt_set(t[1], axis[0], axis[1], axis[2], position[3]);
+			lt_set(t[1], axis[0], axis[1], axis[2], fabsf(position[3]));
 			{
 				/* (an up and a left about the axis) */
 				float ux = fabsf(axis[2]) < 0.9f ? 0.0f : 1.0f, uz = 1.0f - ux;
@@ -1774,13 +1989,17 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 			lt_set(t[4], block->color[row][0], block->color[row][1], block->color[row][2], 0.0f);
 			/* (no id: its row's, for the cache's light-id hash) */
 			t[7][0] = (float)(0x80000u | (unsigned)row);
-			if (lt.kind_scale[kind] >= 0.0f)
+			t[7][3] = 0.0f;
+			if (lt.kind_off[kind])
 				for (index = 0; index < 3; index++)
-					t[4][index] *= lt.kind_scale[kind];
+					t[4][index] = 0.0f;
 			lt_set(t[5], 0.0f, -1.0f, 0.0f, 0.0f);
 		}
 		t[4][3] = (float)kind;
 	}
+	/* (the gels named, in the hit set before the pass draws) */
+	xgpu_vulkan_rt_gels(lt.gels);
+	lt_fog_sky(list, listed);
 	for (index = 0; index < listed && suns < LT_SUNS && lt.sun_on && lt.only != 3; index++)
 	{
 		const struct xgpu_stream_lt_light *light = &list[index];
@@ -1788,6 +2007,15 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 
 		if (light->kind != XGPU_LT_LIGHT_DIRECTIONAL || !(light->flags & XGPU_LT_LIGHT_LIGHTMAP_DIRECT))
 			continue;
+		/* (the fills: the sky map's light, lt_sky_stand_in; the dome's row
+		kept, its light none, as the mark of a level lit live that the
+		forward receivers read, xgpu_spirv.c's lt_forward_sky, which light
+		by the sky map too) */
+		if (lt_sky_stand_in(light) && !(light->flags & XGPU_LT_LIGHT_SKY_DOME))
+		{
+			real = 1;
+			continue;
+		}
 		lt_set(t[1], light->forward[0], light->forward[1], light->forward[2], 0.0f);
 		lt_set(t[2], light->up[0], light->up[1], light->up[2], -1.0f);
 		lt_set(t[3], light->left[0], light->left[1], light->left[2], -1.0f);
@@ -1795,11 +2023,11 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 		light, lt_lights.c's real k), the dome among them) */
 		if (light->flags & XGPU_LT_LIGHT_REAL_SKY)
 		{
-			/* (HALO_LT_KIND_SCALE's sun, fill or dome where given, checking:
-			the workbench's terms) */
+			/* (HALO_LT_KIND_OFF's sun, fill or dome, checking: the
+			workbench's terms) */
 			int kind = light->flags & XGPU_LT_LIGHT_SKY_DOME ? LT_KIND_SCALE_DOME :
-				light->angular_diameter >= LT_FILL_DIAMETER ? 4 : 3;
-			float k = lt.kind_given[kind] ? lt.kind_scale[kind] : 1.0f;
+				light->angular_diameter >= LT_SKY_FILL_NARROWEST ? 4 : 3;
+			float k = lt.kind_off[kind] || lt_sky_stand_in(light) ? 0.0f : 1.0f;
 
 			lt_set(t[4], light->power[0] * k, light->power[1] * k, light->power[2] * k, 0.0f);
 			real = 1;
@@ -1808,18 +2036,23 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 		{
 			/* (HALO_LT_REAL_SKY=1, checking a recording made before: its
 			suns lit live by lt_lights.c's real k) */
-			float k = (light->angular_diameter >= LT_FILL_DIAMETER ? LT_REAL_FILL_POWER_SCALE :
+			float k = (light->angular_diameter >= LT_SKY_FILL_NARROWEST ? LT_REAL_FILL_POWER_SCALE :
 				LT_REAL_SUN_POWER_SCALE) / light->power_scale;
 
 			lt_set(t[4], light->power[0] * k, light->power[1] * k, light->power[2] * k, 0.0f);
 			real = 1;
 		}
 		else
-			lt_power(light, light->angular_diameter >= LT_FILL_DIAMETER ? 4 : 3, t[4]);
+			lt_power(light, light->angular_diameter >= LT_SKY_FILL_NARROWEST ? 4 : 3, t[4]);
 		t[4][3] = (float)LT_KIND_DIRECTIONAL;
 		lt_set(t[5], 0.0f, -1.0f, 0.0f, light->angular_diameter);
 		suns++;
 	}
+	/* (a level lit live, every level with the pass on (lt_lights.c's
+	lt_lights_real_sky): the list's records marked so, whatever lights it
+	has, a level with no sky lights too; the suns' alone said it before) */
+	for (index = 0; index < listed && !real; index++)
+		real = (list[index].flags & XGPU_LT_LIGHT_REAL_SKY) != 0;
 	/* (HALO_LT_REAL_SKY=1 on a recording made before: the sky's dome,
 	HALO_LT_DOME's colour x power (b30's by default), by the real k) */
 	if (real && lt_real_replay() && suns < LT_SUNS)
@@ -1830,9 +2063,9 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 
 		if (given)
 			sscanf(given, "%f,%f,%f", &dome[0], &dome[1], &dome[2]);
-		if (lt.kind_given[LT_KIND_SCALE_DOME])
+		if (lt.kind_off[LT_KIND_SCALE_DOME])
 			for (index = 0; index < 3; index++)
-				dome[index] *= lt.kind_scale[LT_KIND_SCALE_DOME];
+				dome[index] = 0.0f;
 		lt_set(t[1], 0.0f, 0.0f, 1.0f, 0.0f);
 		lt_set(t[2], 1.0f, 0.0f, 0.0f, -1.0f);
 		lt_set(t[3], 0.0f, 1.0f, 0.0f, -1.0f);
@@ -1845,18 +2078,23 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 	in its own row for the one light model's forward receivers, the pass's
 	formula as a spot: the disk at the lamp, the gel from the game's light
 	(its origin in texel 6), the range window by the light's radius, the
-	linear power pow(colour, 2.2) by the flashlight's k; its block row marked
-	so the forward receivers' classic sum leaves it out) */
+	linear power pow(colour, 2.2) by its record's power over that (the list's
+	flux, lt_lights_build.c; none without a record), lamp.w the same; its
+	block row marked so the forward receivers' classic sum leaves it out) */
 	if (skip >= 0 && skip < rows)
 	{
 		float (*t)[4] = lt.texels[LT_FLASHLIGHT_ROW];
+		const struct xgpu_stream_lt_light *record = lt_record(list, listed, block->position[skip]);
 
-		lt_set(t[0], params->lamp[0], params->lamp[1], params->lamp[2], LT_DISK_RADIUS);
+		params->lamp[3] = record ? record->power_scale : 0.0f;
+		params->forward[3] = record ? record->emitter_radius : 0.0f;
+
+		lt_set(t[0], params->lamp[0], params->lamp[1], params->lamp[2], params->forward[3]);
 		lt_set(t[1], params->forward[0], params->forward[1], params->forward[2], fabsf(params->light[3]));
 		lt_set(t[2], params->up[0], params->up[1], params->up[2], -1.0f);
 		lt_set(t[3], params->left[0], params->left[1], params->left[2], -1.0f);
 		for (index = 0; index < 3; index++)
-			t[4][index] = powf(params->color[index] > 0.0f ? params->color[index] : 0.0f, 2.2f) * LT_POWER_SCALE;
+			t[4][index] = powf(params->color[index] > 0.0f ? params->color[index] : 0.0f, 2.2f) * params->lamp[3];
 		t[4][3] = (float)LT_KIND_SPOT;
 		lt_set(t[5], (float)params->owners[0], 0.0f, params->color[3], 0.0f);
 		lt_set(t[6], params->light[0], params->light[1], params->light[2], 1.0f);
@@ -1883,19 +2121,17 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 	/* (HALO_LT_TABLE_LOG=1, checking: each frame's lights as the pass has
 	them, for a light's id to drop or measure) */
 	{
-		static int table_log = -1;
-
-		if (table_log < 0)
-			table_log = getenv("HALO_LT_TABLE_LOG") && strcmp(getenv("HALO_LT_TABLE_LOG"), "0");
-		for (row = 0; table_log && row < rows; row++)
+		for (row = 0; lt.table_log && row < rows; row++)
 			if (lt.texels[row][4][3] >= 0.0f)
 				host_logf(HOST_LOG_WARN, "vulkan: light transport: table frame %.0f row %d id %08x %08x kind %.0f at "
-					"%.2f %.2f %.2f emitter %.3f range %.2f power %.4f %.4f %.4f flags %08x", (double)lt.ids_frame, row,
+					"%.2f %.2f %.2f emitter %.3f range %.2f power %.4f %.4f %.4f flags %08x object %08x owner %u "
+					"shadow owner %.0f", (double)lt.ids_frame, row,
 					lt.ids[now][row][0], lt.ids[now][row][1], (double)lt.texels[row][4][3],
 					(double)lt.texels[row][0][0], (double)lt.texels[row][0][1], (double)lt.texels[row][0][2],
 					(double)lt.texels[row][0][3], lt.texels[row][1][3] > 0.0f ? 1.0 / (double)lt.texels[row][1][3] : 0.0,
 					(double)lt.texels[row][4][0], (double)lt.texels[row][4][1], (double)lt.texels[row][4][2],
-					(unsigned)lt_row_flags[row]);
+					(unsigned)lt_row_flags[row], (unsigned)lt_row_object[row], (unsigned)lt_row_owner[row],
+					(double)lt.texels[row][5][0]);
 	}
 	/* (the lights the pass lights: with no more than the 2 heroes, no
 	reservoirs are drawn) */
@@ -1931,7 +2167,7 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 		lt.emitter_uploaded = 1;
 	}
 	/* (the forward receivers' lamps, where the level is lit live by them) */
-	if (((real && suns > 0) || lt.emitter_solved) && lt.table && lt.emitter_counts[3] > 0 && lt.emitter_uploaded &&
+	if ((real || lt.emitter_solved) && lt.table && lt.emitter_counts[3] > 0 && lt.emitter_uploaded &&
 		!lt.only)
 		lt_lamp_rows(block->grid[0]);
 	/* (the forward table: this frame's rows, then the frame before's) */
@@ -1972,7 +2208,7 @@ static void lt_table(const unsigned char *cells, const struct xgpu_dynamic_light
 	params->lights[1] = lt.table && !lt.only ? suns : 0;
 	params->lights[2] = (lt.only >= 2 ? 0 : LT_LIGHTS_FLASHLIGHT) | (lt.heroes_on ? LT_LIGHTS_HEROES : 0) |
 		(lt.restir_on && (lt.handled > 2 || !lt.heroes_on) ? LT_LIGHTS_RESTIR : 0) |
-		(real && params->lights[1] > 0 ? LT_LIGHTS_REAL : 0) |
+		(real && lt.table && !lt.only ? LT_LIGHTS_REAL : 0) |
 		(lt.table && lt.emitter_counts[3] > 0 && lt.emitter_uploaded && lt.emitter_solved ? LT_LIGHTS_REAL : 0);
 	/* (the level's light sources, where its table has them and the level is
 	lit live: elsewhere the lightmap holds their light already) */
@@ -1992,7 +2228,7 @@ count, lt/e1.frag's object_lamp_sample) */
 	if (lt.mask & LT_MASK_OBJECTS)
 		params->emitter_bases[3] = 0;
 	lt_object_lamp_halves(params->emitter_bases[3]);
-	lt.live = real && params->lights[1] > 0;
+	lt.live = (params->lights[2] & LT_LIGHTS_REAL) != 0;
 }
 
 /* the view's shadowed flashlight's index in the block (-1 none) */
@@ -2023,7 +2259,11 @@ static void lt_pass_draw(struct xgpu_vulkan_image *into, const int32_t rectangle
 	int stage;
 
 	memset(&draw, 0, sizeof(draw));
-	draw.pipeline = xgpu_vulkan_pipeline_ready(pass);
+	/* (made now and waited for where it is not yet, as the compose's: the
+	frame's light is never left out for a pipeline still compiling, which
+	left the compose without it; prepared as the map loads,
+	xgpu_vulkan_lt_prepare) */
+	draw.pipeline = xgpu_vulkan_pipeline(pass);
 	if (!draw.pipeline)
 		return;
 	for (stage = 0; stage < 4; stage++)
@@ -2308,6 +2548,7 @@ _Static_assert(LT_DI_GRID_COLUMN + LT_DI_CELL_TEXELS <= LT_TABLE_WIDTH && LT_DI_
 _Static_assert(XGPU_VULKAN_LT_EMITTERS_MAXIMUM <= LT_DI_DYNAMIC_ROW && LT_DI_DYNAMIC_ROW + 2 * LT_DI_DYNAMIC_LIGHTS <=
 	LT_DI_GROUP_ROW && LT_EMITTER_GROUPS_MAXIMUM <= LT_DI_STATIC_GROUPS && LT_DI_GROUP_ROW + 2 * LT_DI_GROUPS <=
 	LT_TABLE_HEIGHT, "lt/di.glsl's rows");
+_Static_assert(LT_DI_GROUP_ROW == 10240 && LT_DI_GROUPS == 1536, "lt/di.glsl's DI_GROUP_ROW and DI_GROUPS");
 
 static struct
 {
@@ -2319,6 +2560,9 @@ static struct
 	/* each parity's dynamic rows' keys and count (the frame before's: the
 	other parity's) */
 	uint64_t keys[2][LT_DI_DYNAMIC_LIGHTS];
+	/* (and their texel 7's z: placed on the first-person weapon, kept for
+	the frame before's rows' texel 7, written again with their row now) */
+	float view_model[2][LT_DI_DYNAMIC_LIGHTS];
 	int counts[2], parity, had;
 	/* the level's set in the table (lt.emitter_version's; 0 none), its
 	groups and power; whether it changed this frame */
@@ -2642,7 +2886,7 @@ params' di fields; 0 where it cannot be drawn this frame */
 static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_world_ao_pass *pass,
 	struct xgpu_vulkan_image *inputs)
 {
-	int parity, before, base, group_base, count = 0, groups = 0, row, index, statics, most;
+	int parity, before, base, group_base, count = 0, groups = 0, row, index, statics, most, block_rows = 0;
 	int emitters;
 	uint64_t *keys;
 	float importance, dynamic_importance;
@@ -2665,17 +2909,29 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 	most = statics + LT_DI_DYNAMIC_GROUPS;
 	/* (no suns: they keep their own estimator, lt/e1.frag's sun_real, in
 	the main draw; a sun is one known, dominant light, not one of many) */
-	/* (the dynamic lights: the block's rows the pass lights) */
+	/* (the dynamic lights: the block's rows the pass lights, row r's group
+	the dynamic groups' r-th, an empty one where the pass does not light the
+	row, so that lt/di.glsl finds a row of the game's dynamic-lights grid's
+	cell (cell_lights) by its group; block_rows of them) */
 	for (row = 0; row < params->lights[0] && row < XGPU_DYNAMIC_LIGHTS_MAXIMUM && count < LT_DI_DYNAMIC_LIGHTS &&
 		groups < most; row++)
 	{
 		const float (*t)[4] = lt.texels[row];
 		const uint32_t *id = lt.ids[lt.ids_current][row];
 
+		block_rows = row + 1;
 		if (t[4][3] < 0.0f || t[4][3] > 2.5f)
+		{
+			static const float none[3] = { 0.0f, 0.0f, 0.0f };
+
+			lt_di_group(lt_di.groups[groups++], base, 0, 0.0f, none, none, NULL, 0.0f);
 			continue;
+		}
 		memcpy(lt_di.rows[count], t, sizeof(lt_di.rows[count]));
-		lt_set(lt_di.rows[count][7], -1.0f, 0.0f, 0.0f, 0.0f);
+		/* (texel 7's z: 1 where the game placed the light on the
+		first-person weapon, lt/di.glsl's di_holders; its w the instance
+		of the object it is on, lt/e1.frag's light_carrier) */
+		lt_set(lt_di.rows[count][7], -1.0f, 0.0f, lt.first_person[row] ? 1.0f : 0.0f, t[7][3]);
 		keys[count] = id[1] ? LT_DI_KEY_LIGHT | ((uint64_t)(id[1] & 0xffffffu) << 32) | id[0] : LT_DI_KEY_ROW |
 			(uint64_t)row;
 		lt_di_disk_group(lt_di.groups[groups++], base + count, t);
@@ -2748,6 +3004,7 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 		int found = lt_di_find(keys[index]);
 
 		lt_di.rows[index][7][1] = found >= 0 ? (float)(LT_DI_DYNAMIC_ROW + before * LT_DI_DYNAMIC_LIGHTS + found) : -1.0f;
+		lt_di.view_model[parity][index] = lt_di.rows[index][7][2];
 	}
 	lt_di.counts[parity] = count;
 	if (count > 0)
@@ -2756,7 +3013,11 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 	if (groups > 0)
 		xgpu_vulkan_image_upload(lt.table, 0, 0, LT_DI_COLUMN, (uint32_t)group_base, 0, LT_TABLE_TEXELS,
 			(uint32_t)groups, 1, lt_di.groups, LT_TABLE_TEXELS * 16, LT_TABLE_TEXELS * (uint32_t)groups * 16);
-	/* (the frame before's rows told their row now, by their keys) */
+	/* (the frame before's rows told their row now, by their keys; their
+	texel 7's z kept, which the denoiser's re-shade reads on them: a light
+	the game placed on the first-person weapon lights it there too,
+	lt/di.glsl's di_holders. Written 0, the re-shade left the weapon's own
+	lights out of its pixels and saw their light go every frame) */
 	if (lt_di.had && lt_di.counts[before] > 0)
 	{
 		static float now[LT_DI_DYNAMIC_LIGHTS][4];
@@ -2767,7 +3028,8 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 		{
 			int found = lt_di_find(lt_di.keys[before][index]);
 
-			lt_set(now[index], found >= 0 ? (float)(base + found) : -1.0f, -1.0f, 0.0f, 0.0f);
+			lt_set(now[index], found >= 0 ? (float)(base + found) : -1.0f, -1.0f, lt_di.view_model[before][index],
+				0.0f);
 		}
 		xgpu_vulkan_image_upload(lt.table, 0, 0, LT_DI_COLUMN + 7, (uint32_t)(LT_DI_DYNAMIC_ROW + before *
 			LT_DI_DYNAMIC_LIGHTS), 0, 1, (uint32_t)before_count, 1, now, 16, 16 * (uint32_t)before_count);
@@ -2792,7 +3054,7 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 	params->di_dims[2] = lt_di.grid_dims[2];
 	params->di_dims[3] = lt_di.grid_dims[0] * lt_di.grid_dims[1] * lt_di.grid_dims[2];
 	params->di_before_grid = before * LT_DI_CELLS;
-	lt_set(params->di_power, importance, dynamic_importance, LT_DI_GLOBAL, 0.0f);
+	lt_set(params->di_power, importance, dynamic_importance, LT_DI_GLOBAL, (float)block_rows);
 	/* (the grid: drawn, then copied into the table at the parity's rows) */
 	lt.di_grid_image = lt_image(lt.di_grid_image, XGPU_VULKAN_FORMAT_RGBA32F, LT_TABLE_WIDTH, LT_TABLE_HEIGHT);
 	if (!lt.di_grid_image)
@@ -2812,6 +3074,236 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 	return 1;
 }
 
+/* ---------- the denoisers' guides (xgpu_vulkan_lt.h) */
+
+int xgpu_vulkan_lt_guides_on(void)
+{
+	lt_settings();
+	return lt.guides_on && xgpu_vulkan_lt_mode();
+}
+
+void xgpu_vulkan_lt_guides_get(struct xgpu_vulkan_lt_guides *out)
+{
+	struct xgpu_vulkan_image *indirect[XGPU_VULKAN_LT_INDIRECT_GUIDES];
+	uint32_t indirect_valid = 0;
+	static const int indirect_kinds[XGPU_VULKAN_LT_INDIRECT_GUIDES] = { XGPU_VULKAN_LT_GUIDE_INDIRECT_DIFFUSE,
+		XGPU_VULKAN_LT_GUIDE_DIRECT_SPECULAR, XGPU_VULKAN_LT_GUIDE_INDIRECT_SPECULAR };
+	int index;
+
+	memset(out, 0, sizeof(*out));
+	if (!lt.guides_on)
+		return;
+	out->images[XGPU_VULKAN_LT_GUIDE_DIRECT_DIFFUSE] = lt.guide_images[0];
+	out->images[XGPU_VULKAN_LT_GUIDE_DIFFUSE_ALBEDO] = lt.guide_images[1];
+	out->images[XGPU_VULKAN_LT_GUIDE_SPECULAR_ALBEDO] = lt.guide_images[2];
+	out->images[XGPU_VULKAN_LT_GUIDE_EMISSION] = lt.guide_images[3];
+	out->valid = lt.guides_valid;
+	/* (the surfaces' materials as the material pass drew them, where it did
+	at the guides' size (the lighting at full resolution): the raster's,
+	exact at edges and in its texture footprints; the main draw's primary
+	rays' otherwise, or with HALO_LT_MATERIAL_RAYS=1 (checking): the
+	design's M1a and M1b, ~/dev/rt2-material-pass.md) */
+	{
+		int rays = lt.material_rays;
+		struct xgpu_vulkan_image *raster[3] = { NULL, NULL, NULL };
+
+		/* (at a reduced lighting resolution, their point copies at its
+		pixels: lt_scaled) */
+		if (!rays && lt.guide_images[1] && lt.low_materials_valid && lt.low_materials[0] &&
+			xgpu_vulkan_image_description(lt.low_materials[0])->width ==
+			xgpu_vulkan_image_description(lt.guide_images[1])->width &&
+			xgpu_vulkan_image_description(lt.low_materials[0])->height ==
+			xgpu_vulkan_image_description(lt.guide_images[1])->height)
+		{
+			raster[0] = lt.low_materials[0];
+			raster[1] = lt.low_materials[1];
+			raster[2] = lt.low_materials[2];
+		}
+		else if (rays || !lt.guide_images[1] || !xgpu_vulkan_stream_material_targets(raster) ||
+			xgpu_vulkan_image_description(raster[0])->width != xgpu_vulkan_image_description(lt.guide_images[1])->width ||
+			xgpu_vulkan_image_description(raster[0])->height != xgpu_vulkan_image_description(lt.guide_images[1])->height)
+			raster[0] = NULL;
+		if (raster[0])
+		{
+			out->images[XGPU_VULKAN_LT_GUIDE_DIFFUSE_ALBEDO] = raster[0];
+			out->images[XGPU_VULKAN_LT_GUIDE_SPECULAR_ALBEDO] = raster[1];
+			out->images[XGPU_VULKAN_LT_GUIDE_EMISSION] = raster[2];
+			out->valid |= (1u << XGPU_VULKAN_LT_GUIDE_DIFFUSE_ALBEDO) | (1u << XGPU_VULKAN_LT_GUIDE_SPECULAR_ALBEDO) |
+				(1u << XGPU_VULKAN_LT_GUIDE_EMISSION);
+		}
+	}
+	xgpu_vulkan_lt_indirect_guides(indirect, &indirect_valid);
+	for (index = 0; index < XGPU_VULKAN_LT_INDIRECT_GUIDES; index++)
+	{
+		out->images[indirect_kinds[index]] = indirect[index];
+		if (indirect_valid & (1u << index))
+			out->valid |= 1u << indirect_kinds[index];
+	}
+	memcpy(out->corners, lt.guide_corners, sizeof(out->corners));
+}
+
+/* HALO_LT_GUIDE_VIEW: the guide's raw texels (RGBA16F, the replay's view),
+then shown in the left half of the light the surfaces read (lt/e1.frag's
+GUIDE_VIEW), the whole light: the surfaces show it by their albedo, the
+lightmap left out */
+static void lt_guide_view(const int32_t rectangle[4], const struct xgpu_world_ao_pass *pass,
+	const struct lt_params *params, struct xgpu_vulkan_image *inputs)
+{
+	struct xgpu_vulkan_lt_guides guides;
+	struct xgpu_vulkan_image *guide;
+	const struct xgpu_vulkan_image_description *size = xgpu_vulkan_image_description(inputs);
+	struct lt_params view = *params;
+	int show = lt.guide_show;
+
+	xgpu_vulkan_lt_guides_get(&guides);
+	if (lt.guide_view >= XGPU_VULKAN_LT_GUIDES)
+	{
+		struct xgpu_vulkan_image *check[3];
+
+		if (!xgpu_vulkan_stream_material_check(check))
+			return;
+		guide = check[lt.guide_view - XGPU_VULKAN_LT_GUIDES];
+	}
+	else
+		guide = guides.images[lt.guide_view];
+	if (!guide || (lt.guide_view < XGPU_VULKAN_LT_GUIDES && !(guides.valid & (1u << lt.guide_view))))
+		return;
+	/* (the bounce's guide at the lighting's resolution where ReSTIR GI
+	draws it, xgpu_vulkan_lt_indirect.c: its texels as they are) */
+	if (xgpu_vulkan_image_description(guide)->width >= size->width)
+		show &= ~LT_SHOW_HALF;
+	view.control[3] = LT_FINAL | LT_GUIDE_VIEW;
+	view.control[2] = LT_SHOW_RAW | (show & (LT_SHOW_HALF | LT_SHOW_ALPHA_GREY | LT_SHOW_ALPHA_ONE));
+	lt.guide_raw = lt_image(lt.guide_raw, XGPU_VULKAN_FORMAT_RGBA16F, size->width, size->height);
+	if (lt.guide_raw)
+		lt_pass_draw(lt.guide_raw, rectangle, pass, &view, &lt.copy, inputs, guide, lt.previous, lt.guides, NULL);
+	view.control[2] = show;
+	lt_pass_draw(lt.final, rectangle, pass, &view, &lt.pass, inputs, guide, lt.previous, lt.guides, NULL);
+}
+
+/* a half float's value, signed (lt_half's are shares, 0 to 1) */
+static float lt_half_signed(uint16_t h)
+{
+	int exponent = (h >> 10) & 31;
+	float mantissa = (float)(h & 1023), value;
+
+	value = !exponent ? mantissa * (1.0f / 16777216.0f) : exponent == 31 ? (mantissa ? NAN : INFINITY) :
+		ldexpf(1.0f + mantissa / 1024.0f, exponent - 15);
+	return (h & 0x8000) ? -value : value;
+}
+
+int xgpu_vulkan_lt_guide_view_read(float **values, uint32_t *width, uint32_t *height)
+{
+	uint16_t *halves = NULL;
+	size_t count, index;
+
+	*values = NULL;
+	if (lt.guide_view < 0 || !lt.guide_raw || xgpu_vulkan_read_halves(lt.guide_raw, 0, &halves) != 1 || !halves)
+		return 0;
+	*width = xgpu_vulkan_image_description(lt.guide_raw)->width;
+	*height = xgpu_vulkan_image_description(lt.guide_raw)->height;
+	count = (size_t)*width * *height * 4;
+	*values = malloc(count * sizeof(float));
+	if (*values)
+		for (index = 0; index < count; index++)
+			(*values)[index] = lt_half_signed(halves[index]);
+	free(halves);
+	return *values != NULL;
+}
+
+/* the mode the pass draws in (HALO_LT_E1's, or the game's light lists'
+shipping one): on RTX the shipping pass's denoiser is DLSS Ray
+Reconstruction, after the surfaces, so the pass draws its 1-spp samples as
+they are (RAW), no history of its own and no denoiser of ours. lt_draw_at's
+and the map's preparation's */
+static int lt_mode_drawn(void)
+{
+	int mode = xgpu_vulkan_lt_mode();
+
+	if (mode == XGPU_VULKAN_LT_DENOISE && xgpu_vulkan_dlss_lt_selected())
+		mode = XGPU_VULKAN_LT_RAW;
+	return mode;
+}
+
+/* whether the unified direct light draws (the default; HALO_LT_DI=old off) */
+static int lt_di_drawn(void)
+{
+	return lt.di_on && lt.di_fragment;
+}
+
+/* the indirect light's fold (ours the denoiser: the bounce counted in its
+one temporal stage) */
+static int lt_indirect_fold(int mode)
+{
+	return mode == XGPU_VULKAN_LT_DENOISE;
+}
+
+/* the main draw's pipeline: the unified direct light's or the old one's,
+with the guides' outputs or without */
+static const struct xgpu_vulkan_pipeline_description *lt_main_pipeline(int di, int guides)
+{
+	return guides ? (di ? &lt.di_guides : &lt.pass_guides) : (di ? &lt.di_pass : &lt.pass);
+}
+
+static int lt_scales(void);
+
+/* every pipeline a frame of mode draws asked for (made by the compilers
+beside the game), once, each from what its draw chooses it by: the map's
+preparation's (xgpu_vulkan_lt_prepare), so that its first lit frame makes
+none */
+static void lt_prepare(int mode)
+{
+	int di;
+
+	if (lt.prepared)
+		return;
+	lt_settings();
+	di = lt_di_drawn();
+	/* (the main draw's, and its reservoirs' and its re-shade's: the old
+	pass's is the re-shade's too) */
+	(void)xgpu_vulkan_pipeline_prepare(&lt.pass);
+	(void)xgpu_vulkan_pipeline_prepare(lt_main_pipeline(di, 0));
+	lt.di_prepared = di;
+	xgpu_vulkan_lt_sky_prepare();
+	/* (with the guides: DLSS Ray Reconstruction's, the guide views') */
+	if (lt.guides_on)
+		(void)xgpu_vulkan_pipeline_prepare(lt_main_pipeline(di, 1));
+	/* (without the unified light: the level's light sources' visibility,
+	lt_emitter_visibility's) */
+	if (!di)
+		(void)xgpu_vulkan_pipeline_prepare(&lt.copy);
+	/* (the lighting at a reduced resolution, where the mode may draw it so:
+	lt_scaled's) */
+	if (lt_scales())
+	{
+		(void)xgpu_vulkan_pipeline_prepare(&lt.scale_down);
+		(void)xgpu_vulkan_pipeline_prepare(&lt.scale_up);
+		(void)xgpu_vulkan_pipeline_prepare(&lt.scale_down_material);
+	}
+	/* (the denoiser's made with it, so that both are there together) */
+	if (mode == XGPU_VULKAN_LT_DENOISE)
+		xgpu_vulkan_denoise_prepare();
+	/* (the indirect light's and the reflections') */
+	xgpu_vulkan_lt_indirect_prepare(mode, lt_indirect_fold(mode));
+	lt.prepared = 1;
+}
+
+void xgpu_vulkan_lt_prepare(void)
+{
+	int mode = lt_mode_drawn();
+
+	if (mode && lt_shaders())
+		lt_prepare(mode);
+}
+
+/* why the last draw bound no light (xgpu_vulkan_lt_none_why) */
+static const char *lt_none_why;
+
+const char *xgpu_vulkan_lt_none_why(void)
+{
+	return lt_none_why;
+}
+
 static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass *pass,
 	const unsigned char *cells, const struct xgpu_dynamic_lights_block *block)
 {
@@ -2821,42 +3313,47 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	struct xgpu_vulkan_denoise_final shared;
 	struct lt_params params;
 	int32_t rectangle[4];
-	int axis, light, start, di;
+	int axis, light, start, cut, di;
 	/* (the mode in effect: HALO_LT_E1's, or, not given, the game's light
 	lists' (display.ray_traced_lighting's shipping configuration: the
 	denoised pass), never the setting's unread -2: tested as lt.mode, that
 	ran the shipping pass as "accumulate", its history counted up to 2^20
 	frames and no denoiser, so a light that went stayed in it for hundreds of
 	frames) */
-	int mode = xgpu_vulkan_lt_mode();
+	/* (on RTX DLSS Ray Reconstruction in our denoiser's place, the pass's
+	frame handed over below: lt_mode_drawn) */
+	int mode = lt_mode_drawn();
 
 	if (!mode)
 		return 0;
 	/* (what the pass reads is not what it draws into) */
 	xgpu_vulkan_rt_bounce_set(NULL);
+	lt_none_why = !inputs || !pass ? "no pre-pass inputs" : !cells || !block ? "no lights' cells" :
+		"its kernels not made";
 	if (!inputs || !pass || !cells || !block || !lt_shaders())
 		return 1;
-	if (!lt.prepared)
-	{
-		(void)xgpu_vulkan_pipeline_prepare(&lt.pass);
-		/* (the unified direct light's with it, so that the pass has it from
-		its first frames) */
-		lt_settings();
-		if (lt.di_on && lt.di_fragment)
-		{
-			(void)xgpu_vulkan_pipeline_prepare(&lt.di_pass);
-			lt.di_prepared = 1;
-		}
-		/* (the denoiser's made with it, so that both are there together) */
-		if (mode == XGPU_VULKAN_LT_DENOISE)
-			xgpu_vulkan_denoise_prepare();
-		lt.prepared = 1;
-	}
+	lt_prepare(mode);
 	if (!lt.dumps_read)
 		lt_dumps_read();
 	lt_state_frame = pass->history[1];
-	if (!xgpu_vulkan_pipeline_ready(&lt.pass) || !xgpu_vulkan_rt_build())
+	/* (its pipeline made now and waited for where it is not yet: the light
+	is this frame's, which the compose applies at the frame's first, never
+	a frame without it; lt_pass_draw) */
+	if (!xgpu_vulkan_pipeline(&lt.pass))
+	{
+		lt_none_why = "its pipeline not made";
 		return 1;
+	}
+	if (!xgpu_vulkan_rt_build())
+	{
+		lt_none_why = xgpu_vulkan_rt_ready() ? "no scene built (no instances given, or no room)" :
+			"no ray tracing";
+		return 1;
+	}
+	/* (the visible sky's map, from its draws this frame: before every
+	kernel that reads it) */
+	xgpu_vulkan_lt_sky_frame(!lt.kind_off[LT_KIND_SCALE_DOME] && lt.sky_light);
+	lt_none_why = "an empty window or its images not made";
 	size = xgpu_vulkan_image_description(inputs);
 	for (axis = 0; axis < 2; axis++)
 	{
@@ -2886,14 +3383,20 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	lt_table(cells, block, light ? lt_flashlight_index(cells, block) : -1, &params);
 	/* (the unified direct light, the default; HALO_LT_DI=old off: its kernel made the
 	first time it is asked for; its list, groups and grid each frame) */
-	if (lt.di_on && !lt.di_prepared && lt.di_fragment)
+	if (lt_di_drawn() && !lt.di_prepared)
 	{
 		(void)xgpu_vulkan_pipeline_prepare(&lt.di_pass);
 		lt.di_prepared = 1;
 	}
-	di = lt.di_on && lt.di_fragment && lt_di_frame(&params, light, pass, inputs);
+	di = lt_di_drawn() && lt_di_frame(&params, light, pass, inputs);
+	/* (without it this frame, its flags off: the indirect light's hits
+	read the unified list only where this frame drew it, lt/di.glsl's
+	di_hit_on) */
 	if (!di)
+	{
 		lt.di_reservoirs_valid = 0;
+		memset(params.di, 0, sizeof(params.di));
+	}
 	/* (the level's light sources: once a set, their cells' visibility;
 	none drawn for the unified light, which has no use for them) */
 	if (!di && lt.table && lt.emitter_counts[3] > 0 && lt.emitter_uploaded && !lt.emitter_seen)
@@ -2902,6 +3405,8 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	last frame's inputs are not had, or the pre-pass has no history: a cut,
 	a replay's hold begun again) */
 	start = light != lt.had_light || !lt.previous_valid || pass->history[0] == 0.0f;
+	/* (a cut: DLSS Ray Reconstruction's history begun again) */
+	cut = !lt.previous_valid || pass->history[0] == 0.0f;
 	if (light && lt.had_light)
 	{
 		float dx = params.lamp[0] - lt.last_lamp[0], dy = params.lamp[1] - lt.last_lamp[1];
@@ -2913,19 +3418,26 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	memcpy(lt.last_lamp, params.lamp, sizeof(lt.last_lamp));
 	lt.since_start = start ? 1 : lt.since_start + 1;
 	{
-		static int unshadowed = -1;
-
-		if (unshadowed < 0)
-			unshadowed = getenv("HALO_LT_E1_UNSHADOWED") && strcmp(getenv("HALO_LT_E1_UNSHADOWED"), "0");
 		params.control[0] = mode == XGPU_VULKAN_LT_RAW || mode == XGPU_VULKAN_LT_DENOISE ? 1 :
 			mode == XGPU_VULKAN_LT_E2 ? LT_E2_CAP : LT_ACCUMULATE_CAP;
 		params.control[1] = light;
 		params.control[2] = XGPU_DYNAMIC_LIGHTS_FLASHLIGHT_COOKIE;
-		params.control[3] = (unshadowed ? 0 : LT_VISIBILITY) | (start ? LT_RESET : 0);
+		params.control[3] = (lt.unshadowed ? 0 : LT_VISIBILITY) | (start ? LT_RESET : 0);
 	}
 	history = lt.means[lt.current];
 	lt.current ^= 1;
 	xgpu_vulkan_pass_owner(LT_OWNER);
+	/* (this frame's animated material values, which every draw of the pass
+	reads where it evaluates a material: the reservoirs' too, whose light
+	tree's emitters shade by their materials, lt/light_tree.glsl's tree_light;
+	set only for the main draw, the reservoirs read another frame's copy or
+	none, and the level's emitters came out dark) */
+	params.owners[1] = xgpu_vulkan_rt_eval_frame_at();
+	/* (the scene's instances' colours and the light tree's model emitters'
+	instances, where its emitters on objects are: lt/light_tree.glsl's
+	tree_corner, tree_emitter_material) */
+	params.owners[2] = xgpu_vulkan_rt_instances_at();
+	params.owners[3] = xgpu_vulkan_rt_emitter_slots_at();
 	/* (W2's reservoirs: RIS and the temporal reuse, from the last frame's,
 	which the main draw then reuses spatially; the left half the dynamic
 	lights', the right half the level's light sources' (lt/e1.frag's
@@ -2944,8 +3456,10 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 			struct lt_params reservoir_params = params;
 			struct xgpu_vulkan_image *before;
 
-			lt.reservoirs[0] = lt_image(lt.reservoirs[0], XGPU_VULKAN_FORMAT_RGBA32F, 2 * size->width, size->height);
-			lt.reservoirs[1] = lt_image(lt.reservoirs[1], XGPU_VULKAN_FORMAT_RGBA32F, 2 * size->width, size->height);
+			/* (three windows wide: the unified light's third part each
+			pixel's dynamic heroes, lt/di.glsl's kind 2) */
+			lt.reservoirs[0] = lt_image(lt.reservoirs[0], XGPU_VULKAN_FORMAT_RGBA32F, 3 * size->width, size->height);
+			lt.reservoirs[1] = lt_image(lt.reservoirs[1], XGPU_VULKAN_FORMAT_RGBA32F, 3 * size->width, size->height);
 			if (lt.reservoirs[0] && lt.reservoirs[1])
 			{
 				before = lt.reservoirs[lt.reservoir_current];
@@ -2980,17 +3494,24 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 					/* (its one shadow ray here: the frame's VISIBILITY) */
 					reservoir_params.control[3] = LT_RESERVOIR | (params.control[3] & LT_VISIBILITY) |
 						(start || !lt.di_reservoirs_valid || !lt.previous_valid || lt_di.static_changed ? LT_RESET : 0);
-					/* (a reservoir a kind: the left half the level's light
-					sources' and suns', the right the dynamic lights') */
-					int32_t right[4];
+					/* (a reservoir a kind: the left part the level's light
+					sources', the middle the dynamic lights', the right each
+					pixel's dynamic heroes) */
+					int32_t right[4], third[4];
 
 					right[0] = rectangle[0] + (int32_t)size->width;
 					right[1] = rectangle[1];
 					right[2] = rectangle[2] + (int32_t)size->width;
 					right[3] = rectangle[3];
+					third[0] = rectangle[0] + 2 * (int32_t)size->width;
+					third[1] = rectangle[1];
+					third[2] = rectangle[2] + 2 * (int32_t)size->width;
+					third[3] = rectangle[3];
 					lt_pass_draw(reservoirs, rectangle, pass, &reservoir_params, &lt.di_pass, inputs, history,
 						lt.previous, lt.guides, before);
 					lt_pass_draw(reservoirs, right, pass, &reservoir_params, &lt.di_pass, inputs, history,
+						lt.previous, lt.guides, before);
+					lt_pass_draw(reservoirs, third, pass, &reservoir_params, &lt.di_pass, inputs, history,
 						lt.previous, lt.guides, before);
 					params.di[0] |= LT_DI_REUSE;
 				}
@@ -3002,8 +3523,44 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 		lt.emitter_reservoirs_valid = emitters;
 		lt.di_reservoirs_valid = unified;
 	}
-	lt_pass_draw(lt.means[lt.current], rectangle, pass, &params, di ? &lt.di_pass : &lt.pass, inputs, history,
-		lt.previous, lt.guides, reservoirs);
+	/* (the main draw; with the guides, its extra outputs too: the direct
+	diffuse sample, and the surfaces' materials, which read this frame's
+	animated values: owners' y, set above) */
+	lt.guides_valid = 0;
+	memcpy(lt.guide_corners, rectangle, sizeof(lt.guide_corners));
+	if (lt.guides_on)
+	{
+		static const uint8_t formats[LT_MAIN_GUIDES] = { XGPU_VULKAN_FORMAT_RGBA16F, XGPU_VULKAN_FORMAT_RGBA16F,
+			XGPU_VULKAN_FORMAT_RGBA16F, XGPU_VULKAN_FORMAT_RGBA16F };
+		int made = 1, index;
+
+		for (index = 0; index < LT_MAIN_GUIDES; index++)
+		{
+			lt.guide_images[index] = lt_image(lt.guide_images[index], formats[index], size->width, size->height);
+			made = made && lt.guide_images[index];
+		}
+		/* (the pipeline with them made now and waited for where it is not
+		yet; else, where it cannot be made, the draw as it was: the main
+		draw is never left out for its guides) */
+		if (made && xgpu_vulkan_pipeline(lt_main_pipeline(di, 1)))
+		{
+			struct lt_params main_params = params;
+
+			main_params.control[3] |= LT_GUIDES;
+			xgpu_vulkan_set_extra_targets(lt.guide_images, LT_MAIN_GUIDES, lt.means[lt.current]);
+			lt_pass_draw(lt.means[lt.current], rectangle, pass, &main_params, lt_main_pipeline(di, 1), inputs,
+				history, lt.previous, lt.guides, reservoirs);
+			xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
+			lt.guides_valid = (1u << XGPU_VULKAN_LT_GUIDE_DIRECT_DIFFUSE) | (1u << XGPU_VULKAN_LT_GUIDE_DIFFUSE_ALBEDO) |
+				(1u << XGPU_VULKAN_LT_GUIDE_SPECULAR_ALBEDO) | (1u << XGPU_VULKAN_LT_GUIDE_EMISSION);
+		}
+		else
+			lt_pass_draw(lt.means[lt.current], rectangle, pass, &params, lt_main_pipeline(di, 0), inputs, history,
+				lt.previous, lt.guides, reservoirs);
+	}
+	else
+		lt_pass_draw(lt.means[lt.current], rectangle, pass, &params, lt_main_pipeline(di, 0), inputs, history,
+			lt.previous, lt.guides, reservoirs);
 	/* (the dynamic lights' indirect light and reflections,
 	xgpu_vulkan_lt_indirect.c: the direct light and the bounce one diffuse
 	signal from here) */
@@ -3018,13 +3575,13 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	indirect_frame.params_size = sizeof(params);
 	indirect_frame.control_offset = offsetof(struct lt_params, control);
 	indirect_frame.rectangle = rectangle;
+	indirect_frame.output_corners = lt.output_corners;
 	indirect_frame.mode = mode;
 	indirect_frame.cap = params.control[0];
 	indirect_frame.start = start;
 	indirect_frame.previous_valid = lt.previous_valid;
 	indirect_frame.live = (params.lights[2] & LT_LIGHTS_REAL) != 0;
-	/* (ours the denoiser: the bounce counted in its one temporal stage) */
-	indirect_frame.fold = mode == XGPU_VULKAN_LT_DENOISE && !xgpu_vulkan_dlss_lt_selected();
+	indirect_frame.fold = lt_indirect_fold(mode);
 	diffuse = xgpu_vulkan_lt_indirect_draw(&indirect_frame);
 	if (!diffuse)
 		diffuse = lt.means[lt.current];
@@ -3063,19 +3620,6 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 		frame before's reservoirs: lt/di.glsl's main) */
 		if (lt.di_reshade_reservoir >= 0 && (lt.reshade_params.di[0] & LT_DI_ON))
 			lt.reshade_params.di[0] |= LT_DI_KEPT;
-		/* (HALO_LT_DENOISER=rr on RTX: DLSS Ray Reconstruction instead,
-		xgpu_vulkan_dlss.c; ours then not run at all) */
-		if (xgpu_vulkan_dlss_lt_selected())
-		{
-			struct xgpu_vulkan_dlss_lt_cameras cameras;
-
-			memcpy(cameras.camera, pass->camera, sizeof(cameras.camera));
-			memcpy(cameras.previous, pass->previous, sizeof(cameras.previous));
-			memcpy(cameras.previous_corners, pass->previous_corners, sizeof(cameras.previous_corners));
-			denoised = xgpu_vulkan_dlss_lt_denoise(diffuse, inputs, lt.guides, &cameras, rectangle,
-				!had || pass->history[0] == 0.0f);
-		}
-		else
 		{
 			/* (its gradients the direct light's alone: the re-shade's,
 			against the last frame's direct sample; the bounce folded in by
@@ -3124,6 +3668,10 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 		if (xgpu_vulkan_lt_indirect_on())
 			xgpu_vulkan_lt_indirect_final(&indirect_frame, lt.final);
 	}
+	/* (HALO_LT_GUIDE_VIEW: the guide in place of the light the surfaces
+	read, and its raw texels for the replay's view) */
+	if (lt.guide_view >= 0 && lt.final)
+		lt_guide_view(rectangle, pass, &params, inputs);
 	/* (this frame's inputs kept for the next's reprojection) */
 	xgpu_vulkan_image_copy(inputs, 0, 0, lt.previous, 0, 0);
 	lt.previous_valid = 1;
@@ -3141,6 +3689,33 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	}
 	xgpu_vulkan_rt_bounce_set(light_image);
 	lt.bound = light_image;
+	lt_none_why = NULL;
+	/* (DLSS Ray Reconstruction: this frame's G-buffer, for the lit picture
+	the surfaces make of this light, xgpu_vulkan_dlss_lt_reconstruct) */
+	if (xgpu_vulkan_dlss_lt_selected())
+	{
+		struct xgpu_vulkan_dlss_lt_frame handed;
+		struct xgpu_vulkan_lt_guides guides;
+		uint32_t albedos = (1u << XGPU_VULKAN_LT_GUIDE_DIFFUSE_ALBEDO) | (1u << XGPU_VULKAN_LT_GUIDE_SPECULAR_ALBEDO);
+
+		xgpu_vulkan_lt_guides_get(&guides);
+		memset(&handed, 0, sizeof(handed));
+		handed.inputs = inputs;
+		handed.guides = lt.guides;
+		if ((guides.valid & albedos) == albedos)
+		{
+			handed.diffuse_albedo = guides.images[XGPU_VULKAN_LT_GUIDE_DIFFUSE_ALBEDO];
+			handed.specular_albedo = guides.images[XGPU_VULKAN_LT_GUIDE_SPECULAR_ALBEDO];
+		}
+		if (guides.valid & (1u << XGPU_VULKAN_LT_GUIDE_INDIRECT_SPECULAR))
+			handed.specular = guides.images[XGPU_VULKAN_LT_GUIDE_INDIRECT_SPECULAR];
+		memcpy(handed.camera, pass->camera, sizeof(handed.camera));
+		memcpy(handed.previous, pass->previous, sizeof(handed.previous));
+		memcpy(handed.previous_corners, pass->previous_corners, sizeof(handed.previous_corners));
+		memcpy(handed.rectangle, rectangle, sizeof(handed.rectangle));
+		handed.reset = cut;
+		xgpu_vulkan_dlss_lt_frame(&handed);
+	}
 	lt_state_log("after", inputs);
 	if (!lt.said)
 	{
@@ -3171,14 +3746,28 @@ struct lt_scale_params
 {
 	int32_t other_corners[4];
 	int32_t sizes[4];
+	/* (the compose's: the fog screen's layers, lt/compose.frag's
+	fog_screen_noise: their texture coordinates' rows, their colours, and x
+	how many, y the times they were drawn; zero none) */
+	float fog_screen_transforms[8][4];
+	float fog_screen_colours[4][4];
+	float fog_screen_count[4];
 };
+_Static_assert(LT_PARAMS_OFFSET + sizeof(struct lt_scale_params) <= 192 * 16, "the scale parameters within the uniforms");
+
+/* whether the pass may be drawn at a reduced resolution: our denoiser's
+(DLSS Ray Reconstruction upscales its own) */
+static int lt_scales(void)
+{
+	return lt_mode_drawn() == XGPU_VULKAN_LT_DENOISE;
+}
 
 static int lt_scale_for(uint32_t width, uint32_t height)
 {
 	const char *given = getenv("HALO_LT_SCALE");
 	int scale = 1;
 
-	if (xgpu_vulkan_lt_mode() != XGPU_VULKAN_LT_DENOISE || xgpu_vulkan_dlss_lt_selected())
+	if (!lt_scales())
 		return 1;
 	if (given && *given)
 	{
@@ -3205,7 +3794,7 @@ static void lt_scale_draw(struct xgpu_vulkan_image *into, const int32_t rectangl
 	draw.pipeline = xgpu_vulkan_pipeline_ready(pipeline);
 	if (!draw.pipeline)
 		return;
-	for (stage = 0; stage < count; stage++)
+	for (stage = 0; stage < count && stage < XGPU_VULKAN_TEXTURES; stage++)
 	{
 		draw.textures[stage].kind = XGPU_VULKAN_IMAGE_2D;
 		draw.textures[stage].sampler = lt.sampler;
@@ -3233,6 +3822,86 @@ static void lt_scale_draw(struct xgpu_vulkan_image *into, const int32_t rectangl
 	draw.kind[1] = label;
 	xgpu_vulkan_set_target_views(into, NULL, 0, 1);
 	xgpu_vulkan_draw(&draw);
+}
+
+/* the light applied once (~/dev/rt2-material-pass.md, M3; lt/compose.frag):
+the bound light (the pass's light the surfaces read, at the output's
+pixels) times the material pass's albedos plus its emission, then the fog
+(lt/fog.glsl: the light grid's medium, which replaces a model's own fog
+and the structure's fog pass), at the pixels the material pass drew (the structure's, the
+models' and the first-person weapon's), into the window's colour (into, its
+XGPU_VULKAN_FORMAT_* format) over rectangle; FALSE where it was not drawn
+(no light bound, no material targets this frame, or its pipeline not made),
+the caller then drawing the surfaces' passes as before */
+/* the compose's pipeline into a window of format (lt.compose) */
+static void lt_compose_described(uint8_t format)
+{
+	if (lt.compose.pixel_shader && lt.compose.color_format == format)
+		return;
+	memset(&lt.compose, 0, sizeof(lt.compose));
+	lt.compose.vertex_shader = lt.vertex;
+	lt.compose.pixel_shader = xgpu_vulkan_lt_kernel("compose.frag");
+	lt.compose.primitive_class = XGPU_VULKAN_CLASS_TRIANGLES;
+	/* (the colour alone: the window's alpha as the passes left it) */
+	lt.compose.color_mask = 7;
+	lt.compose.color_format = format;
+	lt.compose.samples = 1;
+}
+
+void xgpu_vulkan_lt_compose_prepare(uint8_t format)
+{
+	if (!lt_mode_drawn() || !lt_shaders())
+		return;
+	lt_compose_described(format);
+	if (lt.compose.pixel_shader)
+		(void)xgpu_vulkan_pipeline_prepare(&lt.compose);
+}
+
+int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const int32_t rectangle[4],
+	const struct xgpu_world_ao_pass *pass, struct xgpu_vulkan_image *inputs, struct xgpu_vulkan_image *decals,
+	int decals_alone)
+{
+	struct xgpu_vulkan_image *materials[3], *textures[7];
+	struct lt_scale_params params;
+	_Static_assert(XGPU_VULKAN_TEXTURES >= 7, "the compose's seven textures (the decals' light at binding 6) bound");
+
+	struct xgpu_vulkan_image *light = xgpu_vulkan_rt_bounce_image();
+	struct xgpu_vulkan_image *fog = xgpu_vulkan_stream_material_fog();
+
+	if (!lt.made || !light || !into || !inputs || !fog || !decals || !xgpu_vulkan_stream_material_targets(materials))
+		return 0;
+	lt_compose_described(format);
+	/* (its pipeline made now and waited for where it is not yet: never a
+	frame without it; made at the map's preparation,
+	xgpu_vulkan_lt_compose_prepare) */
+	if (!lt.compose.pixel_shader || !xgpu_vulkan_pipeline(&lt.compose))
+		return 0;
+	textures[0] = light;
+	textures[1] = materials[0];
+	textures[2] = materials[1];
+	textures[3] = materials[2];
+	textures[4] = inputs;
+	textures[5] = fog;
+	textures[6] = decals;
+	memset(&params, 0, sizeof(params));
+	params.sizes[0] = decals_alone != 0;
+	memcpy(params.fog_screen_transforms, lt.fog_screen.transforms, sizeof(params.fog_screen_transforms));
+	memcpy(params.fog_screen_colours, lt.fog_screen.colours, sizeof(params.fog_screen_colours));
+	params.fog_screen_count[0] = lt.fog_screen.layers;
+	params.fog_screen_count[1] = lt.fog_screen.fans;
+	lt_scale_draw(into, rectangle, pass, &params, &lt.compose, textures, 7, 'C');
+	return 1;
+}
+
+void xgpu_vulkan_lt_fog_screen(const struct xgpu_vulkan_lt_fog_screen *screen)
+{
+	static const float none[4];
+
+	if (screen && screen->layers > 0.0f && screen->fans > 0.0f)
+		lt.fog_screen = *screen;
+	else
+		memset(&lt.fog_screen, 0, sizeof(lt.fog_screen));
+	xgpu_vulkan_lt_fog_screen_ramp(lt.fog_screen.layers > 0.0f ? lt.fog_screen.ramp : none);
 }
 
 /* a window's corners (or a rectangle) at 1/scale, clamped to extent */
@@ -3266,12 +3935,11 @@ static int lt_scaled(struct xgpu_vulkan_image *inputs, const struct xgpu_world_a
 
 	if (!lt_shaders() || !full_guides || !lt.scale_down.pixel_shader || !lt.scale_up.pixel_shader)
 		return 0;
-	if (!xgpu_vulkan_pipeline_ready(&lt.scale_down) || !xgpu_vulkan_pipeline_ready(&lt.scale_up))
-	{
-		(void)xgpu_vulkan_pipeline_prepare(&lt.scale_down);
-		(void)xgpu_vulkan_pipeline_prepare(&lt.scale_up);
+	/* (made now and waited for where they are not yet: the light at the
+	scale it is lit at from the first frame, never a frame of it at the
+	output's for a pipeline still compiling) */
+	if (!xgpu_vulkan_pipeline(&lt.scale_down) || !xgpu_vulkan_pipeline(&lt.scale_up))
 		return 0;
-	}
 	lt.low_inputs = lt_image(lt.low_inputs, XGPU_VULKAN_FORMAT_RGBA32_UINT, width, height);
 	lt.low_guides = lt_image(lt.low_guides, XGPU_VULKAN_FORMAT_RGBA32_UINT, width, height);
 	if (!lt.low_inputs || !lt.low_guides)
@@ -3294,6 +3962,31 @@ static int lt_scaled(struct xgpu_vulkan_image *inputs, const struct xgpu_world_a
 		xgpu_vulkan_set_motion_target(lt.low_guides, lt.low_inputs);
 		lt_scale_draw(lt.low_inputs, rectangle, &low_pass, &params, &lt.scale_down, textures, 2, 'D');
 		xgpu_vulkan_set_motion_target(NULL, NULL);
+	}
+	/* (the material pass's targets, the same pixels' point copies: the
+	guides' albedos and emission, xgpu_vulkan_lt_guides_get) */
+	lt.low_materials_valid = 0;
+	{
+		struct xgpu_vulkan_image *materials[3];
+		int k, made = xgpu_vulkan_stream_material_targets(materials) && lt.scale_down_material.pixel_shader;
+
+		for (k = 0; made && k < 3; k++)
+		{
+			lt.low_materials[k] = lt_image(lt.low_materials[k], XGPU_VULKAN_FORMAT_RGBA16F, width, height);
+			made = lt.low_materials[k] != NULL;
+		}
+		/* (its pipeline made now and waited for where it is not yet: never
+		a frame without the copy) */
+		if (made && !xgpu_vulkan_pipeline(&lt.scale_down_material))
+			made = 0;
+		if (made)
+		{
+			xgpu_vulkan_set_extra_targets(&lt.low_materials[1], 2, lt.low_materials[0]);
+			lt_scale_draw(lt.low_materials[0], rectangle, &low_pass, &params, &lt.scale_down_material, materials, 3,
+				'M');
+			xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
+			lt.low_materials_valid = 1;
+		}
 	}
 	xgpu_vulkan_pass_owner(NULL);
 	/* (the pass as it is, at them) */
@@ -3346,6 +4039,61 @@ static int lt_scaled(struct xgpu_vulkan_image *inputs, const struct xgpu_world_a
 	return 1;
 }
 
+void xgpu_vulkan_lt_drawn(const int32_t corners[4], const float conversion[2][4], const float viewport_scale[4],
+	const float viewport_offset[4], float screen_offset, const int32_t viewport[4], float drawn[4])
+{
+	int axis;
+
+	for (axis = 0; axis < 2; axis++)
+	{
+		/* (the conversion: v = sign (c[-38] clip / w + c[-37] + shift -
+		viewport_offset) / viewport_scale, a scale of 0 taken as 1 as the
+		shaders take it; y turned down, and g's y is the screen's down, the
+		clip's up turned, so its sign cancels in the scale) */
+		double scale = viewport_scale[axis] != 0.0f ? (double)viewport_scale[axis] : 1.0;
+		double sign = axis ? -1.0 : 1.0;
+		double shift = axis ? 0.5 : 0.5 + (double)screen_offset;
+		double gain = (double)conversion[0][axis] / scale;
+		double offset = sign * ((double)conversion[1][axis] + shift - (double)viewport_offset[axis]) / scale;
+		/* (v -1 to 1 over the viewport's pixels, s over the corners') */
+		double low = (double)viewport[axis], size = (double)viewport[axis + 2];
+		double window_low = (double)corners[axis], window_size = (double)(corners[axis + 2] - corners[axis]);
+
+		drawn[axis] = (float)(gain * size / window_size);
+		drawn[axis + 2] = (float)((2.0 * (low - window_low) + size * (offset + 1.0)) / window_size - 1.0);
+	}
+}
+
+void xgpu_vulkan_lt_drawn_camera(float camera[4][4], const float drawn[4])
+{
+	float middle[3];
+	int k;
+
+	/* (g = (s - B) / A: the ray at s is camera[1] + camera[2] g.x +
+	camera[3] g.y) */
+	for (k = 0; k < 3; k++)
+		middle[k] = camera[1][k] - camera[2][k] * drawn[2] / drawn[0] - camera[3][k] * drawn[3] / drawn[1];
+	for (k = 0; k < 3; k++)
+	{
+		camera[1][k] = middle[k];
+		camera[2][k] /= drawn[0];
+		camera[3][k] /= drawn[1];
+	}
+}
+
+/* (the frame before's drawn map, its previous camera's; 0 none yet) */
+static float lt_drawn_before[4];
+static int lt_drawn_before_set;
+
+void xgpu_vulkan_lt_drawn_pass(struct xgpu_world_ao_pass *pass, const float drawn[4])
+{
+	xgpu_vulkan_lt_drawn_camera(pass->camera, drawn);
+	if (lt_drawn_before_set)
+		xgpu_vulkan_lt_drawn_camera(pass->previous, lt_drawn_before);
+	memcpy(lt_drawn_before, drawn, sizeof(lt_drawn_before));
+	lt_drawn_before_set = 1;
+}
+
 int xgpu_vulkan_lt_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass *pass,
 	const unsigned char *cells, const struct xgpu_dynamic_lights_block *block)
 {
@@ -3353,6 +4101,8 @@ int xgpu_vulkan_lt_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_worl
 		xgpu_vulkan_image_description(inputs)->height) : 1;
 
 	lt.scale = scale;
+	if (pass)
+		memcpy(lt.output_corners, pass->corners, sizeof(lt.output_corners));
 	if (scale > 1 && pass && cells && block && lt_scaled(inputs, pass, cells, block, scale))
 		return 1;
 	return lt_draw_at(inputs, pass, cells, block);
@@ -3399,7 +4149,8 @@ the unified light's reservoirs and grid restarted cold beside the
 denoiser's warm history, which a held frame then took 30 plays to settle */
 #define LT_STATIC_FIELDS(X) X(lt_di) X(lt_di_hash_rows) X(lt_di_hash_keys) X(lt_di_before) X(lt_di_before_valid) \
 	X(lt_lamp_keys) X(lt_lamp_key_count) X(lt_lamp_was) X(lt_lamp_was_count) X(lt_lamp_next_key) \
-	X(lt_object_lamp_was) X(lt_object_lamp_was_keys) X(lt_object_lamp_was_count)
+	X(lt_object_lamp_was) X(lt_object_lamp_was_keys) X(lt_object_lamp_was_count) X(lt_drawn_before) \
+	X(lt_drawn_before_set)
 
 struct lt_statics
 {
@@ -3538,6 +4289,13 @@ static void lt_checkpoint_restore(void)
 	(void)lt_shaders();
 	xgpu_vulkan_lt_indirect_settle();
 	xgpu_vulkan_denoise_settle();
+	/* (what those let go of, the pass's whole set after a reload, is only
+	queued to be freed after the submission being recorded; the frames
+	played since without their GPU work submitted nothing, so it is still on
+	the GPU. Freed now, before the set is made again below: otherwise the
+	old set, the kept one and the new one at once, more than 12 GB at 4K,
+	and the device ran out of memory) */
+	xgpu_vulkan_wait(xgpu_vulkan_fence());
 #define X(field) memcpy(&lt.field, &lt_checkpoint.history.field, sizeof(lt.field));
 	LT_HISTORY_FIELDS(X)
 #undef X

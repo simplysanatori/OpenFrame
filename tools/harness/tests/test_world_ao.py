@@ -31,7 +31,7 @@ CONTROLS = [
     # the reference found without the field faded in
     ("instance = world_ao.volume && world_ao.fade > 0.0f && !baked ?", "instance = !baked ?", "window"),
     # the first-person weapon lit by it
-    ("halo_world_ao_object(drawing ? WORLD_AO_OWNER_UNLIT : WORLD_AO_OWNER_NONE, 1.0f, 0);",
+    ("halo_world_ao_object(drawing ? WORLD_AO_OWNER_UNLIT : WORLD_AO_OWNER_NONE, 1.0f, drawing ? WORLD_RT_OWNER_FIRST_PERSON : 0);",
      "halo_world_ao_object(WORLD_AO_OWNER_NONE, 1.0f, 0);", "window"),
     # "ray_traced"'s rays without the backend's ray queries
     ("\tif (world_ao.rays && halo_world_ao_ray_queries())\n", "\tif (world_ao.rays)\n", "rays"),
@@ -44,7 +44,8 @@ CONTROLS = [
     ("\t\tif (mode & WORLD_AO_RAYS)\n\t\t{\n\t\t\tworld_ao_scene_release();",
      "\t\tif (mode & WORLD_AO_RAYS)\n\t\t{\n\t\t\tworld_ao_scene_update(camera_position, world_ao.cascades);", "rays"),
     # an object's own instances not left out of its rays
-    ("\t\t\trays_owner = world_rt_owner(object_index);", "\t\t\trays_owner = 0;", "rays"),
+    ("\t\t\trays_owner = world_rt_owner(world_proxies_source_rays_object(object_index));", "\t\t\trays_owner = 0;",
+     "rays"),
     # the scene kept past the map's end
     ("\tworld_rt_map_unloaded();\n\tworld_ao_scene_release();", "\tworld_ao_scene_release();", "rays"),
     # a window given while a map's pipelines are prepared (the world's then made in the load)

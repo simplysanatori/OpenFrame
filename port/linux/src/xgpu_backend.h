@@ -118,6 +118,12 @@ struct xgpu_backend_capabilities
 	/* the GPU an NVIDIA one on Vulkan where NVIDIA DLSS's add-on could run:
 	the game offers to download it (port/linux/src/dlss_addon.c) */
 	BOOL dlss_gpu;
+	/* display.ray_traced_lighting's light denoised and upscaled by NVIDIA
+	DLSS Ray Reconstruction (Vulkan, an RTX GPU with its runtime): a
+	window's view jittered whenever the pass lights it, with or without a
+	display.temporal_aa technique, by a sequence of its guide's length
+	(port/linux/game/motion_vectors.c) */
+	BOOL ray_reconstruction;
 };
 
 extern struct xgpu_backend_capabilities xgpu_backend_capabilities;
@@ -212,6 +218,10 @@ void xgpu_backend_pass_times(int frames);
 (each channel raised to that power: past 1 brighter), from the next present
 on; 1 none, which costs nothing. An HDR swapchain's frame never is. */
 void xgpu_backend_gamma(float gamma);
+/* display.color_filter: the frame shifted by the colour-blind
+correction's matrix as it is presented, from the next present on (value:
+xgpu_hdr.h's xgpu_hdr_color_filter_value; 0 none, which costs nothing) */
+void xgpu_backend_color_filter(unsigned int value);
 /* the game's renderer's category of the draws from now on (rasterizer.h's
 _rasterizer_profile_*, -1 none): what the backends' GPU timing sums by
 (HALO_METAL_PASS_TIMES) */
@@ -279,12 +289,32 @@ struct xgpu_backend_rt_texture
 	unsigned int image;
 };
 void xgpu_backend_world_ao_mesh_indexed(unsigned long id, const void *data, unsigned long size);
-/* ... a skinned mesh (the same, its vertices' skinning after it), and the
-frame's poses (xgpu_stream.h's struct xgpu_world_rt_pose) */
+/* ... a skinned mesh (the same, its vertices' skinning and its nodes'
+default inverses after it), and the poses that changed this frame
+(xgpu_stream.h's struct xgpu_world_rt_pose) */
 struct xgpu_world_rt_pose;
 void xgpu_backend_world_rt_skinned_mesh(unsigned long id, const void *data, unsigned long size);
 void xgpu_backend_world_rt_poses(const struct xgpu_world_rt_pose *poses, unsigned long count);
-void xgpu_backend_world_rt_textures(const struct xgpu_backend_rt_texture *textures, unsigned long count);
+struct xgpu_world_rt_material_eval;
+struct xgpu_world_rt_material_frame;
+/* the materials' evaluations, and the frame's animated values (xgpu_stream.h's
+WORLD_AO_MESH _MATERIALS, _MATERIAL_FRAME) */
+void xgpu_backend_world_rt_material_evals(const struct xgpu_world_rt_material_eval *evals, unsigned long count);
+void xgpu_backend_world_rt_material_frame(const struct xgpu_world_rt_material_frame *frames, unsigned long count);
+/* the frame's instances' colours (xgpu_stream.h's WORLD_AO_MESH _INSTANCE_COLOURS: words) */
+void xgpu_backend_world_rt_instance_colours(const unsigned int *words, unsigned long count);
+/* the frame's glows (xgpu_stream.h's WORLD_AO_MESH _GLOWS) */
+struct xgpu_world_rt_glow;
+void xgpu_backend_world_rt_glows(const struct xgpu_world_rt_glow *glows, unsigned long count);
+/* the instances that moved since the last instances or moves sent
+(xgpu_stream.h's WORLD_AO_MESH _INSTANCE_MOVES) */
+struct xgpu_world_ao_instance_move;
+void xgpu_backend_world_rt_instance_moves(const struct xgpu_world_ao_instance_move *moves, unsigned long count);
+/* (palette: the device's palette, which a palettized texture's texels
+index (the game's one, the vector palette of its P8 bump maps:
+rasterizer_xbox.c sets it on every stage); NULL none) */
+void xgpu_backend_world_rt_textures(const struct xgpu_backend_rt_texture *textures, unsigned long count,
+	const void *palette);
 void xgpu_backend_world_ao_instances(const struct xgpu_world_ao_instance *instances, unsigned long count);
 BOOL xgpu_backend_display_hdr(float *headroom);
 BOOL xgpu_backend_display_white(float *nits);
@@ -511,6 +541,16 @@ struct xgpu_draw_uniforms
 	cards (halo_world_ao_cards: their occlusion about their most open
 	direction) */
 	float world_ao[4];
+	/* the engine's one material evaluation (~/dev/rt2-material-pass.md,
+	M1b): [0] the draw's material among the ray-traced scene's plus one
+	(world_rt.c's index; 0 none: halo_world_rt_material_draw), a per-draw
+	value, never the pipeline's key; [1] the backend's (where the frame's
+	animated values start in its hit table); [2] 1 where the draw is the
+	pre-pass's twin too (a model's: M2; 2 the first-person weapon's), 0 the
+	material pass's alone; [4] to
+	[6] the view's axis (the camera's forward, the reflection pass's); the
+	rest spare */
+	float material[8];
 };
 
 /* ---------- the pipeline key's values */
@@ -801,6 +841,11 @@ void xgpu_backend_visibility_begin(void);
 /* test: the front end's number for the test (never 0, one more each test,
 modulo 2^32), which the count is published with */
 void xgpu_backend_visibility_end(unsigned long slot, float area, int views, int samples, unsigned long test);
+/* a visibility test of slot counted by rays instead of drawn (xgpu_stream.h's
+VISIBILITY_RAYS: its count in rays, published with test), where the backend
+has ray queries (xgpu_backend_capabilities' ray_queries) */
+void xgpu_backend_visibility_rays(unsigned long slot, unsigned long test, const float eye[3], const float corner[3],
+	const float across[3], const float down[3], unsigned long width, unsigned long height);
 /* the latest count known for the slot (0: none yet; at most
 XGPU_VISIBILITY_COUNT_MOST), and in test the number of the test it is of
 (0: none yet): the count is of that test or a later one of the slot.
@@ -941,6 +986,9 @@ void xgpu_backend_rt_bounce(const struct xgpu_rt_bounce *bounce);
 lights, xgpu_stream.h's struct xgpu_stream_lt_light each (at most
 XGPU_STREAM_LT_LIGHTS_MAXIMUM), and the game's count of lists sent; copied */
 void xgpu_backend_lt_lights(const void *lights, int count, int window, unsigned int frame);
+/* a window's fog for the light pass's medium (xgpu_stream.h's FOG: its
+plane, atmospheric, planar and colours rows), before the window's draws */
+void xgpu_backend_fog(const float values[5][4]);
 /* the list's inputs (port/linux/game/lt_lights_inputs.h: bytes of them),
 sent before window's list of frame while the frames are recorded, for the
 replay to build the list again; copied */

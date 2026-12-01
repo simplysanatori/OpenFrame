@@ -18,6 +18,7 @@
 // layout as the left half: x, y, z the before and now rgb as halves, w 1.
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_nonuniform_qualifier : require
 
 #include "denoise_common.glsl"
 #include "gradient_pixel.glsl"
@@ -37,6 +38,9 @@ layout(set = 1, binding = 2) uniform sampler2D reshaded;
 layout(set = 1, binding = 3) uniform sampler2D previous_raw;
 // (the light table: this frame's rows, then the frame before's from lights.z; lt/e1.frag's layout)
 layout(set = 1, binding = 4) uniform sampler2D light_table;
+// (the lights' gels: lt/e1.frag's gels, both halves' entries kept)
+#define GELS 8
+layout(set = 4, binding = 4) uniform samplerCube gels[GELS];
 
 layout(location = 0) out uvec4 result;
 
@@ -61,6 +65,16 @@ float cookie(float a, float b)
         ivec2(COOKIE_SIZE - 1));
     return mix(mix(cookie_byte(i0.x, i0.y), cookie_byte(i1.x, i0.y), t.x),
         mix(cookie_byte(i0.x, i1.y), cookie_byte(i1.x, i1.y), t.x), t.y);
+}
+
+// a row's gel toward p: lt/e1.frag's gel_cube
+vec3 gel_cube(vec4 t6, vec3 v, vec3 f, vec3 left, vec3 up)
+{
+    // (none where texel 6 holds a gel's origin instead, w 1: the view's flashlight's row, its cookie's)
+    if (t6.w > 0.5 || t6.z < 0.5)
+        return vec3(1.0);
+    vec3 c = textureLod(gels[nonuniformEXT(int(t6.z) - 1)], vec3(dot(v, f), dot(v, left), dot(v, up)), 0.0).rgb;
+    return pow(max(c, vec3(0.0)), vec3(2.2));
 }
 
 // a row's unshadowed light at p (n its geometric normal, shaded its shaded one): lt/e1.frag's light_sample at the
@@ -89,7 +103,7 @@ vec3 row_light(int row, vec3 p, vec3 n, vec3 shaded)
         float inner = t2.w, outer = t3.w;
         float ramp = outer <= -1.0 ? 1.0 : inner <= outer ? (e > outer ? 1.0 : 0.0) :
             clamp((e - outer) / (inner - outer), 0.0, 1.0);
-        profile = ramp * e / max(d2, 1.0e-4);
+        profile = ramp * e / max(d2, r2);
         if (t5.y >= 0.0 && t5.z > 0.0)
         {
             vec3 v = p - (t6.w > 0.5 ? t6.xyz : t0.xyz);
@@ -106,7 +120,7 @@ vec3 row_light(int row, vec3 p, vec3 n, vec3 shaded)
         profile = e > 0.0 ? e * r2 / (r2 + d2) : 0.0;
     else
         profile = 1.0 / max(d2, r2);
-    return t4.rgb * (profile * max(dot(shaded, l), 0.0) * window);
+    return t4.rgb * gel_cube(t6, p - t0.xyz, t1.xyz, t3.xyz, t2.xyz) * (profile * max(dot(shaded, l), 0.0) * window);
 }
 
 // the objects' own lamps (xgpu_vulkan_lt.c's lt_object_lamp_halves): past the table's two halves, a header row (texel
@@ -171,9 +185,13 @@ void main()
     if ((!deterministic && now.a <= 0.0) || (before.y & 0xFFFFu) == 0u)
         return;
     // (its point, from the previous camera, carried into this frame's pixels)
-    vec3 p = previous_point(q, unpackHalf2x16(before.y).x);
+    // (the weapon's carried with the view: lt/denoise_common.glsl's carried)
+    vec3 was = previous_point(q, unpackHalf2x16(before.y).x, before.y >> 16), p = was;
+    bool weapon = first_person(before.y >> 16);
+    if (weapon)
+        p = carried(was);
     vec2 at;
-    if (!project(p, at))
+    if (!project(p, before.y >> 16, at))
         return;
     ivec2 c = ivec2(floor(at));
     uvec2 here = texelFetch(guide, c, 0).xy;
@@ -190,12 +208,22 @@ void main()
         vec3 n = unfold(normals.zw), shaded = unfold(normals.xy);
         if (dot(shaded, n) < 0.0)
             shaded = n;
-        a = table_light(0, pass.lights.x, p, n, shaded);
-        b = table_light(pass.lights.z, pass.lights.y, p, n, shaded);
+        // (the weapon's surface the same in the view, not the world: the frame before's light where it was, this
+        // frame's where it is now, its normals turned with the view (carried). Both at the carried point, a light
+        // that moves with the view (the flashlight) changed there every frame the view moved, and a still world
+        // light never did)
+        vec3 n_now = n, shaded_now = shaded;
+        if (weapon)
+        {
+            n_now = normalize(carried(was + n) - p);
+            shaded_now = normalize(carried(was + shaded) - p);
+        }
+        a = table_light(0, pass.lights.x, p, n_now, shaded_now);
+        b = table_light(pass.lights.z, pass.lights.y, was, n, shaded);
         // (and the objects' lamps, each frame's)
         vec4 counts = texelFetch(light_table, ivec2(0, LAMP_HALVES_ROW), 0);
-        a += lamps_light(LAMP_HALVES_ROW + 1, int(counts.x), p, n, shaded);
-        b += lamps_light(LAMP_HALVES_ROW + 1 + LAMP_ROWS, int(counts.y), p, n, shaded);
+        a += lamps_light(LAMP_HALVES_ROW + 1, int(counts.x), p, n_now, shaded_now);
+        b += lamps_light(LAMP_HALVES_ROW + 1 + LAMP_ROWS, int(counts.y), was, n, shaded);
     }
     else
     {

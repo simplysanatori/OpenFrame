@@ -231,12 +231,24 @@ struct host_render_replay_platform
 	the next frame's pre-pass; 0 asks nothing. Returns whether one is still
 	asked (2) and whether one is kept (1) */
 	int (*lt_checkpoint)(int what);
+	/* NULL: none. The light pass's denoiser, as the device was made: "rr"
+	(NVIDIA DLSS Ray Reconstruction) or "ours: <why>". Said at the start;
+	the replay refuses to start (exit 6) on another than the recording's:
+	one whose game log beside it says Ray Reconstruction needs "rr" (not
+	the player's picture otherwise). HALO_REPLAY_DENOISER=rr|ours|any asks
+	instead (ours: tools/rt2_bench.py's jobs that measure the sample) */
+	const char *(*denoiser)(void);
 	/* Debug (NULL: none): a light list (xgpu_stream.h's LT_LIGHTS records,
 	count of them, for window, the game's count of lists sent) handed to the
 	backend as though the stream had it: the light-list unit's
 	(HALO_LT_UNIT=<lt_lights_unit.so>: the list built again from the
 	recorded LT_INPUTS by the unit's code, port/linux/game/lt_lights_build.c) */
 	void (*lt_lights_take)(const struct xgpu_stream_lt_light *lights, uint32_t count, int window, uint32_t frame);
+	/* nonzero once the backend can no longer draw what the records ask (an
+	image's or a buffer's memory not had: the device's memory exhausted),
+	its reason into why (why_size bytes): the frames from then on would be
+	wrong pictures, so the replay fails rather than serve them (NULL: never) */
+	int (*failed)(char *why, uint32_t why_size);
 };
 
 int host_render_replay_main(int argc, char *argv[], const struct host_render_replay_platform *platform);

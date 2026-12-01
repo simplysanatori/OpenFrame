@@ -13,7 +13,8 @@ PREPARED = 'port/linux/game/render_prepared.c'
 
 def generated(fault=None):
     device, prepared = read(DEVICE), read(PREPARED)
-    types = '\n'.join((enum_with(device, 'JOURNAL_DRAW = 1'), structure(device, 'journal_object'),
+    types = '#define JOURNAL_STREAM_WORDS %d\n' % constant(device, 'JOURNAL_STREAM_WORDS')
+    types += '\n'.join((enum_with(device, 'JOURNAL_DRAW = 1'), structure(device, 'journal_object'),
                        structure(device, 'draw_inputs'), structure(device, 'journal_state'), structure(device, 'journal_reader')))
     types += '\n#define JOURNAL_STATE_WORDS (sizeof(struct journal_state) / sizeof(uint32_t))\n'
     types += '#define JOURNAL_SEEN_SLOTS %d\n' % constant(device, 'JOURNAL_SEEN_SLOTS')
@@ -149,13 +150,21 @@ def test_draw_inputs_negative(name):
 KEPT_ELSEWHERE = {
     'halo_world_ao_object': "the ray-traced scene's owner: a uniform (world_object), no key",
     'halo_world_ao_cards': "the cards' flag: a uniform (world_object), no key",
-    'halo_shadow_map_scale': "display.shadow_resolution's scale: the shadow maps' size, made as a record plays",
+    'halo_world_rt_material_draw': "the material pass's material and view axis: uniforms (draw_material), no key; "
+                                   "its draws' pipelines are made as they are first drawn, a record's playback "
+                                   "carrying no material draw (preparing them with the map: the design's M7)",
+    'halo_world_rt_pass': "the structure's pass being drawn, named for the material pass: a uniform (draw_material), "
+                          "no key; the backend reads it to leave out passes the compose lights, never to make a "
+                          "pipeline, so a record's playback without it prepares the same pipelines",
+    'halo_shadow_map_scale':"display.shadow_resolution's scale: the shadow maps' size, made as a record plays",
     'halo_screen_ui_offset': "the menus' centring: the viewport, dynamic state",
     'halo_screen_ui_offset_to': "the menus' centring: the viewport, dynamic state",
     'halo_screen_ui_pointer_view': "the pointer's mapping, no draw's",
     'halo_gpu_preparation_loaded': "the preparation's texture budget",
     'halo_screen_commit': "the screen's size and the settings taken up between frames: the record's derivation",
     'd3d8_viewport_depth_range': "the viewport's depth range: dynamic state, and the journal's viewport",
+    'd3d8_visibility_rays': "a visibility test counted by rays: the tests' number (as D3DDevice_EndVisibilityTest "
+                            "counts it), its record traced by the light pass, no draw's",
     'halo_model_bounds': "the model's bounds: the cut-out prepass and the lights' reach, decided as each frame draws; "
                          "a map's preparation draws both (draw_indexed_cutout) and journal_restore lights its models",
     'halo_gpu_prepare': "the preparation's own bookkeeping",
@@ -175,6 +184,8 @@ KEPT_ELSEWHERE = {
     'halo_vr_effect_depth': "the VR mode's", 'halo_vr_hud_group': "the VR mode's", 'halo_vr_hud_anchor': "the VR mode's",
     'd3d8_resource_created': "the resources' table, the journal's objects' numbers",
     'd3d8_resource_freed': "the resources' table",
+    'd3d8_vertex_buffer_made': "the vertex buffers made, a record's streams' identities (journal_stream_keep)",
+    'd3d8_vertex_buffer_freed': "the vertex buffers made, a record's streams' identities (journal_stream_keep)",
     'halo_gpu_journal_record': "the journal's own", 'halo_gpu_journal_texture': "the journal's own",
     'halo_gpu_journal_take': "the journal's own", 'halo_gpu_journal_replay': "the journal's own",
     'halo_gpu_journal_elsewhere': "the journal's own: where a played draw of a structure not loaded reads its vertices",

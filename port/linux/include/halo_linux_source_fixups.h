@@ -46,7 +46,15 @@ struct halo_gpu_journal_bitmaps
 	bytes a read was begun for, 0 if it holds it already (kept for the
 	draws now) or none was begun; NULL: none read ahead */
 	unsigned long (*prefetch)(unsigned long tag_index, unsigned long bitmap_index);
+	/* the material maps a model's part with this bitmap its base map is
+	drawn with now (HALO_GPU_JOURNAL_NORMAL_MAP, _ORM_MAP: the mods' or the
+	MCC import's, mod_materials.c), whatever the record was made with: a
+	record's model draw is played again with them (journal_play), as a
+	walk would draw it now; NULL: none */
+	unsigned long (*material_maps)(unsigned long tag_index);
 };
+#define HALO_GPU_JOURNAL_NORMAL_MAP 1ul
+#define HALO_GPU_JOURNAL_ORM_MAP 2ul
 /* recorded from now on (the preparation begun) */
 void halo_gpu_journal_record(struct halo_gpu_journal_bitmaps const *bitmaps);
 /* (the texture cache's: a bitmap it began loading) */
@@ -293,6 +301,16 @@ float halo_screen_scale(void);
 0: none), which D3DDevice_GetVisibilityTestResult gives as the time stamp
 of the test a slot's count is of (port/linux/src/d3d8_device.c) */
 unsigned long d3d8_visibility_test_number(void);
+/* a visibility test of slot index counted by rays from eye to width x
+height points (corner + across x i + down x j) through the ray-traced
+scene, in place of a test's draws (xgpu_backend_visibility_rays): numbered
+as a test that ends is (d3d8_visibility_test_number); FALSE where it cannot
+be (no renderer, no ray queries) (port/linux/src/d3d8_device.c) */
+int d3d8_visibility_rays(unsigned long index, float const eye[3], float const corner[3], float const across[3],
+	float const down[3], unsigned long width, unsigned long height);
+/* whether the light-transport pass lights the frame (display.ray_traced_
+lighting with ray queries: port/linux/game/lt_lights.c) */
+int lt_lights_pass_on(void);
 /* the viewport's depth range (D3DVIEWPORT8's MinZ and MaxZ), the rest of
 it kept, and the range it had in previous (NULL: not wanted): a range in
 the last step before 1 draws behind everything drawn, still clipped at the
@@ -396,14 +414,31 @@ enum
 {
 	/* the shadow atlas's chain of passes (rasterizer_xbox_shadows.c) */
 	HALO_TIMING_SHADOW_BLUR = 29,
+	/* the sky drawn for the ray-traced lighting's sky light alone, not to
+	the screen (halo_sky_light_only) */
+	HALO_TIMING_SKY_LIGHT = 30,
 };
 void halo_timing_category(int category);
+/* (display.ray_traced_lighting) the sky's draws from now on (on) are for
+the light pass's sky map alone: sent as HALO_TIMING_SKY_LIGHT, which the
+backend draws into the sky's capture and never to the screen
+(render_sky.c, where the view sees no sky; port/linux/src/d3d8_device.c) */
+void halo_sky_light_only(int on);
+/* (display.ray_traced_lighting) the sky render_sky draws for the light
+pass's sky light where the view sees none (lt_lights.c: the level's sky,
+the one its light list's suns are of), NONE where none is (the pass off,
+no sky) */
+short lt_lights_sky_for_light(void);
 void halo_hdr_draw_kind(int kind);
 /* display.rt_reflections (port/linux/src/d3d8_device.c, xgpu.h's
 XGPU_RT_REFLECTION_*): the draws from now on, where their texture 3 is the
 reflection's cube map, trace it: HALO_RT_REFLECTION_STRUCTURE (the level's
 reflection pass), _MODEL (a model's shader), _MIRROR (the level's glass),
-_WATER (the level's water), or _NONE (as drawn). Nothing changes with the setting off */
+_WATER (the level's water), _GLASS (glass with the ray-traced lighting, the
+level's and an object's: its own mirror ray, traced from its surface),
+_REFRACTION (the level's water's refraction pass with the ray-traced
+lighting, rasterizer_xbox_water.c: the screen under it, bent by its
+ripples), or _NONE (as drawn). Nothing changes with the setting off */
 enum
 {
 	HALO_RT_REFLECTION_NONE = 0,
@@ -411,6 +446,8 @@ enum
 	HALO_RT_REFLECTION_MODEL = 2,
 	HALO_RT_REFLECTION_MIRROR = 3,
 	HALO_RT_REFLECTION_WATER = 4,
+	HALO_RT_REFLECTION_GLASS = 5,
+	HALO_RT_REFLECTION_REFRACTION = 6,
 };
 void halo_rt_reflection(int reflection);
 /* the game's small targets sized for the Xbox's 640x480 screen, at the
@@ -471,6 +508,7 @@ int lt_lights_pass_chosen(int lighting, int enhanced);
 #define HALO_HDR_KIND_SELF_ILLUMINATION_STAGES(stages) ((stages) << 8)
 #define HALO_HDR_KIND_EMITTER 128
 #define HALO_HDR_KIND_EMITTER_FIRST_PERSON (1 << 16)
+#define HALO_HDR_KIND_LIT (1 << 17)
 #endif
 /* a run whose frames nobody sees (debug.null_renderer, a dedicated server,
 no display: port/linux/src/d3d8_device.c): main.c draws none, and paces its
@@ -481,6 +519,13 @@ void unseen_frame_wait(void);
 void unseen_frame_wait_receiving(int (*receive)(long milliseconds));
 /* network.client_timeout_seconds, in milliseconds (port/linux/src/port_config.c) */
 unsigned long network_client_timeout_milliseconds(void);
+/* with GOAT H1's menus (display.goat_menus), a held stick's repeats in the
+menus and a held D-pad's on the screens ui_widget.c draws: the first after
+input.menu_repeat_delay (150 to 2000 ms), the rest input.menu_repeat_speed
+a second apart (2 to 30), each kept in its range, and 1; without them 0
+and both 0, the stock repeats being the caller's own
+(port/linux/src/port_config.c) */
+int menu_repeat_milliseconds(unsigned long *first, unsigned long *every);
 /* a co-op level won: the level the host asked for after it (Host Controls),
 at its difficulty, else campaign_next, at the game's (difficulty NONE)
 (port/linux/game/network_host_game.c) */
@@ -571,6 +616,13 @@ percentages (input.left_stick_dead_zone and input.left_stick_outer_dead_zone,
 or the right's): halo_stick_dead_range's and halo_stick_live_range's
 (port/linux/src/xinput_sdl.c) */
 void halo_stick_ranges(long percent, long outer, short *dead_range, short *live_range);
+/* a local player's (0 to 3; -1 config.toml's) stick's dead zone setting as
+the game takes it, in percent (below 0: the game's own): -2, STICK TEST, the
+stick's tested dead zone; and the dead zone the Stick Test suggests for a
+stick's drift at rest, of 32767 (port/linux/src/stick_dead_zone.inc,
+xinput_sdl.c) */
+long halo_stick_dead_zone_percent(int local_player, short stick, long setting);
+long halo_stick_dead_zone_suggestion(long drift);
 /* a port's controller's own stick (0 the left, 1 the right) as last read, as
 XInput has it (up positive): never the keyboard's, the touch controls' or the
 scripted player's, which its reading merges in; none without a controller

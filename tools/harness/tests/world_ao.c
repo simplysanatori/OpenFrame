@@ -114,6 +114,11 @@ int rt_reflections_on(void)
 }
 
 /* (display.ray_traced_lighting: lt_lights.c's, off here) */
+float viewmodel_projection_tangent_scale(void)
+{
+	return 1.0f;
+}
+
 int lt_lights_pass_on(void)
 {
 	return 0;
@@ -155,6 +160,11 @@ int world_proxies_source_baked(long id)
 int world_proxies_source_solid(long id)
 {
 	return id == 400;
+}
+
+long world_proxies_source_rays_object(long id)
+{
+	return id;
 }
 
 /* (no sky in view: an interior's bake, all of its light occluded) */
@@ -538,7 +548,7 @@ static void rays_case(void)
 	world_ao_object_begin(-1);
 	CHECK(object_rays_owner == 0, "the structure's owner: %lu", object_rays_owner);
 	world_ao_first_person(1);
-	CHECK(object_rays_owner == 0, "the first-person weapon's owner: %lu", object_rays_owner);
+	CHECK(object_rays_owner == WORLD_RT_OWNER_FIRST_PERSON, "the first-person weapon's owner: %lu", object_rays_owner);
 	world_ao_first_person(0);
 	world_ao_window_end();
 	/* ("world" again: none) */

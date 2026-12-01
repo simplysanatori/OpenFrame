@@ -144,13 +144,23 @@ second wound against its normals), one on node 1, whose default inverse
 moves it 10 back along x; every other definition none) */
 static int model_on, model_asked;
 
-long world_rt_source_model_mesh(long definition, struct world_rt_source_mesh *mesh, float (*inverses)[3][4])
+/* (every model drawn at one detail) */
+short world_rt_source_detail(long definition, long object_index)
+{
+	(void)definition;
+	(void)object_index;
+	return 0;
+}
+
+long world_rt_source_model_mesh(long definition, short detail, struct world_rt_source_mesh *mesh,
+	float (*inverses)[3][4])
 {
 	static const float positions[9][3] = { { 0, 0, 0 }, { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 }, { 1, 0, 1 }, { 0, 1, 1 },
 		{ 10, 0, 0 }, { 11, 0, 0 }, { 10, 1, 0 } };
 	static const unsigned long corners[3][3] = { { 0, 1, 2 }, { 3, 5, 4 }, { 6, 7, 8 } };
 	int vertex, triangle, node;
 
+	(void)detail;
 	if (!model_on || definition != 7)
 		return 0;
 	model_asked++;
@@ -195,22 +205,13 @@ long world_rt_source_model_mesh(long definition, struct world_rt_source_mesh *me
 	return 3;
 }
 
-/* (no model has additive parts: no object lamps here) */
-long world_rt_source_model_lamps(long definition, struct world_rt_source_mesh *mesh)
+/* (no model has additive parts: no glows here) */
+long world_rt_source_model_glows(long definition, short detail, struct world_rt_source_mesh *mesh)
 {
 	(void)definition;
+	(void)detail;
 	mesh->vertex_count = mesh->triangle_count = mesh->opaque_count = mesh->material_count = mesh->left_out = 0;
 	return 0;
-}
-
-/* (no texture's texels are read here) */
-unsigned long *world_rt_source_texels(struct world_rt_source_map const *map, unsigned long largest,
-	unsigned long *width, unsigned long *height)
-{
-	(void)map;
-	(void)largest;
-	*width = *height = 0;
-	return NULL;
 }
 
 /* (no objects' shading, and no generic shader's stages, here) */
@@ -221,28 +222,20 @@ int world_rt_source_shading(long id, struct world_rt_source_shading *shading)
 	return 0;
 }
 
-/* (no energy-class shaders here: every lamp at its plain emission) */
-int world_rt_source_energy(long shader)
+int world_rt_source_glow(long shader, struct world_rt_source_shading const *shading, struct world_rt_glow *glow,
+	struct world_rt_source_map maps[4])
 {
 	(void)shader;
-	return 0;
-}
-
-int world_rt_source_glow_maps(long shader, struct world_rt_source_map maps[4], float transforms[4][4])
-{
-	(void)shader;
-	(void)maps;
-	(void)transforms;
-	return 0;
-}
-
-void world_rt_source_glow(long shader, unsigned long const texels[4], struct world_rt_source_shading const *shading,
-	float rgb[3])
-{
-	(void)shader;
-	(void)texels;
 	(void)shading;
-	rgb[0] = rgb[1] = rgb[2] = 0.0f;
+	(void)glow;
+	(void)maps;
+	return 0;
+}
+
+void halo_world_rt_glows(struct world_rt_glow const *glows, unsigned long count)
+{
+	(void)glows;
+	(void)count;
 }
 
 /* (bitmap 200 loaded, 201 once bump_loaded) */
@@ -255,9 +248,21 @@ void const *world_rt_source_texture(struct world_rt_source_map const *map)
 		NULL;
 }
 
+/* (a light's gel's cube map: none loaded here) */
+void const *world_rt_source_cube_texture(struct world_rt_source_map const *map)
+{
+	(void)map;
+	return NULL;
+}
+
 unsigned long world_rt_source_image(unsigned int image)
 {
 	return image;
+}
+
+unsigned long world_rt_source_texture_evictions(void)
+{
+	return 0;
 }
 
 short world_rt_source_definition(long definition, float sphere[4], int *item)
@@ -321,6 +326,37 @@ char const *world_rt_source_name(long definition)
 	return "a definition";
 }
 
+int world_rt_source_shader_type(long shader)
+{
+	(void)shader;
+	return -1;
+}
+
+/* (no model materials: no instance colours) */
+long world_rt_source_definition_shaders(long definition, long *shaders, long maximum)
+{
+	(void)definition;
+	(void)shaders;
+	(void)maximum;
+	return 0;
+}
+
+int world_rt_source_model_colours(long id, long shader, double game_time, unsigned int *si, unsigned int *cc)
+{
+	(void)id;
+	(void)shader;
+	(void)game_time;
+	*si = 0;
+	*cc = 0x00FFFFFFu;
+	return 0;
+}
+
+void halo_world_rt_instance_colours(unsigned int const *words, unsigned long count)
+{
+	(void)words;
+	(void)count;
+}
+
 long world_proxies_source_instances(struct world_proxies_source_instance *instances, long maximum)
 {
 	static const long ids[4] = { 0x10003, 0x20005, 0x30006, 0x40008 }, definitions[4] = { 7, 9, 7, 11 };
@@ -358,6 +394,9 @@ int dynamic_lights_fixture_lit(long id)
 	return 0;
 }
 
+/* (9's box moved along x by so much) */
+static float nine_moved;
+
 short world_proxies_source_nodes(long id, struct world_proxies_frame *frames, short maximum)
 {
 	short node, count = id == 0x20005 || id == 0x50010 ? 1 : 2;
@@ -369,7 +408,7 @@ short world_proxies_source_nodes(long id, struct world_proxies_frame *frames, sh
 
 		memset(&frames[node], 0, sizeof(frames[node]));
 		frames[node].axes[0][0] = frames[node].axes[1][1] = frames[node].axes[2][2] = scale;
-		frames[node].position[0] = id == 0x20005 ? 0.0f : 10.0f * (float)(node + 1);
+		frames[node].position[0] = id == 0x20005 ? nine_moved : 10.0f * (float)(node + 1);
 		frames[node].position[1] = id == 0x20005 ? 5.0f : 0.0f;
 	}
 	return count;
@@ -394,7 +433,7 @@ static int textures_sendings;
 static unsigned long released[16];
 static int released_count;
 static struct world_ao_instance instances[16];
-static unsigned long instance_count, instance_handings;
+static unsigned long instance_count, instance_handings, move_handings;
 
 void halo_world_ao_mesh(unsigned long id, unsigned long count, float const *triangles)
 {
@@ -444,16 +483,22 @@ void halo_world_rt_mesh(unsigned long id, void const *data, unsigned long size)
 static int skinned_count;
 static unsigned long skinned_id, skinned_size;
 static struct world_rt_pose poses_sent[4];
-static unsigned long poses_count;
+static unsigned long poses_count, pose_handings;
 
 void halo_world_rt_skinned_mesh(unsigned long id, void const *data, unsigned long size)
 {
 	struct world_rt_mesh_header const *header = data;
+	unsigned int node_count;
 
 	skinned_count++;
 	skinned_id = id;
 	skinned_size = size;
 	CHECK(header->vertex_count == 9 && header->triangle_count == 3, "the skinned mesh's counts");
+	/* (its nodes' count and default inverses last: 2, node 1's at -5) */
+	CHECK(size > 4 + 2 * 48, "its size %lu", size);
+	memcpy(&node_count, (unsigned char const *)data + size - 4 - 2 * 48, 4);
+	CHECK(node_count == 2 && ((float const *)((unsigned char const *)data + size - 48))[3] == -5.0f,
+		"its nodes' inverses: %u", node_count);
 	meshes[mesh_count].id = id;
 	meshes[mesh_count].count = header->triangle_count;
 	mesh_count++;
@@ -464,6 +509,7 @@ void halo_world_rt_poses(struct world_rt_pose const *poses, unsigned long count)
 	CHECK(count <= 4, "%lu poses", count);
 	memcpy(poses_sent, poses, count * sizeof(*poses));
 	poses_count = count;
+	pose_handings++;
 }
 
 short world_rt_source_first_person(int which, long *model, long *unit, struct world_proxies_frame *frames, short maximum)
@@ -484,12 +530,115 @@ void world_rt_source_first_person_forget(void)
 {
 }
 
+/* (the stream as the renderer has it, in its order: each texture's slot
+and each material's evaluation once sent) */
+static unsigned char slot_sent[WORLD_RT_TEXTURES], eval_sent[WORLD_RT_MATERIALS];
+static int evals_sent;
+
 void halo_world_rt_textures(struct world_rt_texture const *textures, unsigned long count)
 {
+	unsigned long index;
+
 	CHECK(count && count <= 8, "%lu textures", count);
 	memcpy(textures_sent, textures, count * sizeof(*textures));
 	textures_count = count;
 	textures_sendings++;
+	for (index = 0; index < count; index++)
+		if (textures[index].slot < WORLD_RT_TEXTURES)
+			slot_sent[textures[index].slot] = 1;
+}
+
+/* (the engine's material evaluation, ~/dev/rt2-material-pass.md: with
+eval_on, every shader's, its base map bitmap 200 and its second map its
+own, 1000 plus the shader; without, no shader of these meshes' has one,
+nothing sent) */
+static int eval_on;
+
+int world_rt_source_material_eval(long shader, short permutation, int as_model, struct world_rt_source_eval *eval)
+{
+	int map;
+
+	(void)permutation;
+	(void)as_model;
+	memset(eval, 0, sizeof(*eval));
+	if (!eval_on)
+		return 0;
+	eval->record.class_bits = 1;
+	for (map = 0; map < WORLD_RT_EVAL_MAPS; map++)
+		eval->maps[map].bitmap = -1;
+	eval->maps[0].bitmap = 200;
+	eval->maps[1].bitmap = 1000 + shader;
+	return 1;
+}
+
+int world_rt_source_material_frame(long shader, double game_time, struct world_rt_material_frame *frame)
+{
+	(void)shader;
+	(void)game_time;
+	(void)frame;
+	return 0;
+}
+
+double world_rt_source_game_time(void)
+{
+	return 0.0;
+}
+
+/* (with eval_on, shader n's definition at shader_tags[n]) */
+static char shader_tags[256];
+
+void const *world_rt_source_shader_address(long shader)
+{
+	return eval_on && shader >= 0 && shader < 256 ? (void const *)&shader_tags[shader] : NULL;
+}
+
+long world_rt_source_shader_index(void const *address)
+{
+	char const *tag = address;
+
+	return eval_on && tag >= shader_tags && tag < shader_tags + 256 ? (long)(tag - shader_tags) : -1;
+}
+
+void world_rt_source_material_of_shader(long shader, struct world_rt_source_material *material)
+{
+	int map;
+
+	memset(material, 0, sizeof(*material));
+	for (map = 0; map < WORLD_RT_MAPS; map++)
+		material->maps[map].bitmap = -1;
+	material->shader = shader;
+}
+
+/* (each evaluation's textures' slots in the stream before it) */
+void halo_world_rt_material_evals(struct world_rt_material_eval const *evals, unsigned long count)
+{
+	unsigned long index;
+	int map;
+
+	for (index = 0; index < count; index++)
+	{
+		CHECK(evals[index].index < WORLD_RT_MATERIALS, "an evaluation's index %u", evals[index].index);
+		for (map = 0; map < WORLD_RT_EVAL_MAPS; map++)
+			CHECK(!evals[index].slots[map] || (evals[index].slots[map] < WORLD_RT_TEXTURES &&
+				slot_sent[evals[index].slots[map]]), "material %u's map %d (slot %u) sent after its evaluation",
+				evals[index].index, map, evals[index].slots[map]);
+		eval_sent[evals[index].index] = 1;
+		evals_sent++;
+	}
+}
+
+/* a draw naming material (world_rt_material_of's, plus one; 0 none): the
+renderer has its evaluation by then */
+static void drawn_with(unsigned long material)
+{
+	CHECK(material && material <= WORLD_RT_MATERIALS && eval_sent[material - 1],
+		"a draw names material %lu before its evaluation is sent", material);
+}
+
+void halo_world_rt_material_frame(struct world_rt_material_frame const *frames, unsigned long count)
+{
+	(void)frames;
+	(void)count;
 }
 
 void halo_world_ao_mesh_release(unsigned long id)
@@ -504,6 +653,19 @@ void halo_world_ao_instances(struct world_ao_instance const *given, unsigned lon
 	memcpy(instances, given, count * sizeof(*given));
 	instance_count = count;
 	instance_handings++;
+}
+
+void halo_world_rt_instance_moves(struct world_ao_instance_move const *moves, unsigned long count)
+{
+	unsigned long index;
+
+	CHECK(count && count <= instance_count, "%lu moves", count);
+	for (index = 0; index < count; index++)
+	{
+		CHECK(moves[index].index < instance_count, "a move's index %u", moves[index].index);
+		memcpy(instances[moves[index].index].transform, moves[index].transform, sizeof(moves[index].transform));
+	}
+	move_handings++;
 }
 
 #include "under_test.inc"
@@ -629,13 +791,23 @@ static void frame_case(void)
 		nine->transform[1][3] == 5.0f && nine->transform[2][3] == 1.0f, "9's box");
 	for (index = 0; index < instance_count; index++)
 		CHECK(instances[index].owner != 7 && instances[index].owner != 9, "the baked scenery's or 11's");
-	/* the same frame again: nothing more; the next, the same meshes */
+	/* the same frame again: nothing more; the next, the same meshes, and
+	nothing handed where nothing moved */
+	nine_moved = 3.0f;
 	world_rt_frame(1);
-	CHECK(instance_handings == 1, "handed twice in a frame");
+	CHECK(instance_handings == 1 && move_handings == 0, "handed twice in a frame");
+	nine_moved = 0.0f;
 	world_rt_frame(2);
-	CHECK(instance_handings == 2 && instance_count == 4 && mesh_count == 3, "the next frame: %lu %d", instance_count,
-		mesh_count);
+	CHECK(instance_handings == 1 && move_handings == 0 && instance_count == 4 && mesh_count == 3,
+		"the next frame: %lu %lu %d", instance_handings, move_handings, mesh_count);
 	CHECK(structure_asked == 2 && definitions_asked == 3, "asked again: %d %d", structure_asked, definitions_asked);
+	/* 9 moved: its move alone, the list kept */
+	nine_moved = 3.0f;
+	world_rt_frame(20);
+	nine = instance_of(6, WORLD_RT_OBJECT);
+	CHECK(instance_handings == 1 && move_handings == 1 && nine && nine->transform[0][3] == 3.0f, "9's move: %lu %lu",
+		instance_handings, move_handings);
+	nine_moved = 0.0f;
 	/* another BSP: its structure's mesh */
 	bsp_index = 1;
 	world_rt_frame(3);
@@ -783,17 +955,17 @@ static void skin_case(void)
 		if (instances[index].owner == 4 && instances[index].kind == WORLD_RT_OBJECT)
 			seven = &instances[index];
 	}
-	CHECK(seven && seven->mesh == 2 && seven->pad == 1 && seven->transform[0][3] == 10.0f, "7's instance: %u %u",
+	CHECK(seven && seven->mesh == 2 && seven->pad == 0x10003 && seven->transform[0][3] == 10.0f, "7's instance: %u %u",
 		seven ? seven->mesh : 0, seven ? seven->pad : 0);
-	/* its pose: each node's frame after its default inverse, into the first
-	node's space (node 1 at 20 after -5, from node 0 at 10: 5) */
+	/* its pose: its nodes' frames as drawn, its key the object's (node 0
+	at 10, node 1 at 20; the renderer composes them with the inverses) */
 	CHECK(poses_sent[0].mesh == 2 && poses_sent[0].owner == 4 && poses_sent[0].node_count == 2 &&
-		poses_sent[0].transforms[0][0][3] == 0.0f && poses_sent[0].transforms[1][0][3] == 5.0f &&
-		poses_sent[0].transforms[1][0][0] == 1.0f, "its pose: %g %g", poses_sent[0].transforms[0][0][3],
-		poses_sent[0].transforms[1][0][3]);
-	/* the next frame: posed again, nothing made again */
+		poses_sent[0].key == 0x10003 && poses_sent[0].transforms[0][0][3] == 10.0f &&
+		poses_sent[0].transforms[1][0][3] == 20.0f && poses_sent[0].transforms[1][0][0] == 1.0f, "its pose: %g %g",
+		poses_sent[0].transforms[0][0][3], poses_sent[0].transforms[1][0][3]);
+	/* the next frame: still, so neither posed nor made again */
 	world_rt_frame(2);
-	CHECK(skinned_count == 1 && poses_count == 2, "the next frame: %d %lu", skinned_count, poses_count);
+	CHECK(skinned_count == 1 && pose_handings == 1, "the next frame: %d %lu", skinned_count, pose_handings);
 	{
 		float a[3][4] = { { 0, -2, 0, 1 }, { 2, 0, 0, 2 }, { 0, 0, 2, 3 } }, inverse[3][4], back[3][4];
 		int row, column;
@@ -834,6 +1006,40 @@ static void permutation_case(void)
 	CHECK(instance_count == 2 && instances[1].mesh == meshes[1].id, "back up: %u", instances[1].mesh);
 }
 
+/* the material pass's records before the draws naming them, from the
+stream's first frame: a material the scene's meshes made is sent with its
+frame, before its draws; one a draw makes (a shader none of the meshes
+has, first drawn in the middle of a frame) is sent before that draw, its
+textures' slots before it, never with the next frame's */
+static void order_case(void)
+{
+	unsigned long material;
+
+	render_on = eval_on = 1;
+	/* (the first frame: the collision mesh alone, no material yet, so no
+	draw is named) */
+	world_rt_frame(1);
+	CHECK(!world_rt_material_pass_on() && world_rt_material_of(&shader_tags[100], 0) == 0 && evals_sent == 0,
+		"the first frame: %d evaluations", evals_sent);
+	/* (the next: the render mesh's two, sent with the frame, before its draws) */
+	world_rt_frame(2);
+	CHECK(world_rt_material_pass_on() && evals_sent == 2, "the render mesh's evaluations: %d", evals_sent);
+	material = world_rt_material_of(&shader_tags[100], 0);
+	CHECK(material == 1, "shader 100's material: %lu", material);
+	drawn_with(material);
+	/* (a shader none of the meshes has, drawn now: made, and sent before
+	the draw) */
+	material = world_rt_material_of(&shader_tags[150], 0);
+	CHECK(material == 3, "shader 150's material: %lu", material);
+	drawn_with(material);
+	drawn_with(world_rt_material_of_model(&shader_tags[150], 0));
+	CHECK(evals_sent == 4, "the draws' evaluations: %d", evals_sent);
+	/* (none sent again) */
+	world_rt_frame(3);
+	drawn_with(world_rt_material_of(&shader_tags[150], 0));
+	CHECK(evals_sent == 4, "sent again: %d", evals_sent);
+}
+
 int main(int argc, char **argv)
 {
 	const char *name = argc > 1 ? argv[1] : "";
@@ -850,6 +1056,8 @@ int main(int argc, char **argv)
 		skin_case();
 	else if (!strcmp(name, "permutation"))
 		permutation_case();
+	else if (!strcmp(name, "order"))
+		order_case();
 	else
 		return 2;
 	return 0;

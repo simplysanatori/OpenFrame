@@ -46,8 +46,9 @@ host of 24 would not write and a guest of 24 has no room for. 26:
 CONTACT_SHADOWS (display.contact_shadows), which a host of 25 would refuse
 as a record it does not know. 27: GPUS (display.gpu's devices, Settings'
 GRAPHICS CARD), which a host of 26 would refuse so. 28: LT_LIGHTS (the
-light-transport pass's light list), which a host of 27 would refuse so */
-#define XGPU_STREAM_VERSION 28
+light-transport pass's light list), which a host of 27 would refuse so. 29:
+COLOR_FILTER, which a host of 28 would not know */
+#define XGPU_STREAM_VERSION 29
 #define XGPU_STREAM_LOADING_ART_BYTES (640u * 480u * 4u)
 /* and the picture at its own size after it, where there is one (loading_art.h's LOADING_ART_SOURCE_BYTES) */
 #define XGPU_STREAM_LOADING_ART_SOURCE_BYTES (1600u * 1200u * 4u)
@@ -375,6 +376,17 @@ enum
 	sent while the frames are recorded, for the replay's light-list unit
 	(xgpu_backend_lt_inputs); the backend takes no notice of it */
 	XGPU_STREAM_LT_INPUTS,
+	/* display.color_filter: the color-blind correction over the
+	frame as it is presented (value: xgpu_hdr.h's xgpu_hdr_color_filter_value,
+	0 none) */
+	XGPU_STREAM_COLOR_FILTER,
+	/* the light-transport pass's fog: a window's fog as its draws have it,
+	before them (xgpu_backend_fog) */
+	XGPU_STREAM_FOG,
+	/* a visibility test counted by rays, with the ray-traced lighting on
+	(xgpu_backend_visibility_rays) in place of BEGIN, the test's draws and
+	END */
+	XGPU_STREAM_VISIBILITY_RAYS,
 	XGPU_STREAM_RECORD_TYPES,
 };
 
@@ -396,7 +408,7 @@ struct xgpu_stream_frame_end
 };
 
 /* a record of one value: ANTI_ALIASING_PREPARE (smaa), TARGET_DELETE,
-TARGET_RESOLVE, PRESENT (the back buffer's target), PICTURE_POSITION, GAMMA, SHARP_UPSCALE, HDR_SDR_CURVE, HDR_PEAK_NITS, HDR_GAMUT, PASS_TIMES, VR_PASS, VR_TIMING
+TARGET_RESOLVE, PRESENT (the back buffer's target), PICTURE_POSITION, GAMMA, COLOR_FILTER, SHARP_UPSCALE, HDR_SDR_CURVE, HDR_PEAK_NITS, HDR_GAMUT, PASS_TIMES, VR_PASS, VR_TIMING
 (mark), PIPELINE (the id, XGPU_STREAM_PIPELINE_DEFINE's), VR_SKY (sky) */
 struct xgpu_stream_value
 {
@@ -524,7 +536,12 @@ struct xgpu_stream_capabilities
 	/* the ray-traced scene's render geometry's budget for this GPU, in 8 MB
 	(xgpu_backend_capabilities' rt_budget; a pad byte before, 0 from an
 	older host: the game's default then) */
-	uint8_t rt_budget, pad;
+	uint8_t rt_budget;
+	/* the ray-traced lighting reconstructed by NVIDIA DLSS Ray
+	Reconstruction (xgpu_backend_capabilities' ray_reconstruction: the
+	game's jitter then the one its guide asks; the pad byte it was, 0 from
+	an older host) */
+	uint8_t ray_reconstruction;
 	/* the GPU, its API and driver, in a few words (a report's:
 	port/linux/src/report.c), NUL terminated */
 	char device[96];
@@ -1299,7 +1316,25 @@ struct xgpu_stream_draw_uniforms
 	float screen_offset;
 	float texture_lod_bias[4];
 	float world_ao[4];
+	/* (the material pass's, d3d8_device.c's halo_world_rt_material_draw:
+	the draw's material plus one, the structure's pass being drawn
+	(XGPU_WORLD_RT_PASS_*), the draw's kind, unused, the view's axis) */
+	float material[8];
 };
+/* (the structure's passes, material[1], named while the material pass is
+on: rasterizer_xbox_environment.c's environment_pass) */
+#define XGPU_WORLD_RT_PASS_NONE 0u
+#define XGPU_WORLD_RT_PASS_LIGHTMAP 1u
+#define XGPU_WORLD_RT_PASS_DIFFUSE_TEXTURE 2u
+#define XGPU_WORLD_RT_PASS_DIFFUSE_LIGHT 3u
+#define XGPU_WORLD_RT_PASS_SPECULAR_LIGHT 4u
+#define XGPU_WORLD_RT_PASS_SPECULAR_LIGHTMAP 5u
+#define XGPU_WORLD_RT_PASS_REFLECTION_MASK 6u
+#define XGPU_WORLD_RT_PASS_REFLECTION 7u
+/* (an eval record's model class: an environment shader drawn on a model,
+rasterizer_xbox_models.c's one pass, the reflection's mask its base and
+detail maps' alphas, its cutout the bump map's alpha in stage 2) */
+#define XGPU_WORLD_RT_EVAL_BIT_ENVIRONMENT_ON_MODEL (1u << 14)
 
 /* xgpu_backend_draw_state: what changed since the last follows, the
 dynamic state (XGPU_STREAM_DRAW_DYNAMIC), then the uniforms' pieces that
@@ -1424,6 +1459,23 @@ struct xgpu_stream_draw_immediate
 };
 
 /* ---------- visibility tests */
+
+/* VISIBILITY_RAYS: a visibility test of slot counted by rays from eye, one
+to each of width x height points corner + across x i + down x j (i, j from
+0; world units: a pixel of the test's rectangle at the depth it is drawn
+at, on the view's plane there), each counted where nothing of the
+ray-traced scene stops it before its point (the lens flares': the raster
+test's pixels, each its ray from the eye, rasterizer_xbox_widgets.c); the
+count, in rays, published with test as END's is */
+#define XGPU_STREAM_VISIBILITY_RAYS_MOST (1u << 20)
+struct xgpu_stream_visibility_rays
+{
+	uint32_t header;
+	uint32_t slot;
+	uint32_t test;
+	uint32_t width, height;
+	float eye[3], corner[3], across[3], down[3];
+};
 
 struct xgpu_stream_visibility_end
 {
@@ -1595,9 +1647,12 @@ enum
 	XGPU_LT_LIGHT_NO_SPECULAR = 1 << 12,
 	XGPU_LT_LIGHT_NOT_OWN_OBJECT = 1 << 13,
 	XGPU_LT_LIGHT_UNSTABLE_ID = 1 << 14,
-	/* a sky light of a level lit live (lt_lights.c's lt_lights_real_sky:
-	the lightmap dropped, the sky's lights the whole light), and the sky's
-	ambient dome (a directional record of the whole sphere, forward up) */
+	/* a record of a level lit live (lt_lights.c's lt_lights_real_sky:
+	the lightmap dropped, the pass's lights the whole light; every record
+	but the level's light sources' triangles carries it, so a level with no
+	sky lights is known live too; on a sky light: its tool-unit power), and
+	the sky's ambient dome (a directional record of the whole sphere,
+	forward up) */
 	XGPU_LT_LIGHT_REAL_SKY = 1 << 15,
 	XGPU_LT_LIGHT_SKY_DOME = 1 << 16,
 	XGPU_LT_LIGHT_EMITTER_SOLVED = 1 << 17,
@@ -1612,6 +1667,11 @@ enum
 	XGPU_LT_LIGHT_SOURCE_EMITTER = 8,
 	XGPU_LT_LIGHT_SOURCE_FIXTURE = 9,
 };
+/* a record's gel_slot from here on: its gel's cube map, the ray-traced
+scene's texture slot gel_slot - XGPU_LT_GEL_TEXTURE (xgpu_world_rt_texture's),
+which the light pass projects as the game's gel pass does (below it: the
+flashlight table's slot) */
+#define XGPU_LT_GEL_TEXTURE 0x10000
 /* (each member as lt_lights.h describes it) */
 struct xgpu_stream_lt_light
 {
@@ -1633,6 +1693,24 @@ struct xgpu_stream_lt_lights
 	uint32_t count, lights;
 	int32_t window;
 	uint32_t frame;
+};
+
+/* FOG: a window's fog as the game made it for the window's draws
+(rasterizer_xbox.c's _rasterizer_window_fog, its adjustments made), sent
+with the ray-traced lighting on before the window's draws, for the light
+pass's medium (port/linux/vulkan/lt/fog.glsl): the planar fog's plane (n,
+d: n . x = d on it); the atmospheric fog's start and opaque distance, its
+maximum density (clamped to [0, 1], 0 none) and the planar fog's maximum
+depth; the planar fog's maximum distance and maximum density (clamped, 0
+none); the atmospheric and planar fogs' colours (the tags', 0 to 1) */
+struct xgpu_stream_fog
+{
+	uint32_t header;
+	uint32_t pad[3];
+	float plane[4];
+	float atmospheric[4];
+	float planar[4];
+	float colours[2][4];
 };
 
 /* LT_INPUTS: bytes of the inputs (lt_lights_inputs.h's struct lt_inputs,
@@ -1864,10 +1942,13 @@ an indexed one's data in its model's default pose with each vertex's
 skinning after it (count vertex_count of two words: its nodes, the first
 in the low byte, the second in the next, each below
 XGPU_WORLD_RT_POSE_NODES; its first node's weight, a float of 0 to 1),
+then its nodes' count (a word, 1 to XGPU_WORLD_RT_POSE_NODES) and each
+node's default inverse (row-major 3x4: the model's space into the node's),
 which has no structure of its own: each object of it traces its own,
-skinned by its pose and refit; or (_POSES, id 0) the frame's poses (struct
-xgpu_world_rt_pose, count of them), which its instances name (their pad:
-a pose's index plus one). */
+skinned by its pose and refit; or (_POSES, id 0) the poses that changed
+this frame (struct xgpu_world_rt_pose, count of them: an object's sent
+again only as its nodes move), each kept by its key until an instances
+record no longer names it; its instances name it (their pad: its key). */
 #define XGPU_STREAM_WORLD_AO_MESHES 4096u
 #define XGPU_STREAM_WORLD_AO_MESH_TRIANGLES (1u << 20)
 #define XGPU_WORLD_AO_MESH_TRIANGLES 0u
@@ -1876,6 +1957,39 @@ a pose's index plus one). */
 #define XGPU_WORLD_AO_MESH_TEXTURES 3u
 #define XGPU_WORLD_AO_MESH_SKINNED 4u
 #define XGPU_WORLD_AO_MESH_POSES 5u
+/* (_MATERIALS, id 0) the materials' evaluations (struct
+xgpu_world_rt_material_eval, count of them), each sent once a map as its
+material is made; (_MATERIAL_FRAME, id 0) the frame's animated values of
+those that animate (struct xgpu_world_rt_material_frame, count of them):
+~/dev/rt2-material-pass.md, the engine's one material evaluation */
+#define XGPU_WORLD_AO_MESH_MATERIALS 6u
+#define XGPU_WORLD_AO_MESH_MATERIAL_FRAME 7u
+/* (_INSTANCE_COLOURS, id 0) the frame's instances' colours, uint32_t
+words (count of them), sent before the frame's instances: a pair per
+instance in WORLD_AO_INSTANCES' order (its entries' first word, counted
+from the first entry, and their count), then the entries, three words each:
+a material's index (struct xgpu_world_rt_material's), the self-illumination
+colour and the change colour a model's draw of its shader takes for that
+instance's object this frame (D3DCOLOR, rasterizer_xbox_models.c's stage 1
+and 2 c0), at most XGPU_WORLD_RT_INSTANCE_COLOUR_ENTRIES (four for each
+of the most instances: the hit table's room). The hit table's
+XGPU_SPIRV_RT_HIT_INSTANCES block holds them by the built instance's id, so a
+ray's model hit evaluates its material with its own object's colours */
+#define XGPU_WORLD_AO_MESH_INSTANCE_COLOURS 8u
+/* (_INSTANCE_MOVES, id 0) the instances that moved since the last
+WORLD_AO_INSTANCES or moves (struct xgpu_world_ao_instance_move, count of
+them, at most XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM): each its index in
+that list and its new transform, the list otherwise as it was (the game
+sends the whole list only when it changes otherwise, and nothing on a frame
+where nothing moved: the scene is built again only then) */
+#define XGPU_WORLD_AO_MESH_INSTANCE_MOVES 9u
+#define XGPU_WORLD_RT_INSTANCE_COLOUR_ENTRIES (4096u * 4u)
+/* (_GLOWS, id 0) the frame's glows (struct xgpu_world_rt_glow, count of
+them, at most XGPU_WORLD_RT_GLOWS, by their instances' order): each GLOW
+instance's additive material's draw as its object's draw sets it now, the
+light tree's evaluation of that glow's emission (lt/light_tree.glsl's
+tree_glow), sent as they change; a GLOW instance with none lights nothing */
+#define XGPU_WORLD_AO_MESH_GLOWS 10u
 
 /* An indexed mesh's data (docs/rt-plan/1-geometry.md, "Per-hit data"):
 this header, then its vertices' positions (vertex_count of three floats,
@@ -1887,7 +2001,10 @@ XGPU_WORLD_RT_MATERIALS; padded to four bytes) and the materials it is the
 first to name (material_count of struct xgpu_world_rt_material). Its first
 opaque_count triangles are opaque (the structure's geometry 0, which stops
 a ray at once); the rest alpha-tested (geometry 1: a ray's candidate
-there is taken only where the material's alpha map passes its cutoff) */
+there is taken only where the material's alpha map passes its cutoff), or
+transparent (the structure's water, glass and the like, after them in
+geometry 1: XGPU_WORLD_RT_MATERIAL_TRANSPARENT, never taken, the light
+through it tinted by its transmission) */
 #define XGPU_WORLD_RT_VERTICES (1u << 20)
 #define XGPU_WORLD_RT_MATERIALS 4096u
 #define XGPU_WORLD_RT_TEXTURES 512u
@@ -1919,6 +2036,17 @@ tracing) read the rest */
 #define XGPU_WORLD_RT_MATERIAL_ALPHA_TESTED 1u
 #define XGPU_WORLD_RT_MATERIAL_TWO_SIDED 2u
 #define XGPU_WORLD_RT_MATERIAL_TRANSPARENT 4u
+/* (a transparent material's transmission, in its self-illumination's word,
+which it has none of: how much light it lets through, its framebuffer
+blend's factor on what is behind it as the game draws it (world_rt_game.c's
+material_transmission), of its alpha map's texel (the alpha map's slot at
+its scale; slot 0, none: white), gamma as drawn: RGB a colour in bytes of
+1/XGPU_WORLD_RT_TRANSMISSION_SCALE (R low: 0 to 2) times the texel's colour
+(_COLOUR), or 1 less the texel's alpha (_ALPHA), its mode in the top byte) */
+#define XGPU_WORLD_RT_TRANSMISSION_COLOUR 1u
+#define XGPU_WORLD_RT_TRANSMISSION_ALPHA 2u
+#define XGPU_WORLD_RT_TRANSMISSION_MODE_SHIFT 24
+#define XGPU_WORLD_RT_TRANSMISSION_SCALE 127.0f
 /* (the light transport's reflections, lt/indirect.glsl: how much a
 surface reflects, from its shader, in the flags' high bits: its specular
 mask the bump map's alpha (an environment's "bump map is specular mask"), or
@@ -1949,6 +2077,112 @@ struct xgpu_world_rt_material
 	uint32_t multipurpose_map, bump_map, normal_map, orm_map, lightmap;
 	uint32_t self_illumination;
 };
+/* A material's evaluation (~/dev/rt2-material-pass.md section 1; 128
+bytes, 32 words, read so by lt/material.glsl at XGPU_SPIRV_RT_HIT_EVALS +
+index * 32): what the engine's one material evaluation reads of its shader
+tag, so that it computes what the original passes combine, exactly. index:
+the material's (struct xgpu_world_rt_material's). class: its shader's type
+(XGPU_WORLD_RT_EVAL_CLASS_*, low 4 bits) and its switches (_BIT_*,
+_SHIFT_*). slots: its maps' texture slots (XGPU_WORLD_RT_EVAL_MAP_*; a map
+the shader leaves out is the slot of the game's own default texture for
+it, rasterizer_set_texture's, so the default is evaluated as drawn). The
+scales are the passes' (the detail maps' with the rescale flag's base
+size over their own already in). The colours are D3DCOLOR words (A R G B
+from the top), quantized as the game uploads them (real_rgb_color_to_
+pixel32, real_a_rgb_color_to_pixel32): the combiners read those 8-bit
+values, so the evaluation does. Environment (class 1):
+- detail_scale: primary (u, v), secondary (u, v), micro (u, v);
+- bump_scale: the runtime bump map scale (u, v); illumination_scale the
+  self-illumination map's;
+- material_color (its final combiner constant); plasma_on, plasma_off;
+- reflection_perpendicular/_parallel: the reflection pass's constants
+  (brightness in alpha, the specular colour in rgb);
+- specular_brightness, lightmap_brightness_scale (floats);
+- specular_perpendicular/_parallel: the specular colours alone.
+Every class (words 28-31): intensity, the shader's emitted radiance as the
+lightmap tool baked it, linear, in the one unit (its radiosity power x its
+colour of emitted light linearized keeping the tool's luminance x
+LT_TOOL_K: lt_emitters.c's rule, lt_light_colour.h), and radiosity_power,
+the tag's power itself (0: the shader casts no light). An emitter's
+radiance is its evaluated emission's pattern at this intensity
+(~/dev/rt2-material-pass.md, R4). */
+#define XGPU_WORLD_RT_EVAL_CLASS_NONE 0u
+#define XGPU_WORLD_RT_EVAL_CLASS_ENVIRONMENT 1u
+/* (shader_model, M2: the detail function at SHIFT_DETAIL_FUNCTION, its mask
+(0 to 8) at SHIFT_DETAIL_MASK, BIT_DETAIL_AFTER_REFLECTION and
+BIT_TRUE_ATMOSPHERIC_FOG; a draw's maps and the object's colours the
+draw's own. For a ray's hit, which has no draw: slots 0-2 the base, detail
+and multipurpose maps as the draw binds them; detail_scale the base map's
+u, v scales then the detail map's (its v scale in); bump_scale the
+reflection's falloff and cutoff distances; specular_brightness and
+lightmap_brightness_scale its perpendicular and parallel brightnesses (the
+tag's floats), reflection_perpendicular/_parallel their tints (rgb); the
+object's colours the hit table's instance colours. An environment shader
+drawn on a model (BIT_ENVIRONMENT_ON_MODEL): slot 2 the bump map where
+alpha-tested, the base scale 1, the detail scale the primary's, the
+reflection's brightnesses and the specular colours, no distance fade) */
+#define XGPU_WORLD_RT_EVAL_CLASS_MODEL 2u
+#define XGPU_WORLD_RT_EVAL_SHIFT_DETAIL_MASK 8
+#define XGPU_WORLD_RT_EVAL_BIT_DETAIL_AFTER_REFLECTION (1u << 12)
+#define XGPU_WORLD_RT_EVAL_BIT_TRUE_ATMOSPHERIC_FOG (1u << 13)
+#define XGPU_WORLD_RT_EVAL_CLASS_MASK 0xFu
+/* (environment: its type, shader_environment's _normal 0, _blended 1,
+_blended_base_specular 2; its detail and micro detail functions,
+_double_biased_multiply 0, _multiply 1, _double_biased_add 2; its
+reflection's type) */
+#define XGPU_WORLD_RT_EVAL_SHIFT_TYPE 4
+#define XGPU_WORLD_RT_EVAL_SHIFT_DETAIL_FUNCTION 6
+#define XGPU_WORLD_RT_EVAL_SHIFT_MICRO_FUNCTION 8
+#define XGPU_WORLD_RT_EVAL_BIT_ALPHA_TESTED (1u << 10)
+#define XGPU_WORLD_RT_EVAL_BIT_BUMP_IS_SPECULAR_MASK (1u << 11)
+#define XGPU_WORLD_RT_EVAL_BIT_SELF_ILLUMINATION (1u << 12)
+#define XGPU_WORLD_RT_EVAL_BIT_SELF_ILLUMINATION_UNFILTERED (1u << 13)
+#define XGPU_WORLD_RT_EVAL_SHIFT_REFLECTION_TYPE 14
+#define XGPU_WORLD_RT_EVAL_BIT_SPECULAR_OVERBRIGHT (1u << 16)
+#define XGPU_WORLD_RT_EVAL_BIT_SPECULAR_EXTRA_SHINY (1u << 17)
+#define XGPU_WORLD_RT_EVAL_BIT_SPECULAR_LIGHTMAP (1u << 18)
+#define XGPU_WORLD_RT_EVAL_BIT_REFLECTION (1u << 19)
+#define XGPU_WORLD_RT_EVAL_BIT_ANIMATED (1u << 20)
+/* (environment: its reflection a dynamic mirror, drawn by classic's mirror
+pass (its reflection flags' dynamic mirror bit, with a brightness): with
+the ray-traced lighting a perfect specular surface whose reflection is the
+traced one, in the place of the mirror's second view, which the game then
+does not draw (render.c); its strength the reflection pass's constants) */
+#define XGPU_WORLD_RT_EVAL_BIT_DYNAMIC_MIRROR (1u << 21)
+#define XGPU_WORLD_RT_EVAL_MAP_BASE 0u
+#define XGPU_WORLD_RT_EVAL_MAP_PRIMARY_DETAIL 1u
+#define XGPU_WORLD_RT_EVAL_MAP_SECONDARY_DETAIL 2u
+#define XGPU_WORLD_RT_EVAL_MAP_MICRO_DETAIL 3u
+#define XGPU_WORLD_RT_EVAL_MAP_BUMP 4u
+#define XGPU_WORLD_RT_EVAL_MAP_SELF_ILLUMINATION 5u
+#define XGPU_WORLD_RT_EVAL_MAP_CUBE 6u
+#define XGPU_WORLD_RT_EVAL_MAPS 8u
+struct xgpu_world_rt_material_eval
+{
+	uint32_t index, class_bits;
+	uint32_t slots[XGPU_WORLD_RT_EVAL_MAPS];
+	float detail_scale[6];
+	float bump_scale[2];
+	float illumination_scale;
+	uint32_t material_color, plasma_on, plasma_off;
+	uint32_t reflection_perpendicular, reflection_parallel;
+	float specular_brightness, lightmap_brightness_scale;
+	uint32_t specular_perpendicular, specular_parallel;
+	float intensity[3], radiosity_power;
+};
+/* a material's animated values this frame (32 bytes, eight words, at
+XGPU_SPIRV_RT_HIT_EVAL_FRAMES + index * 8): its base map's texture
+animation's offset (shader_environment_texture_animation_evaluate's u, v),
+its self-illumination's primary and secondary colours (D3DCOLOR, their
+animations' lerps as the lightmap pass makes them) and plasma value (its
+alpha byte, real_alpha_to_pixel32's) */
+struct xgpu_world_rt_material_frame
+{
+	uint32_t index;
+	float offset[2];
+	uint32_t primary, secondary, plasma;
+	uint32_t pad[2];
+};
 /* a texture's slot (1 to XGPU_WORLD_RT_TEXTURES - 1) and what it is: an
 Xbox texture (stage's source XGPU_SOURCE_TEXTURE, its header's guest
 address) or an image (XGPU_STREAM_SOURCE_IMAGE), as a draw's stage
@@ -1959,16 +2193,49 @@ struct xgpu_world_rt_texture
 	struct xgpu_stream_texture_stage stage;
 };
 /* a skinned object's pose: its skinned mesh, its owner, its nodes, its
-key (the object's: the structure the backend keeps skinned for it), each
-node's
-skinning transform (row-major 3x4: the model's space into the instance's,
-the game's skinned vertex programs' blend of two of them) */
+key (the object's: the structure the backend keeps skinned for it, never
+0), each node's frame as the game has it (row-major 3x4, the node's space
+into the world; the first the instance's transform). The backend makes the
+skinning transforms from them (the first's inverse, the node, its default
+inverse: the model's space into the instance's, the game's skinned vertex
+programs' blend of two of them) */
 #define XGPU_WORLD_RT_POSES 512u
 #define XGPU_WORLD_RT_POSE_NODES 64u
 struct xgpu_world_rt_pose
 {
 	uint32_t mesh, owner, node_count, key;
 	float transforms[XGPU_WORLD_RT_POSE_NODES][3][4];
+};
+/* a glow (384 bytes, 96 words, read so by lt/light_tree.glsl's tree_glow):
+a transparent generic or chicago shader drawn adding (an object's additive
+part: a Pelican's bay lights, a Banshee's exhaust) as its object's draw
+draws it this frame (rasterizer_xbox_transparent_geometry.c's
+rasterizer_transparent_glow). Its instance (its index in the instances
+record, kind GLOW) and material (struct xgpu_world_rt_material's index);
+the NV2A combiners of shader_transparent_generic_create or _chicago_create
+(the render states' words: PSCombinerCount, its stages' count in the low
+byte, 0x100 the mux by r0's high bit, 0x1000 and 0x10000 each stage its
+own c0 and c1; the final combiner's inputs; each stage's rgb and alpha
+inputs and outputs); its maps' count (1 to 4) and flags (map k's bit k
+point sampled, bit 4 + k its u clamped, bit 8 + k its v clamped); the fade
+its draw's last stage multiplies by (the fade source's function value, 1
+none: a glow seen face on); each stage's c0 and c1 as the draw sets them
+(D3DCOLOR); each map's texture slot (struct xgpu_world_rt_texture's) and its
+coordinates' transform (shader_texture_animation_evaluate's two rows: a
+map's (s, t) = (row 0, row 1) . (u, v, 0, 1) of the mesh's coordinates) */
+#define XGPU_WORLD_RT_GLOWS 1024u
+#define XGPU_WORLD_RT_GLOW_WORDS 96u
+struct xgpu_world_rt_glow
+{
+	uint32_t instance, material;
+	uint32_t combiner_count, final_abcd, final_efg;
+	uint32_t map_count, map_flags;
+	float fade;
+	uint32_t rgb_inputs[8], rgb_outputs[8], alpha_inputs[8], alpha_outputs[8];
+	uint32_t c0[8], c1[8];
+	uint32_t slots[4];
+	float transforms[4][2][4];
+	uint32_t pad[4];
 };
 struct xgpu_stream_world_ao_mesh
 {
@@ -2002,11 +2269,29 @@ definition's "does not cast shadow", a device's: b30's ring overhead): an
 object to every ray but the pass's sun's, which takes off the lightmap's
 sun only where an object casting a shadow the lightmap lacks blocks it */
 #define XGPU_WORLD_AO_INSTANCE_SHADOWLESS 16u
+/* (with the ray-traced lighting) an object's additive parts (its
+transparent shaders drawn adding: its glow drawn over it), emitters alone:
+every triangle of its mesh the light tree's, lit by its glow (WORLD_AO_MESH
+_GLOWS); its own mask, which no ray takes (each ray's mask is 0x1F or
+less), so nothing meets it: not the eye, nor a shadow, nor the cosine ray
+of the light tree's MIS (lt/light_tree.glsl's tree_cosine_density) */
+#define XGPU_WORLD_AO_INSTANCE_GLOW 32u
 #define XGPU_WORLD_AO_INSTANCE_OWNERS (1u << 24)
+/* (pad, a rigid object's instance: a skinned one's pad is its pose's
+key) an object whose glow's light is a light of its own, a light
+fixture lit live (dynamic_lights.c's dynamic_lights_fixture_lit: its light
+is its spot, its lens's glow that light seen): the light tree leaves its
+glow out, as the object lamps did */
+#define XGPU_WORLD_AO_INSTANCE_OWN_LIGHT (1u << 31)
 struct xgpu_world_ao_instance
 {
 	float transform[3][4];
 	uint32_t mesh, owner, kind, pad;
+};
+struct xgpu_world_ao_instance_move
+{
+	float transform[3][4];
+	uint32_t index, pad[3];
 };
 struct xgpu_stream_world_ao_instances
 {
@@ -2039,8 +2324,12 @@ XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_mesh, 32);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_vertex, 24);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_material, 64);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_texture, 80);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_material_eval, 128);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_material_frame, 32);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_pose, 16 + 64 * 48);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_glow, XGPU_WORLD_RT_GLOW_WORDS * 4u);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_ao_instance, 64);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_ao_instance_move, 64);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_world_ao_instances, 16);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_pipeline_stand_in, 12);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_set_targets, 16);
@@ -2057,7 +2346,7 @@ XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_pipeline_key, 308);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_pixel_program, 436);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_pipeline_define, 752);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_dynamic_state, 68);
-XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_draw_uniforms, 588);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_draw_uniforms, 620);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_vertex_element, 6);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_layout_define, 20);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_vertex_stream, 20);

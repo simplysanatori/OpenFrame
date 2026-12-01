@@ -16,7 +16,9 @@
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_GOOGLE_include_directive : require
 
+#include "camera.glsl"
 #include "gradient_pixel.glsl"
+#include "hash.glsl"
 
 // (xgpu.h, xgpu_spirv.h)
 #define INPUT_PRESENT 0x400u
@@ -27,6 +29,8 @@
 #define MASK_AO 0x13u
 // (direct light's shadow rays: MASK_AO plus the viewer's own body, XGPU_WORLD_AO_INSTANCE_PLAYER, as RT_MASK_SUN)
 #define MASK_SHADOW 0x1Bu
+// (the first-person weapon and hands, XGPU_WORLD_AO_INSTANCE_FIRST_PERSON: what the weapon's pixels' own rays meet)
+#define MASK_FIRST_PERSON 0x04u
 #define COOKIE_SIZE 80
 #define GRID_Z 16
 #define FALLOFF 32
@@ -56,6 +60,14 @@
 // (xgpu_vulkan_lt.c's lt_emitter_visibility, once a set)
 #define EMITTER_VISIBILITY 4096
 #define EMITTER_VISIBILITY_RAYS 16
+// the denoisers' guides (xgpu_vulkan_lt.h's struct xgpu_vulkan_lt_guides: what each is, its format and conventions),
+// the extra outputs of the main draws (this kernel's and lt/di.glsl's: the direct diffuse light; lt/indirect.glsl's:
+// the bounce's, the reflections'), written only with this flag; GUIDE_VIEW (with FINAL): the light the surfaces read
+// is the guide bound at history_image instead, shown (control.z how)
+#define GUIDES 268435456
+#define GUIDE_VIEW 536870912
+// (a guide's "nothing there" distance: a miss's hit distance; the largest half float, as DLSS RR asks for the sky's)
+#define GUIDE_FAR 65504.0
 // the suns' rays a sun where the pixel has no history (a reset, a cut, a disocclusion), so that the first frame's
 // shadow is as good as the later ones' average
 #define SUN_FIRST 12
@@ -64,6 +76,8 @@
 #define SUN_WIDE_RAYS 8
 // ... and a narrow one's (the sun's penumbra: a crown's edge, a structure's)
 #define SUN_NARROW_RAYS 2
+// the visible sky's samples a frame (sky_direct), as a wide fill's rays were
+#define SKY_RAYS SUN_WIDE_RAYS
 // how far the suns' rays go (world units): past any BSP (a Halo BSP is well under 1 km across), so a dynamic object
 // at any height between a surface and the sun shadows it (a Pelican high overhead)
 #define SUN_REACH 4096.0
@@ -127,11 +141,12 @@ layout(set = 0, binding = 1, std140) uniform Pass
     vec4 forward;
     vec4 up;
     vec4 left;
-    // the disk's middle (the lamp on the weapon in hand); w the power's scale (xgpu_vulkan_lt.c's LT_POWER_SCALE)
+    // the disk's middle (the lamp on the weapon in hand); w its power over its colour taken to linear (its list record's, lt_lights_build.c)
     vec4 lamp;
     // x the count's cap (1: none kept), y a light this frame, z the cookie's first texel, w the flags
     ivec4 control;
-    // x the light's owner (its wearer: the rays leave it out)
+    // x the light's owner (its wearer: the rays leave it out); y where this frame's materials' animated values start in
+    // the hit table (lt/material.glsl's frame_at)
     uvec4 owners;
     // the falloff (the game's distance attenuation, gamma, 0 to the radius)
     vec4 falloff[FALLOFF / 4];
@@ -145,8 +160,9 @@ layout(set = 0, binding = 1, std140) uniform Pass
     vec4 emitter_grid;
     ivec4 emitter_counts;
     ivec4 emitter_bases;
-#ifdef LT_DI
-    // the unified direct light (the default; HALO_LT_DI=old off, lt/di.glsl): x its DI_* flags, y the frame's dynamic lights' first
+#if defined(LT_DI) || defined(LT_INDIRECT)
+    // the unified direct light (the default; HALO_LT_DI=old off, lt/di.glsl; LT_INDIRECT: its lights at the hits,
+    // di_hit_light): x its DI_* flags, y the frame's dynamic lights' first
     // row, z its dynamic groups' first row, w its grid's first row; x the suns, y the dynamic lights, z the level's
     // groups, w the dynamic groups; the grid's low corner and 1 / its cell's size; the classes' power
     // (the level's, the frame's), the share of candidates drawn by it
@@ -162,20 +178,146 @@ layout(set = 0, binding = 1, std140) uniform Pass
     // (the indirect light's and reflections' kernel, lt/indirect.glsl: xgpu_vulkan_lt_indirect.c's struct
     // lt_indirect_params)
     layout(offset = 1536) vec4 indirect[4];
+    // the fog colour's reference light (xgpu_vulkan_lt.c's lt_fog_sky: the open-air e0 of the sky's own lights; rgb,
+    // 0 where the level is not lit live), lt/fog.glsl's fog_step_scatter; w 1 where the fog's atmosphere is dominant
+    // (xgpu_vulkan_lt_indirect.c's fog_dominant, lt/fog.glsl's fog_eye_share)
+    layout(offset = 1600) vec4 fog_sky;
+    // the fog screen's depth ramp (xgpu_vulkan_lt_indirect.c's fog_screen, lt/fog.glsl's fog_screen_ramp): its near
+    // and far view distances, its near density over its far, its colour (8-bit r, g, b packed); all 0 none
+    layout(offset = 1616) vec4 fog_screen;
 #endif
 } pass;
 
-// how far a ray starts off its receiver: the receiver's point is found on
-// the pixel's middle ray, at the drawn point's distance, and the drawn point
-// lies anywhere in the pixel (the camera's jitter, the pass's own scale), so
-// up to a pixel's width off its surface: 1.5 pixels' width at its distance,
-// over a floor (a fixed fraction of the distance fell short on b30's beach,
-// whole triangles shadowed by themselves)
+// the angle a pixel spans at the view's middle: the primary rays' cone (lt/material.glsl's ray cones)
+float pixel_angle()
+{
+    return 2.0 * length(pass.camera[2].xyz) /
+        (length(camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz)) *
+        max(float(pass.corners.z - pass.corners.x), 1.0));
+}
+
+// a pixel's footprint at its surface p (the cone's width where a ray from the pixel's surface leaves it)
+float pixel_wide(vec3 p)
+{
+    return pixel_angle() * length(p - pass.camera[0].xyz);
+}
+
+// how far a ray starts off a traced hit's point (the bounce's and the cache's paths' vertices): 1.5 pixels' width at
+// its distance, over a floor (a fixed fraction of the distance fell short on b30's beach, whole triangles shadowed by
+// themselves). A pixel's own receiver needs none: ray_origin
 float ray_lift(vec3 p)
 {
-    float pixel_width = 2.0 * length(pass.camera[2].xyz) /
-        (length(pass.camera[1].xyz) * max(float(pass.corners.z - pass.corners.x), 1.0));
-    return 0.004 + 1.5 * pixel_width * length(p - pass.camera[0].xyz);
+    return 0.004 + 1.5 * pixel_wide(p);
+}
+
+// ---------- the first-person weapon's pixels (world_rt.h's WORLD_RT_OWNER_FIRST_PERSON, their inputs' owner word)
+//
+// The weapon and hands are lit by the pass as any model: their twin writes the inputs and guides. Three things set
+// their pixels apart, each from how the game draws them:
+// - their projection is their own (display.viewmodel_fov, the stock angle): the same eye, axis and crop, the screen
+//   tangents scaled by pass.camera[2].w (the frame before's by pass.previous[2].w; 0 the view's own), so a pixel's
+//   point is found along its own ray (pixel_ray);
+// - they are drawn over the world from the viewer's place, so the world shadows them only where it shadows the eye:
+//   their rays start at the eye (ray_origin; a wall the gun clips into does not darken it, as in the original);
+// - they move with the camera: their history is found where they were in the view the frame before, not in the
+//   world (carried).
+#define RECEIVER_FIRST_PERSON 65535u
+
+bool first_person(uint owner)
+{
+    return (owner & 0xFFFFu) == RECEIVER_FIRST_PERSON;
+}
+
+// a projection's screen tangents over the view's: the weapon's own (given, camera[2].w), else 1
+float tangents(uint owner, float given)
+{
+    return first_person(owner) && given > 0.0 ? given : 1.0;
+}
+
+// the ray through a pixel's middle (this frame's camera and corners), the owner's projection
+vec3 pixel_ray(ivec2 pixel, uint owner)
+{
+    vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
+    vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
+    return normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen,
+        tangents(owner, pass.camera[2].w)));
+}
+
+// a pixel's point from its inputs' words (this frame's)
+vec3 pixel_point(ivec2 pixel, uvec4 words)
+{
+    return pass.camera[0].xyz + pixel_ray(pixel, words.w) * uintBitsToFloat(words.z);
+}
+
+// a pixel's point the frame before (its inputs' words then), by the previous camera, corners and projection
+vec3 previous_pixel_point(ivec2 q, uvec4 before)
+{
+    vec2 plow = vec2(pass.previous_corners.xy), phigh = vec2(pass.previous_corners.zw);
+    vec2 screen = (vec2(q) + 0.5 - plow) * 2.0 / (phigh - plow) - 1.0;
+    vec3 d = normalize(camera_ray(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz, screen,
+        tangents(before.w, pass.previous[2].w)));
+    return pass.previous[0].xyz + d * uintBitsToFloat(before.z);
+}
+
+// a point of the weapon the frame before carried into this frame's world: where it is now if it kept its place in
+// the view (the previous camera's frame to this one's)
+vec3 carried(vec3 was)
+{
+    vec3 w = was - pass.previous[0].xyz;
+    vec3 f = camera_axis(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz);
+    vec3 r = pass.previous[2].xyz, u = pass.previous[3].xyz;
+    return pass.camera[0].xyz + camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz) *
+        (dot(w, f) / dot(f, f)) + pass.camera[2].xyz * (dot(w, r) / dot(r, r)) +
+        pass.camera[3].xyz * (dot(w, u) / dot(u, u));
+}
+
+// the pixel being shaded is the weapon's (the direct light's mains set it at the pixel; never at a bounce's or a
+// reflection's hit, whose kernel does not set it): its rays from the eye
+bool from_eye = false;
+// (from_eye) the weapon's pixel's own point and geometric normal (weapon_here), where its own rays toward a light
+// start: the weapon shadows itself (visible_from)
+vec3 weapon_point = vec3(0.0), weapon_normal = vec3(0.0, 0.0, 1.0);
+
+void weapon_here(vec3 p, vec3 n)
+{
+    weapon_point = p;
+    weapon_normal = n;
+}
+
+// a point of a surface moved off it along its geometric normal n by the floating-point error of its position, so a
+// ray ending (or starting) there does not meet the surface itself (Waechter and Binder, "A Fast and Robust Method
+// for Avoiding Self-Intersection", Ray Tracing Gems, 2019, chapter 6: the offset in units in the last place of each
+// coordinate, a fixed one near the origin, where ulps vanish; the paper's constants)
+vec3 offset_ray(vec3 p, vec3 n)
+{
+    const float origin = 1.0 / 32.0, float_scale = 1.0 / 65536.0, int_scale = 256.0;
+    ivec3 of_i = ivec3(int_scale * n);
+    vec3 p_i = intBitsToFloat(floatBitsToInt(p) + ivec3(mix(vec3(of_i), vec3(-of_i), lessThan(p, vec3(0.0)))));
+    return vec3(abs(p.x) < origin ? p.x + float_scale * n.x : p_i.x, abs(p.y) < origin ? p.y + float_scale * n.y : p_i.y,
+        abs(p.z) < origin ? p.z + float_scale * n.z : p_i.z);
+}
+
+// the pixel's own receiver point (receiver_here): found along the pixel's own ray, the raster's (camera.glsl), at its
+// drawn sample's distance, so it lies on its surface
+bool receiver_set = false;
+vec3 receiver_point = vec3(0.0);
+
+void receiver_here(vec3 p)
+{
+    receiver_set = true;
+    receiver_point = p;
+}
+
+// where a ray toward a light starts from p (normal n: the geometric one): the eye (from_eye); off the pixel's own
+// receiver point by its position's floating-point error alone (offset_ray, on the side the eye sees); off a traced
+// hit's point by ray_lift
+vec3 ray_origin(vec3 p, vec3 n)
+{
+    if (from_eye)
+        return pass.camera[0].xyz;
+    if (receiver_set && all(equal(p, receiver_point)))
+        return offset_ray(p, dot(n, pass.camera[0].xyz - p) < 0.0 ? -n : n);
+    return p + n * ray_lift(p);
 }
 
 layout(set = 0, binding = 3) uniform usampler3D cells;
@@ -193,11 +335,28 @@ layout(set = 4, binding = 0, std430) readonly buffer HitTable
     uint words[];
 } table;
 layout(set = 4, binding = 1) uniform sampler2D hit_textures[HIT_TEXTURES];
+// (the lights' gels: each a gel's cube map, as the game's gel pass projects it (xgpu_vulkan.h's XGPU_VULKAN_RT_GELS,
+// a light table row's texel 6's z its entry plus 1); a white cube where none)
+#define GELS 8
+layout(set = 4, binding = 4) uniform samplerCube gels[GELS];
+// (the sky map: the sky the game draws, the scene's sky light, what a ray that leaves the scene sees: lt/sky.glsl)
+#define SKY_MAP
+#include "sky.glsl"
 
 layout(location = 0) out vec4 result;
 #ifdef LT_INDIRECT
-// (BOUNCE with BOUNCE_HISTORY: the bounce's half-resolution history, its second output; lt/indirect.glsl)
+// (BOUNCE with BOUNCE_HISTORY: the bounce's half-resolution history, its second output; lt/indirect.glsl. With
+// GUIDES: SPECULAR_RAY's direct specular, BOUNCE's guide where it has no history)
 layout(location = 1) out vec4 bounce_history;
+// (GUIDES: BOUNCE's guide after its history; SPECULAR_RAY's indirect specular)
+layout(location = 2) out vec4 guide_2;
+#else
+// (GUIDES, the main draw's: the direct diffuse light this frame; the surface's material at the pixel, lt/material.glsl's:
+// its diffuse albedo, its specular albedo at the view, its emission, each linear, a 1 where the pixel has one)
+layout(location = 1) out vec4 guide_direct;
+layout(location = 2) out vec4 guide_diffuse_albedo;
+layout(location = 3) out vec4 guide_specular_albedo;
+layout(location = 4) out vec4 guide_emission;
 #endif
 
 vec3 unfold(vec2 e)
@@ -239,50 +398,202 @@ float falloff_at(float x)
     return mix(pass.falloff[low >> 2][low & 3], pass.falloff[high >> 2][high & 3], t - f);
 }
 
-// an alpha-tested candidate taken where its alpha map passes (xgpu_spirv.c's rt_candidate_commits)
-bool alpha_passes(rayQueryEXT q)
+// a ray cone's footprint on a triangle (lt/material.glsl's ray cones): the disk wide across the unit ray d, laid along
+// d onto the triangle's plane (edges e1 = p1 - p0, e2 = p2 - p0), its two diameters' changes of the coordinates
+// (corners' uv), the texture derivatives; 0 where the triangle has no area or d runs within its plane
+void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 dx, out vec2 dy)
 {
-    if (rayQueryGetIntersectionGeometryIndexEXT(q, false) != 1)
-        return true;
+    dx = dy = vec2(0.0);
+    vec3 plane = cross(e1, e2);
+    float area = dot(plane, plane), facing = dot(d, plane);
+    if (area < 1.0e-24 || abs(facing) < 1.0e-20)
+        return;
+    // (two diameters across the ray, Duff et al.'s frame about d)
+    float s = d.z >= 0.0 ? 1.0 : -1.0, a = -1.0 / (s + d.z), c = d.x * d.y * a;
+    vec3 across[2] = vec3[2](vec3(1.0 + s * d.x * d.x * a, s * c, -s * d.x), vec3(c, s + d.y * d.y * a, -d.y));
+    vec2 duv[2];
+    for (int k = 0; k < 2; k++)
+    {
+        vec3 v = across[k] * wide;
+        v -= d * (dot(v, plane) / facing);
+        float wy = dot(cross(v, e2), plane) / area, wz = dot(cross(e1, v), plane) / area;
+        duv[k] = wy * (uv[1] - uv[0]) + wz * (uv[2] - uv[0]);
+    }
+    dx = duv[0];
+    dy = duv[1];
+}
+
+// a transparent material's record flag and its transmission (xgpu_stream.h's XGPU_WORLD_RT_MATERIAL_TRANSPARENT,
+// XGPU_WORLD_RT_TRANSMISSION_*: its modes, the shift of its mode, its colour bytes' unit)
+#define MATERIAL_TRANSPARENT 4u
+#define TRANSMISSION_COLOUR 1u
+#define TRANSMISSION_ALPHA 2u
+#define TRANSMISSION_MODE_SHIFT 24
+#define TRANSMISSION_SCALE 127.0
+
+// a geometry-1 candidate's material: its record's place in the hit table
+uint candidate_material(rayQueryEXT q)
+{
+    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u);
+    uint record = mesh << 2;
+    uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + table.words[record + 3u];
+    uint material_word = table.words[table.words[record + 2u] + (primitive >> 1)];
+    return HIT_MATERIALS + (((material_word >> ((primitive & 1u) << 4)) & 0xFFFFu) << 4);
+}
+
+// a geometry-1 candidate's alpha map's texel (its material's at), read at the footprint of the ray's cone there (d
+// the ray's unit direction, cone its width where it left and its apex angle: lt/material.glsl's ray cones), as its
+// material is (material_hit_cone)
+vec4 candidate_texel(rayQueryEXT q, vec3 d, vec2 cone, uint at)
+{
     uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u);
     uint record = mesh << 2;
     uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + table.words[record + 3u];
     uint corners = table.words[record] + primitive * 3u, attributes = table.words[record + 1u];
-    uint material_word = table.words[table.words[record + 2u] + (primitive >> 1)];
-    uint material = (material_word >> ((primitive & 1u) << 4)) & 0xFFFFu;
-    uint at = HIT_MATERIALS + (material << 4);
+    // (its positions after its triangles' materials: xgpu_vulkan_rt.c's mesh data, lt/material.glsl's hit_surface)
+    uint positions = table.words[record + 2u] + ((attributes - table.words[record]) / 3u + 1u) / 2u;
+    mat4x3 to_world = rayQueryGetIntersectionObjectToWorldEXT(q, false);
     vec2 uv[3];
+    vec3 position[3];
     for (int corner = 0; corner < 3; corner++)
     {
-        uint first = attributes + table.words[corners + uint(corner)] * 6u;
+        uint index = table.words[corners + uint(corner)], first = attributes + index * 6u, where = positions + index * 3u;
         uv[corner] = vec2(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]));
+        position[corner] = to_world * vec4(uintBitsToFloat(table.words[where]), uintBitsToFloat(table.words[where + 1u]),
+            uintBitsToFloat(table.words[where + 2u]), 1.0);
     }
+    vec2 scale = vec2(uintBitsToFloat(table.words[at + 5u]), uintBitsToFloat(table.words[at + 6u]));
     vec2 b = rayQueryGetIntersectionBarycentricsEXT(q, false);
-    vec2 st = (uv[0] + (uv[1] - uv[0]) * b.x + (uv[2] - uv[0]) * b.y) *
-        vec2(uintBitsToFloat(table.words[at + 5u]), uintBitsToFloat(table.words[at + 6u]));
+    vec2 st = (uv[0] + (uv[1] - uv[0]) * b.x + (uv[2] - uv[0]) * b.y) * scale;
+    vec2 dx, dy;
+    cone_footprint(d, cone.x + cone.y * rayQueryGetIntersectionTEXT(q, false), position[1] - position[0],
+        position[2] - position[0], uv, dx, dy);
     uint slot = min(table.words[at + 4u], HIT_TEXTURES - 1u);
-    return textureLod(hit_textures[nonuniformEXT(slot)], st, HIT_LEVEL).a > uintBitsToFloat(table.words[at + 3u]);
+    return textureGrad(hit_textures[nonuniformEXT(slot)], st, dx * scale, dy * scale);
 }
 
-// whether the segment from origin along d for t_max is clear (the light's wearer and the receiver's own object left
-// out; the structure never)
-float visible_by(vec3 origin, vec3 d, float t_max, int receiver, uint owner, uint mask)
+// a candidate taken: an opaque one; an alpha-tested one where its alpha map passes (xgpu_spirv.c's
+// rt_candidate_commits), so a grate or a leaf cuts out as the raster's alpha test at the same footprint; never a
+// transparent one (the structure's glass and water: its light is tinted, candidate_through)
+bool alpha_passes(rayQueryEXT q, vec3 d, vec2 cone)
 {
+    if (rayQueryGetIntersectionGeometryIndexEXT(q, false) != 1)
+        return true;
+    uint at = candidate_material(q);
+    if ((table.words[at + 2u] & MATERIAL_TRANSPARENT) != 0u)
+        return false;
+    return candidate_texel(q, d, cone, at).a > uintBitsToFloat(table.words[at + 3u]);
+}
+
+// the light a candidate lets through (1 but a transparent one's): its transmission (xgpu_stream.h's
+// XGPU_WORLD_RT_TRANSMISSION_*), the factor the game's framebuffer blend puts on what is behind it, of its map's
+// texel at the cone's footprint (slot 0, none: white): its colour times the texel's colour, or 1 less the texel's
+// alpha. The blend multiplies the frame as drawn, gamma: in the pass's linear light that factor to the power 2.2, as
+// a hit's albedo is (hit_material_approximate)
+vec3 candidate_through(rayQueryEXT q, vec3 d, vec2 cone)
+{
+    if (rayQueryGetIntersectionGeometryIndexEXT(q, false) != 1)
+        return vec3(1.0);
+    uint at = candidate_material(q);
+    if ((table.words[at + 2u] & MATERIAL_TRANSPARENT) == 0u)
+        return vec3(1.0);
+    vec4 texel = table.words[at + 4u] != 0u ? candidate_texel(q, d, cone, at) : vec4(1.0);
+    uint word = table.words[at + 15u];
+    vec3 through = (word >> TRANSMISSION_MODE_SHIFT) == TRANSMISSION_ALPHA ? vec3(1.0 - texel.a) :
+        unpackUnorm4x8(word).rgb * (255.0 / TRANSMISSION_SCALE) * texel.rgb;
+    return pow(max(through, vec3(0.0)), vec3(2.2));
+}
+
+// whether the segment from origin along d for t_max is clear (the light's wearer, the object it is on and the
+// receiver's own object left out; the structure never), and through the light the transparent surfaces it passes let
+// through (each one's candidate_through: a candidate is reported once, its geometry's no-duplicate flag, and every
+// one short of t_max is, so their product is the segment's; 0 where it is blocked). Its alpha tests at the cone of the
+// receiver's footprint carried toward the light, the pixel's width at its origin (a beam: a point light's rays from a
+// pixel's footprint converge on it no faster than the footprint is wide)
+// The first surface it is blocked by ends the walk (gl_RayFlagsTerminateOnFirstHitEXT: any one blocks it, which is
+// nearest does not matter, and the transparent ones met before it are 0 all the same). tint false: whether it is
+// clear alone (visible_from's), the transparent surfaces' light not read
+float visible_through(vec3 origin, vec3 d, float t_max, int receiver, uint owner, uint carrier, uint mask,
+    bool tint, out vec3 through)
+{
+    through = vec3(1.0);
+    vec3 unit = normalize(d);
+    vec2 cone = vec2(pixel_wide(origin), 0.0);
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, scene, 0u, mask, origin, 0.0, d, t_max);
+    rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, mask, origin, 0.0, d, t_max);
     while (rayQueryProceedEXT(q))
     {
         int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
-        bool taken = candidate == 0 || (uint(candidate) != owner && candidate != receiver);
-        if (taken && alpha_passes(q))
+        bool taken = candidate == 0 || (uint(candidate) != owner && uint(candidate) != carrier && candidate != receiver);
+        if (!taken)
+            continue;
+        if (alpha_passes(q, unit, cone))
             rayQueryConfirmIntersectionEXT(q);
+        else if (tint)
+            through *= candidate_through(q, unit, cone);
     }
-    return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
+    if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+    {
+        through = vec3(0.0);
+        return 0.0;
+    }
+    // (the weapon's pixel, its ray from the eye: the world shadows it where it shadows the eye, and the weapon and
+    // hands shadow it where they stand between its own point and where the ray ends (the light's point, or along the
+    // sun's direction): their own instances alone, as placed in the world where they are drawn (world_rt.c). Its
+    // point lifted off its surface as a traced hit's is (ray_lift), on the side the eye sees)
+    if (from_eye && all(equal(origin, pass.camera[0].xyz)))
+    {
+        vec3 n = dot(weapon_normal, pass.camera[0].xyz - weapon_point) < 0.0 ? -weapon_normal : weapon_normal;
+        vec3 start = weapon_point + n * ray_lift(weapon_point), to = origin + unit * t_max - start;
+        float length_to = length(to);
+        if (!(length_to > 0.0))
+            return 1.0;
+        vec3 along = to / length_to;
+        rayQueryEXT own;
+        rayQueryInitializeEXT(own, scene, gl_RayFlagsTerminateOnFirstHitEXT, MASK_FIRST_PERSON, start, 0.0, along,
+            length_to);
+        while (rayQueryProceedEXT(own))
+        {
+            if (alpha_passes(own, along, cone))
+                rayQueryConfirmIntersectionEXT(own);
+        }
+        if (rayQueryGetIntersectionTypeEXT(own, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+        {
+            through = vec3(0.0);
+            return 0.0;
+        }
+    }
+    return 1.0;
 }
 
-float visible(vec3 origin, vec3 d, float t_max, int receiver)
+// ... whether it is clear alone (1 or 0: the transparent surfaces block nothing), for a choice or a test; and the
+// light it lets through (visible_through's through), for the light itself
+float visible_from(vec3 origin, vec3 d, float t_max, int receiver, uint owner, uint carrier, uint mask)
 {
-    return visible_by(origin, d, t_max, receiver, pass.owners.x, MASK_SHADOW);
+    vec3 through;
+    return visible_through(origin, d, t_max, receiver, owner, carrier, mask, false, through);
+}
+
+vec3 through_from(vec3 origin, vec3 d, float t_max, int receiver, uint owner, uint carrier, uint mask)
+{
+    vec3 through;
+    visible_through(origin, d, t_max, receiver, owner, carrier, mask, true, through);
+    return through;
+}
+
+float visible_by(vec3 origin, vec3 d, float t_max, int receiver, uint owner, uint mask)
+{
+    return visible_from(origin, d, t_max, receiver, owner, owner, mask);
+}
+
+vec3 through_by(vec3 origin, vec3 d, float t_max, int receiver, uint owner, uint mask)
+{
+    return through_from(origin, d, t_max, receiver, owner, owner, mask);
+}
+
+vec3 through_visible(vec3 origin, vec3 d, float t_max, int receiver)
+{
+    return through_by(origin, d, t_max, receiver, pass.owners.x, MASK_SHADOW);
 }
 
 // a point of the unit disk for xi in [0, 1)^2 (Shirley and Chiu's concentric map: strata stay strata)
@@ -308,6 +619,7 @@ vec2 concentric(vec2 xi)
 // the flashlight's irradiance at p (normal n: the geometric one; shaded: the guides' bump-mapped one): the gel and falloff as the game's decoding has them (gamma, so
 // raised to 2.2 here), the cosine at the receiver and one shadow ray to a point of the disk, stratified over the
 // frames by the R2 sequence from a per-pixel start
+vec2 stratified(ivec2 pixel, float salt);
 vec3 flashlight(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, int receiver)
 {
     vec3 f = pass.forward.xyz, u = pass.up.xyz, s = pass.left.xyz;
@@ -322,10 +634,7 @@ vec3 flashlight(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, int receiver)
     if (gel <= 0.0)
         return vec3(0.0);
     // (the disk's point for this pixel and frame)
-    const vec2 r2 = vec2(0.75487766624669276, 0.56984029099805327);
-    vec2 start = vec2(fract(0.5 + float(pixel.x) * r2.x + float(pixel.y) * r2.y),
-        fract(52.9829189 * fract(0.06711056 * float(pixel.x) + 0.00583715 * float(pixel.y))));
-    vec2 xi = fract(start + pass.history.y * r2);
+    vec2 xi = stratified(pixel, 0.0);
     vec2 disk = concentric(xi) * pass.forward.w;
     vec3 emitter = pass.lamp.xyz + normalize(s) * disk.x + normalize(u) * disk.y;
     vec3 to = emitter - p;
@@ -337,19 +646,21 @@ vec3 flashlight(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, int receiver)
     window *= window;
     if (facing <= 0.0 || emitting <= 0.0 || window <= 0.0)
         return vec3(0.0);
-    float seen = 1.0;
+    vec3 seen = vec3(1.0);
     if ((pass.control.w & VISIBILITY) != 0)
     {
         // (off the surface by a little more far away, where the distance's float has less room)
-        vec3 origin = p + n * ray_lift(p);
-        seen = visible(origin, normalize(emitter - origin), max(length(emitter - origin) - 0.01, 0.0), receiver);
+        vec3 origin = ray_origin(p, n);
+        seen = through_visible(origin, normalize(emitter - origin), max(length(emitter - origin) - 0.01, 0.0),
+            receiver);
     }
     // (a disk emitter's irradiance: its intensity (the gel's angular profile, linear, by the power's scale) by
     // the cosines at the receiver and the emitter over the distance squared, in the range window)
     // (the receiver's cosine by its shaded, bump-mapped normal, the guides'; the geometric one decides which side is
     // lit and where the shadow rays start)
-    return pow(max(pass.color.rgb * gel, vec3(0.0)), vec3(2.2)) *
-        (pass.lamp.w * max(dot(shaded, l), 0.0) * emitting * window * seen / max(d * d, 1.0e-4));
+    return pow(max(pass.color.rgb * gel, vec3(0.0)), vec3(2.2)) * seen *
+        (pass.lamp.w * max(dot(shaded, l), 0.0) * emitting * window /
+        max(d * d, max(pass.forward.w * pass.forward.w, 1.0e-8)));
 }
 
 // ---------- W2: every light
@@ -381,12 +692,13 @@ float random(inout uint h)
     return float(hash_next(h) >> 8) * (1.0 / 16777216.0);
 }
 
-// the pixel's point and frame's R2 point, shifted by salt (each light its own strata)
+// the pixel's point and frame's R2 point, shifted by salt (each light its own strata): over the frames each pixel
+// walks the R2 sequence from a start of its own, its start the hash of the pixel (white noise across the screen: no
+// screen-space dither or pattern shared between pixels, which Ray Reconstruction would read as signal)
 vec2 stratified(ivec2 pixel, float salt)
 {
     const vec2 r2 = vec2(0.75487766624669276, 0.56984029099805327);
-    vec2 start = vec2(fract(0.5 + float(pixel.x) * r2.x + float(pixel.y) * r2.y),
-        fract(52.9829189 * fract(0.06711056 * float(pixel.x) + 0.00583715 * float(pixel.y))));
+    vec2 start = vec2(pcg4d(uvec4(uvec2(pixel), 0x52325354u, 0u)).xy >> 8) * (1.0 / 16777216.0);
     return fract(start + (pass.history.y + salt * 7.0) * r2 + vec2(0.3819660113 * salt, 0.6180339887 * salt));
 }
 
@@ -417,6 +729,18 @@ float cone_ramp(float e, float inner, float outer)
     return clamp((e - outer) / (inner - outer), 0.0, 1.0);
 }
 
+// a row's gel toward p (t6: its texel 6, z its entry plus 1 among the gels; v = p less the light's place; f, left, up
+// its gel frame, texels 1 to 3): the gel's colour, linear (the game's gel pass multiplies the light's colour by it, in
+// gamma), the cube map looked up by v in that frame, forward, left and up its x, y and z, as the pass's program does
+vec3 gel_cube(vec4 t6, vec3 v, vec3 f, vec3 left, vec3 up)
+{
+    // (none where texel 6 holds a gel's origin instead, w 1: the view's flashlight's row, its cookie's)
+    if (t6.w > 0.5 || t6.z < 0.5)
+        return vec3(1.0);
+    vec3 c = textureLod(gels[nonuniformEXT(int(t6.z) - 1)], vec3(dot(v, f), dot(v, left), dot(v, up)), 0.0).rgb;
+    return pow(max(c, vec3(0.0)), vec3(2.2));
+}
+
 // a row's light at p, unshadowed, from its emitter's middle (the RIS's target and the heroes' ranking): luminance
 float light_estimate(int row, vec3 p, vec3 shaded)
 {
@@ -440,6 +764,10 @@ float light_estimate(int row, vec3 p, vec3 shaded)
         profile = e > 0.0 ? e * r2 / (r2 + d2) : 0.0;
     else
         profile = 1.0 / max(d2, r2);
+    vec4 t6 = row_texel(row, 6);
+    if (t6.w < 0.5 && t6.z > 0.5 && profile > 0.0)
+        return luminance_of(t4.rgb * gel_cube(t6, p - t0.xyz, t1.xyz, row_texel(row, 3).xyz, row_texel(row, 2).xyz)) *
+            profile * facing * window;
     return luminance_of(t4.rgb) * profile * facing * window;
 }
 
@@ -448,7 +776,16 @@ float light_estimate(int row, vec3 p, vec3 shaded)
 // (lt/indirect.glsl's direct_one)
 float emitter_body(float radius)
 {
-    return max(1.5 * radius, 0.1);
+    return radius;
+}
+
+// the instance of the object a row's light is on (texel 7's w; 0 none): its own body does not shadow it, as its top
+// parent's (texel 5's x) does not. A light on a part of a vehicle (a burning wreck's flames on their own attached
+// object) sits inside that part's hull, so every ray from it would start blocked. Engines leave a light's owner out
+// of its shadow rays for the same reason
+uint light_carrier(int row)
+{
+    return uint(row_texel(row, 7).w);
 }
 
 // a row's light at p with one point of its emitter (xi) and, with shadow, one ray to it: point a sphere (its disk
@@ -488,7 +825,7 @@ vec3 light_sample(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver, b
     {
         if (e <= 0.0)
             return vec3(0.0);
-        profile = cone_ramp(e, t2.w, t3.w) * e / max(d2, 1.0e-4);
+        profile = cone_ramp(e, t2.w, t3.w) * e / max(d2, r2);
         // (a gel: the cells' cookie, linear, in the light's frame at its half width)
         if (t5.y >= 0.0 && t5.z > 0.0)
         {
@@ -513,15 +850,20 @@ vec3 light_sample(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver, b
     float lit = profile * max(dot(shaded, l), 0.0) * window;
     if (lit <= 0.0)
         return vec3(0.0);
+    // (a gel's cube map: gel_cube)
+    power *= gel_cube(row_texel(row, 6), p - centre, f, t3.xyz, t2.xyz);
+    if (all(lessThanEqual(power, vec3(0.0))))
+        return vec3(0.0);
     if (shadow)
     {
-        vec3 origin = p + n * ray_lift(p);
+        vec3 origin = ray_origin(p, n);
         vec3 ray = emitter - origin;
         float length_to = length(ray);
         // (ending short of the emitter: its own glow, a bolt's body, the weapon it is on: emitter_body's reach)
         float t_max = length_to - emitter_body(radius);
         if (t_max > 0.0)
-            lit *= visible_by(origin, ray / length_to, t_max, receiver, uint(t5.x), MASK_SHADOW);
+            power *= through_from(origin, ray / length_to, t_max, receiver, uint(t5.x), light_carrier(row),
+                MASK_SHADOW);
     }
     return power * lit;
 }
@@ -610,26 +952,28 @@ vec3 emitter_light(vec3 p, vec3 n, vec3 shaded, int tri, vec2 ab, out vec3 q)
     return emitter_texel(2 * int(t1.w) + 1).rgb * (lit * emitting / (max(d2, 0.01) * 3.14159265));
 }
 
-// whether q (an object lamp's point) is seen from p (normal n), the lamp's own object (owner) left out
-float emitter_visible_by(vec3 p, vec3 n, vec3 q, uint owner)
+// the light of q (an object lamp's point) that reaches p (normal n): whether it is seen, the lamp's own object (owner)
+// left out, and through what (through_by)
+vec3 emitter_visible_by(vec3 p, vec3 n, vec3 q, uint owner)
 {
-    vec3 origin = p + n * ray_lift(p);
+    vec3 origin = ray_origin(p, n);
     vec3 ray = q - origin;
     float length_to = length(ray);
     float t_max = length_to - 0.02;
     return t_max > 0.0 ?
-        visible_by(origin, ray / length_to, t_max, -1, owner == 0u ? 0xffffffffu : owner, MASK_SHADOW) : 0.0;
+        through_by(origin, ray / length_to, t_max, -1, owner == 0u ? 0xffffffffu : owner, MASK_SHADOW) : vec3(0.0);
 }
 
-// whether q (a light source's point) is seen from p (normal n), the receiver's own object left out
-float emitter_visible(vec3 p, vec3 n, vec3 q, int receiver)
+// the light of q (a light source's point) that reaches p (normal n), the receiver's own object left out: whether it
+// is seen, and through what (through_by)
+vec3 emitter_visible(vec3 p, vec3 n, vec3 q, int receiver)
 {
-    vec3 origin = p + n * ray_lift(p);
+    vec3 origin = ray_origin(p, n);
     vec3 ray = q - origin;
     float length_to = length(ray);
     // (ending short of the lamp's own surface, 0.01 under the light)
     float t_max = length_to - 0.02;
-    return t_max > 0.0 ? visible_by(origin, ray / length_to, t_max, receiver, 0xffffffffu, MASK_SHADOW) : 0.0;
+    return t_max > 0.0 ? through_by(origin, ray / length_to, t_max, receiver, 0xffffffffu, MASK_SHADOW) : vec3(0.0);
 }
 
 // ---------- the objects' own lamps (xgpu_vulkan_lt.c's lt_object_lamp_rows): a model's self-illuminated triangles where
@@ -823,7 +1167,7 @@ vec3 emitter_sample(vec3 p, vec3 n, vec3 shaded, int candidates, inout uint h, i
         return vec3(0.0);
     vec3 q;
     emitter_light(p, n, shaded, pick.tri, pick.ab, q);
-    return pick.f * pick.w * (shadow ? emitter_visible(p, n, q, receiver) : 1.0);
+    return pick.f * pick.w * (shadow ? emitter_visible(p, n, q, receiver) : vec3(1.0));
 }
 
 // ---------- ReSTIR over the level's light sources (~/dev/rt2-realtime-design.md section 11): a pixel's reservoir in
@@ -1022,7 +1366,7 @@ vec3 sun_cmax(vec3 n)
 vec3 sun_share(vec3 p, vec3 n, ivec2 pixel, int rays)
 {
     vec3 share = vec3(0.0);
-    vec3 origin = p + n * ray_lift(p);
+    vec3 origin = ray_origin(p, n);
     for (int s = 0; s < pass.lights.y; s++)
     {
         int row = SUN_ROW + s;
@@ -1054,7 +1398,7 @@ vec3 sun_share(vec3 p, vec3 n, ivec2 pixel, int rays)
 vec3 sun_real(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, int rays)
 {
     vec3 light = vec3(0.0);
-    vec3 origin = p + n * ray_lift(p);
+    vec3 origin = ray_origin(p, n);
     for (int s = 0; s < pass.lights.y; s++)
     {
         int row = SUN_ROW + s;
@@ -1062,7 +1406,8 @@ vec3 sun_real(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, int rays)
         if (t4.w < 0.0 || t5.w > DOME_DIAMETER)
             continue;
         vec3 f = t1.xyz, up = row_texel(row, 2).xyz, left = row_texel(row, 3).xyz;
-        float half_cos = cos(0.5 * t5.w), seen = 0.0;
+        float half_cos = cos(0.5 * t5.w);
+        vec3 seen = vec3(0.0);
         // (none of the cone above the surface's horizon)
         if (dot(n, f) <= -sqrt(max(1.0 - half_cos * half_cos, 0.0)))
             continue;
@@ -1076,14 +1421,42 @@ vec3 sun_real(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, int rays)
             vec2 around = r2 > 0.0 ? disk * inversesqrt(r2) : vec2(0.0);
             vec3 d = normalize(f * c + (left * around.x + up * around.y) * sine);
             if (dot(n, d) > 0.0)
-                seen += visible_by(origin, d, SUN_REACH, -1, 0xffffffffu, RT_MASK_SUN);
+                seen += through_by(origin, d, SUN_REACH, -1, 0xffffffffu, RT_MASK_SUN);
         }
         // (the rays find the share of the cone that is seen; the light is its unblocked irradiance (power x the shaded
         // cosine at its axis: exact for a cone above the horizon) by that share. Where nothing blocks it, it has no
         // noise at all, however wide the light: b30's 50 degree fill no longer shimmers on open ground)
-        light += t4.rgb * (max(dot(shaded, f), 0.0) * seen / float(n_rays));
+        light += t4.rgb * seen * (max(dot(shaded, f), 0.0) / float(n_rays));
     }
     return light;
+}
+
+// lit live: the visible sky's direct light at p (the pass's units: the irradiance over pi a white surface shows), the
+// sky map's (lt/sky.glsl: the sky the game draws, its radiance along every direction): rays samples drawn by its
+// luminance (sky_sample), each with its visibility to SUN_REACH through what the bounce's rays meet (lt/indirect.glsl's
+// pixel_mask: the same occluders as the bounce's cosine rays, its other technique), weighed against them by the balance heuristic
+// (sky_cosine_share: a bounce ray that leaves the scene takes the rest). f = L V max(shaded.d, 0) / pi where the
+// geometric normal faces d. The sun is not in the map's light (the game's sky draws it as a disk of at most 1, no
+// more than its glow): the sun's is sun_real's, the tag's
+vec3 sky_direct(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, int rays)
+{
+    vec3 light = vec3(0.0);
+    if (!sky_lit())
+        return light;
+    vec3 origin = ray_origin(p, n);
+    for (int k = 0; k < rays; k++)
+    {
+        float pdf;
+        vec3 d = sky_sample(stratified(pixel, 41.0 + float(k)), pdf);
+        float facing = dot(n, d), lit = max(dot(shaded, d), 0.0);
+        if (!(pdf > 0.0) || facing <= 0.0 || lit <= 0.0)
+            continue;
+        float cosine = facing / SKY_PI;
+        vec3 f = sky_radiance(d) * (lit / SKY_PI);
+        light += f / (pdf + cosine) *
+            through_by(origin, d, SUN_REACH, -1, 0xffffffffu, from_eye ? MASK_AO : MASK_SHADOW);
+    }
+    return light / float(rays);
 }
 
 // where p (normal n, owner word) was the frame before, on the same surface (the previous frame's guides within 3%
@@ -1093,10 +1466,14 @@ bool reproject(vec3 p, vec3 n, uint owner, out ivec2 q)
     q = ivec2(0);
     if (pass.history.x == 0.0)
         return false;
-    vec3 w = p - pass.previous[0].xyz, pf = pass.previous[1].xyz, pr = pass.previous[2].xyz;
-    vec3 pu = pass.previous[3].xyz;
-    float along = dot(w, pf) / dot(pf, pf);
-    vec2 was = vec2(dot(w, pr) / dot(pr, pr), dot(w, pu) / dot(pu, pu)) / along;
+    // (the weapon's: where it is in this frame's view, its own projection, is where it was in the view the frame
+    // before; its distance from the eye then: carried)
+    bool weapon = first_person(owner);
+    vec3 w = p - (weapon ? pass.camera[0].xyz : pass.previous[0].xyz);
+    float along;
+    vec2 was = weapon ? camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, w,
+        tangents(owner, pass.camera[2].w), along) :
+        camera_screen(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz, w, 1.0, along);
     vec2 plow = vec2(pass.previous_corners.xy), phigh = vec2(pass.previous_corners.zw);
     vec2 at = plow + (was + 1.0) * 0.5 * (phigh - plow);
     if (!(along > 0.0 && all(greaterThanEqual(at, plow)) && all(lessThan(at, phigh))))
@@ -1108,11 +1485,31 @@ bool reproject(vec3 p, vec3 n, uint owner, out ivec2 q)
         dot(unfold(unpackSnorm2x16(before.x)), n) >= 0.906 && before.w == owner;
 }
 
+// the frame before's pixel q permuted (Wyman and Panteleev's permutation sampling, as RTXDI's temporal resampling
+// has it: q + o, its low two bits of x and y flipped, less o; o a 4x4 offset drawn once a frame, the same for every
+// pixel, so the map is one-to-one): a pixel's history taken from a pixel near where it was, a different one each
+// frame, where that pixel was on the same surface (the owner, the normal within 25 degrees, the distance within
+// 3%: reproject's test); else q. DLSS Ray Reconstruction's guide asks for the temporal reuse randomized: each pixel
+// reusing its own history alone keeps the same sample in it for many frames, which the denoiser takes for signal
+ivec2 permuted_before(ivec2 q, vec3 p, vec3 n, uint owner, uint salt)
+{
+    if (first_person(owner))
+        return q;
+    uint r = pcg4d(uvec4(uint(pass.history.y), salt, 0x5045524du, 0u)).x;
+    ivec2 o = ivec2(int(r & 3u), int((r >> 2) & 3u));
+    ivec2 at = ((q + o) ^ ivec2(3)) - o;
+    if (any(lessThan(at, pass.previous_corners.xy)) || any(greaterThanEqual(at, pass.previous_corners.zw)))
+        return q;
+    uvec4 before = texelFetch(previous_inputs, at, 0);
+    float was_distance = uintBitsToFloat(before.z), now_distance = length(p - pass.previous[0].xyz);
+    bool same = (before.y & INPUT_PRESENT) != 0u && abs(was_distance - now_distance) <= 0.03 * now_distance &&
+        dot(unfold(unpackSnorm2x16(before.x)), n) >= 0.906 && before.w == owner;
+    return same ? at : q;
+}
+
 uint seed(ivec2 pixel, uint salt)
 {
-    uint h = uint(pixel.x) * 1973u + uint(pixel.y) * 9277u + uint(pass.history.y) * 26699u + salt * 0x9e3779b9u;
-    hash_next(h);
-    return h;
+    return pcg4d(uvec4(uvec2(pixel), uint(pass.history.y), salt)).x;
 }
 
 // EMITTER_VISIBILITY's texel
@@ -1123,8 +1520,7 @@ vec4 emitter_visibility(ivec2 at)
     float size = 1.0 / pass.emitter_grid.w;
     vec3 low = pass.emitter_grid.xyz + c * size;
     emitter_cell_read(pass.emitter_bases.y + (EMITTER_CELL_GROUPS / 2) * cell);
-    uint h = uint(cell) * 9277u + uint(at.x) * 1973u + 0x2545u;
-    hash_next(h);
+    uint h = pcg4d(uvec4(uint(cell), uint(at.x), 0u, 0x2545u)).x;
     vec4 shares = vec4(0.0);
     for (int k = 0; k < 4; k++)
     {
@@ -1164,8 +1560,62 @@ vec4 emitter_visibility(ivec2 at)
     return shares;
 }
 
-// (LT_INDIRECT: the indirect light's and reflections' kernel instead, its own main: lt/indirect.glsl)
+// ---------- the denoisers' guides (GUIDES; xgpu_vulkan_lt.h's struct xgpu_vulkan_lt_guides)
+
+// GUIDE_VIEW: a guide's texel as light the surfaces show (control.z: 0 its light as it is; 1 its alpha's hit
+// distance, d / 32 world units grey, a miss's and none black)
+vec3 guide_shown(vec4 t, int how)
+{
+    if (how == 1)
+        return vec3(t.a >= GUIDE_FAR || t.a <= 0.0 ? 0.0 : t.a / 32.0);
+    return max(t.rgb, vec3(0.0));
+}
+
+#ifndef LT_INDIRECT
+#include "material.glsl"
+
+// the main draw's guides before its light is known: the light 0 (a pixel with no surface keeps it); the surface's
+// material, evaluated once (lt/material.glsl) where the pixel's primary ray meets the structure at the pixel's own
+// distance (its inputs'), its footprint the neighbouring pixels' rays'; 0 elsewhere (an object's, the sky's, a
+// shader with no evaluation yet)
+void guides_write(ivec2 pixel, uvec4 words, bool present)
+{
+    if ((pass.control.w & GUIDES) == 0)
+        return;
+    guide_direct = vec4(0.0);
+    guide_diffuse_albedo = vec4(0.0);
+    guide_specular_albedo = vec4(0.0);
+    guide_emission = vec4(0.0);
+    if (!present || words.w != 0u)
+        return;
+    vec3 origin = pass.camera[0].xyz, d = pixel_ray(pixel, words.w);
+    float distance = uintBitsToFloat(words.z);
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, scene, 0u, 1u, origin, 0.0, d, distance * 1.01 + 0.05);
+    while (rayQueryProceedEXT(q))
+    {
+        if (alpha_passes(q, d, vec2(0.0, pixel_angle())))
+            rayQueryConfirmIntersectionEXT(q);
+    }
+    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT ||
+        abs(rayQueryGetIntersectionTEXT(q, true) - distance) > distance * 0.01 + 0.02)
+        return;
+    Material m = material_hit(q, origin, d, pixel_ray(pixel + ivec2(1, 0), words.w),
+        pixel_ray(pixel + ivec2(0, 1), words.w),
+        normalize(camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz)), pass.owners.y);
+    if (!m.known)
+        return;
+    guide_diffuse_albedo = vec4(m.diffuse, 1.0);
+    guide_specular_albedo = vec4(m.specular, m.mask);
+    guide_emission = vec4(m.emission, 1.0);
+}
+#endif
+
+// (LT_INDIRECT: the indirect light's and reflections' kernel instead, its own main: lt/indirect.glsl; the unified
+// direct light's list, grid and samplers with it, its main left out, for the hits' light: di.glsl's di_hit_light)
 #ifdef LT_INDIRECT
+#include "material.glsl"
+#include "di.glsl"
 #include "indirect.glsl"
 #elif defined(LT_DI)
 // (the default; HALO_LT_DI=old off: the unified direct light's kernel, its own main)
@@ -1191,12 +1641,12 @@ void main()
     vec3 shaded = unfold(unpackSnorm2x16(texelFetch(guides, pixel, 0).x));
     if (dot(shaded, shaded) < 0.5 || dot(shaded, n) < 0.0)
         shaded = n;
-    vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
-    vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
-    vec3 ray = normalize(pass.camera[1].xyz + pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y);
-    vec3 p = pass.camera[0].xyz + ray * uintBitsToFloat(words.z);
+    vec3 p = pixel_point(pixel, words);
     bool present = (words.y & INPUT_PRESENT) != 0u;
     int receiver = int(words.w);
+    // (the weapon's pixel: its rays from the eye, ray_origin; its own toward the lights from its point, weapon_here)
+    from_eye = present && first_person(words.w);
+    weapon_here(p, n);
     if ((pass.control.w & COPY) != 0)
     {
         vec4 mean = texelFetch(history_image, pixel, 0);
@@ -1216,6 +1666,20 @@ void main()
     }
     if ((pass.control.w & FINAL) != 0)
     {
+        // (GUIDE_VIEW: the guide bound there, the whole light, the lightmap's left out)
+        if ((pass.control.w & GUIDE_VIEW) != 0)
+        {
+            // (control.z's 16: the guide at half resolution, the bounce's; 15 its texel as it is)
+            vec4 t = texelFetch(history_image, (pass.control.z & 16) != 0 ? pixel / 2 : pixel, 0);
+            int how = pass.control.z & 15;
+            // (the material check's: its alpha as grey (32), or its colour with an alpha of 1 (64))
+            if ((pass.control.z & 32) != 0)
+                t = vec4(t.aaa, 1.0);
+            else if ((pass.control.z & 64) != 0)
+                t.a = 1.0;
+            result = how == 15 ? t : vec4(guide_shown(t, how), 1.0);
+            return;
+        }
         result = vec4(texelFetch(history_image, pixel, 0).rgb - (present && receiver == 0 ? sun_cmax(n) : vec3(0.0)),
             (pass.lights.z & LIGHTS_REAL) != 0 ? 1.0 : 0.0);
         return;
@@ -1234,7 +1698,7 @@ void main()
         vec3 q;
         if (r.tri >= 0 && r.w > 0.0)
         {
-            target = luminance_of(emitter_light(p, n, shaded, r.tri, r.ab, q)) * emitter_visible(p, n, q, receiver);
+            target = luminance_of(emitter_light(p, n, shaded, r.tri, r.ab, q) * emitter_visible(p, n, q, receiver));
             w_sum = target * r.w;
         }
         if (target <= 0.0)
@@ -1246,8 +1710,8 @@ void main()
             before.m = min(before.m, max(EMITTER_M_CAP - r.m, 0.0));
             float before_target = 0.0;
             if (before.tri >= 0 && before.m > 0.0 && before.w > 0.0)
-                before_target = luminance_of(emitter_light(p, n, shaded, before.tri, before.ab, q)) *
-                    emitter_visible(p, n, q, receiver);
+                before_target = luminance_of(emitter_light(p, n, shaded, before.tri, before.ab, q) *
+                    emitter_visible(p, n, q, receiver));
             emitter_reservoir_merge(r, w_sum, target, before, before_target, random(h));
         }
         r.w = r.tri >= 0 && target > 0.0 && r.m > 0.0 ? w_sum / (r.m * target) : 0.0;
@@ -1278,6 +1742,7 @@ void main()
         return;
     }
     result = vec4(0.0);
+    guides_write(pixel, words, present);
     if (!present)
         return;
     vec3 lit = pass.control.y != 0 && (pass.lights.z & LIGHTS_FLASHLIGHT) != 0 ?
@@ -1361,7 +1826,7 @@ void main()
             if (r.tri >= 0 && target > 0.0 && r.m > 0.0)
             {
                 vec3 f = emitter_light(p, n, shaded, r.tri, r.ab, q);
-                lit += f * (w_sum / (r.m * target)) * (shadow ? emitter_visible(p, n, q, receiver) : 1.0);
+                lit += f * (w_sum / (r.m * target)) * (shadow ? emitter_visible(p, n, q, receiver) : vec3(1.0));
             }
         }
         else
@@ -1387,6 +1852,12 @@ void main()
         bool fresh = (pass.control.w & (RESET | GRADIENT)) == RESET || !reproject(p, n, words.w, q);
         lit += sun_cmax(n) - sun_share(p, n, pixel, fresh ? SUN_FIRST : 1);
     }
+    // (lit live: the visible sky's direct light, sky_direct)
+    if ((pass.lights.z & LIGHTS_REAL) != 0)
+    {
+        bool fresh = (pass.control.w & (RESET | GRADIENT)) == RESET || !reproject(p, n, words.w, q);
+        lit += sky_direct(p, n, shaded, pixel, fresh ? max(SUN_FIRST, SKY_RAYS) : SKY_RAYS);
+    }
     // (lit live: the objects' own lamps, a Pelican's bay lit by its strips)
     if ((pass.lights.z & LIGHTS_REAL) != 0 && pass.emitter_bases.w > 0)
     {
@@ -1405,5 +1876,8 @@ void main()
     count = min(count + 1.0, float(pass.control.x));
     mean += (lit - mean) / count;
     result = vec4(mean, count);
+    // (the guide: this frame's sample, before the count's mean)
+    if ((pass.control.w & GUIDES) != 0)
+        guide_direct = vec4(lit, 1.0);
 }
 #endif

@@ -22,6 +22,7 @@ again at each "reload" request.
 #include "host_render_replay.h"
 #include "host_render_stream.h"
 #include "xgpu_vulkan.h"
+#include "xgpu_vulkan_dlss.h"
 #include "xgpu_vulkan_denoise.h"
 #include "xgpu_vulkan_lt.h"
 #include "xgpu_vulkan_lt_lights.h"
@@ -30,6 +31,9 @@ again at each "reload" request.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 /* ---------- what the host gives the backend, here */
 
@@ -158,8 +162,16 @@ static float vulkan_half(uint16_t half)
 /* the "sample" and "light" views' fields */
 static const char *const vulkan_light_view_names[4] = { "r", "g", "b", "a" };
 
+/* "guide_<name>[.a]": a guide of the light pass's (xgpu_vulkan_lt.h), shown by HALO_LT_GUIDE_VIEW, its raw texels */
 static const char *vulkan_view_setting(const char *name)
 {
+	static char guide[96];
+
+	if (name && !strncmp(name, "guide_", 6) && name[6] && strlen(name) < sizeof(guide) - 20)
+	{
+		snprintf(guide, sizeof(guide), "HALO_LT_GUIDE_VIEW=%s", name + 6);
+		return guide;
+	}
 	return name && (!strcmp(name, "denoise") || !strcmp(name, "sample") || !strcmp(name, "light")) ?
 		"HALO_LT_DENOISE_PROBE=1" : NULL;
 }
@@ -175,6 +187,17 @@ static int vulkan_view_read(const char *name, struct host_render_replay_view *vi
 	uint16_t *halves;
 
 	memset(view, 0, sizeof(*view));
+	/* (a guide: its texels as the pass drew them, r g b a) */
+	if (name && !strncmp(name, "guide_", 6))
+	{
+		if (!xgpu_vulkan_lt_guide_view_read(&view->values, &width, &height))
+			return 0;
+		view->width = width;
+		view->height = height;
+		view->fields = 4;
+		view->names = vulkan_light_view_names;
+		return 1;
+	}
 	if (which < 0 || !xgpu_vulkan_denoise_probe_read(which, &halves, &width, &height))
 		return 0;
 	view->values = malloc((size_t)width * height * fields * sizeof(float));
@@ -229,8 +252,11 @@ static const struct host_render_replay_platform vulkan_platform =
 	.view_read = vulkan_view_read,
 	.view_setting = vulkan_view_setting,
 	.lt_checkpoint = vulkan_lt_checkpoint,
+	.denoiser = xgpu_vulkan_dlss_lt_denoiser,
 	/* (debug: the light list built again by the light-list unit) */
 	.lt_lights_take = xgpu_vulkan_lt_lights_take,
+	/* (an image or buffer the device had no memory for: the replay fails) */
+	.failed = xgpu_vulkan_failed,
 };
 
 int main(int argc, char *argv[])
@@ -242,6 +268,27 @@ int main(int argc, char *argv[])
 	every so many frames; port/tools/replay's host_pass_times) */
 	if (getenv("HALO_PASS_TIMES") && atoi(getenv("HALO_PASS_TIMES")) > 0)
 		host_pass_times = atoi(getenv("HALO_PASS_TIMES"));
+#ifndef _WIN32
+	/* (DLSS: the replay's own build's module beside it (configure.py
+	--dlss), never the machine's player's add-on, which may be of another
+	build: the add-ons' folder the replay's own, where no add-on is) */
+	{
+		char self[4096];
+		ssize_t length = readlink("/proc/self/exe", self, sizeof(self) - 1);
+		char *slash;
+
+		if (length > 0)
+		{
+			self[length] = 0;
+			slash = strrchr(self, '/');
+			if (slash)
+			{
+				*slash = 0;
+				setenv("HALO_DLSS_ADDON_FOLDER", self, 0);
+			}
+		}
+	}
+#endif
 	/* (the pipeline cache beside the recording, as Metal's archive is) */
 	for (index = 1; index < argc; index++)
 	{

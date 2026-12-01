@@ -5,35 +5,38 @@ render thread's decoder played it (port/android/host/host_render_record.h). Ever
 the replay's: the Vulkan backend and the light pass's C (port/linux/vulkan, xgpu_spirv.c), its shaders (lt/*.glsl:
 sent by run, or the build's own), the replay itself (port/tools/replay), and, once a recording carries LT_INPUTS,
 the light list (lt_lights_build.c, rebuilt in the replay by --unit). So a recording is valid for every build whose
-game side is the same, and one recording serves every helper:
+render side is the same, and one recording serves every helper:
 
     ~/goat-rig/rt2-bench/shared/<moment>[-classic][-at<s>][-s<settings>]@<key>/   (meta.json, manifest.json, used)
 
-<key> is game_key(): a hash of the build's commit tree, every file but GAME_SIDE_EXCLUDED's (the replay side above,
-docs, the workbench's own tools), and the platform (linux, windows). The id's other parts are the recipe: the
-moment, --setting-off, --at and record's --set (the moment's own staging, tools/rt2_clips.py's MOMENTS entry and
-settings, is hashed into the key too, since rt2_clips.py itself is excluded from the tree's part).
+<key> is game_key(): a hash of the build's commit tree, every file but NOT_RENDER_SIDE's, and the platform (linux,
+windows). The id's other parts are the recipe: the moment, --setting-off, --at and record's --set (the moment's own
+staging, tools/rt2_clips.py's MOMENTS entry and settings, is hashed into the key too, as tools/ is left out).
 
-A recording is STALE (a new key, recorded again) when any of these change: the game's C (the guest, the host up to
-the decoder: lt_lights.c's gather, lt_emitters.c, world_rt.c, dynamic_lights.c, the stream's format xgpu_stream.h,
-the recorder, lt_lights.h / lt_lights_inputs.h's record layouts), the game's assets and their tools, the moment's
-staging, the recipe. NOT stale: the shaders, the backend's C, the replay, lt_lights_build.c (a recording with
-LT_INPUTS: replayed with --unit, else the light list plays as recorded), the docs and the workbench's Python. Not in
-the key (each host's own, so recordings stay per host): the maps and the MCC import's data on the host.
+The rule: a recording is refused only when it may no longer drive the replay faithfully, that is when the render
+stream's format or what the game writes into it may have changed. So the key is the whole game side less an explicit
+list of areas known not to touch the stream (NOT_RENDER_SIDE): the replay side (the shaders, the backend's C,
+xgpu_spirv.c, the replay, lt_lights_build.c: a recording with LT_INPUTS is replayed with --unit, else the light list
+plays as recorded), bots and AI, menus and their assets, audio, networking, saves, the tools and the docs. Anything
+else re-keys, an unlisted new file included (correctness first: a stale recording must never replay), so a file that
+mixes render code with other work keys: port_config.c (render settings' defaults beside everyone's), the game's
+rasterizer and render code, d3d8_device.c, xgpu_stream*, the recorder, render_prepared.c, world_rt*, lt_lights.c,
+lt_emitters.c, dynamic_lights*, the materials, the game's other assets. Not in the key (each host's own, so
+recordings stay per host): the maps and the MCC import's data on the host.
 
 One limit of the rule: the backend names the guest memory it reads (host_render_record_note), so a backend change
 that reads guest memory it did not read before needs a new recording (the replay then fails to find it). Pass
 `--name` to keep a private recording as before, or record with a new --set to get a new id.
 
-record: a valid shared recording is reused (0 s); else copied from another Linux rig that has it (rsync between the
-rigs), else recorded (into a part folder renamed when done; a second helper recording the same id waits for the
+record: a valid shared recording is reused (0 s); else recorded (into a part folder renamed when done; a second helper recording the same id waits for the
 first). Afterwards the host's shared recordings are collected to its budget (MIN_FREE_GB, MAX_SHARED_GB): the least
 recently used first, never one used in the last hour.
 
 --host auto (verify, run, view, reference, terms, triage's default): each host probed at once (one ssh each): the
 5900X only when its owner is not playing (checked again before every replay: rt2_bench.owner_check), bosgame only
 with no game in the VM; its replays now (drawing or queued for goat-rig's 3 picture slots), a measuring run's lock,
-whether it has the build and the recording. The host taken is the one where the command should end soonest
+whether it has the build and the recording (one a Linux rig holds is copied to it, the VM too, checked on arrival:
+tools/rt2_bench_copy.py). The host taken is the one where the command should end soonest
 (score(): an exact try's time alone on that GPU, longer for each replay sharing it as measured, times the command's
 work, plus a copy or a build first).
 """
@@ -44,6 +47,7 @@ import concurrent.futures
 import hashlib
 import inspect
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -62,16 +66,99 @@ MIN_FREE_GB = {"5900x": 60, "omarchy": 60, "bosgame": 15}
 MAX_SHARED_GB = {"5900x": 40, "omarchy": 40, "bosgame": 12}
 RECENT_SECONDS = 3600  # (a recording used within this is never collected)
 
-# the files whose change leaves a recording valid: downstream of the recorder (the replay side), or no code
-GAME_SIDE_EXCLUDED = (
-    "port/linux/vulkan/*",  # the backend, the light pass's C and GLSL, the denoiser, DLSS (but see the next)
+# the denoiser: a recording made with DLSS Ray Reconstruction is replayed with it, never with ours (rt2_bench.py's
+# denoiser_checked; a replay of a build without the DLSS add-on fell back to ours silently and was watched as RR)
+RR_SAID = "denoised and upscaled by NVIDIA DLSS Ray Reconstruction"  # (the game's log: xgpu_vulkan_dlss.c)
+DENOISER_ENV = "HALO_REPLAY_DENOISER"  # (the replay refuses to start on another: host_render_replay.c)
+
+
+def denoiser_env(recorded):
+    """the replay's own setting for a recording whose game drew with the recorded denoiser ("rr" or None)"""
+    return [f"{DENOISER_ENV}=rr"] if recorded == "rr" else []
+
+
+# what each command measures, which decides its denoiser on a recording the game drew with Ray Reconstruction:
+# "picture", the denoised picture (it must be RR's, as the game showed it: the replay refuses another); "sample", the
+# light upstream of any denoiser (the reference's and the terms' sample, triage's probes: our denoiser's views, which
+# RR has none of), drawn with ours by design and said so. Any command not listed is a picture command; nothing a
+# command is given changes its row
+JOB_MEASURES = {"record": "picture", "verify": "picture", "run": "picture", "view": "picture",
+                "reference": "sample", "terms": "sample", "triage": "sample"}
+NO_DLSS = "HALO_VULKAN_NO_DLSS=1"  # (the replay's DLSS add-on not loaded: ours denoises)
+OPT_OUT = f"{DENOISER_ENV}=ours"  # (ours on purpose, though the recording's game log says RR: host_render_replay.c)
+ANY = f"{DENOISER_ENV}=any"  # (whatever the replay has: a classic recording, no light pass to denoise)
+OURS_BY_DESIGN = "ours (by design: this job measures the undenoised sample)"
+
+
+def job_denoiser(what, recorded):
+    """the denoiser a command's replay must draw a recording with ("rr", "ours", or None: any) and the replay's own
+    settings for it (JOB_MEASURES)"""
+    if recorded != "rr":
+        return None, []
+    if JOB_MEASURES.get(what, "picture") == "sample":
+        # (the replay itself refuses ours on a recording its game log says was RR's unless told: OPT_OUT)
+        return "ours", [NO_DLSS, OPT_OUT]
+    return "rr", denoiser_env("rr")
+
+
+def job_denoiser_refusal(wanted, info):
+    """why a replay may not serve a command that wants the denoiser wanted (job_denoiser's); None: it may"""
+    if wanted == "ours":
+        have = info.get("denoiser")
+        if not have or not have.startswith("ours"):
+            return (f"this job measures the undenoised sample, drawn with our denoiser's views; this replay has "
+                    f"{have or 'no denoiser said'}")
+        return None
+    return denoiser_refusal(wanted, info)
+
+
+def denoiser_refusal(wanted, info):
+    """why a replay (its info reply) may not draw a recording whose game drew with the wanted denoiser (None: it
+    may): a recording made with Ray Reconstruction needs a replay with it, never a silent fallback to ours"""
+    if wanted != "rr":
+        return None
+    have = info.get("denoiser")
+    if have is None:
+        return ("the recording was made with DLSS Ray Reconstruction; this replay does not say its denoiser "
+                f"(built before it did, or it did not start: {info.get('error', 'no denoiser in its info')})")
+    if have != "rr":
+        return f"the recording was made with DLSS Ray Reconstruction; this replay has {have}"
+    return None
+
+# what leaves a recording valid: the replay side (downstream of the recorder) and the game's known non-render areas.
+# Every other file keys a recording, so a file nobody listed (a new render file among them) re-keys by default.
+NOT_RENDER_SIDE = (
+    # the replay side: rebuilt or re-run by the replay from the recording
+    "port/linux/vulkan/*",  # the backend, the light pass's C and GLSL, the denoiser, DLSS (but see RENDER_SIDE_KEPT)
     "port/tools/replay/*",
-    "port/linux/src/xgpu_spirv.c", "port/linux/src/xgpu_spirv.h",  # (the backend's shader translation)
+    "port/linux/src/xgpu_spirv.*", "port/linux/src/xgpu_msl.*",  # (the backends' shader translation)
     "port/linux/game/lt_lights_build.c",  # (the light-list unit: rebuilt by the replay from LT_INPUTS)
-    "docs/*", "*.md", ".github/*",
-    "tools/rt2_*", "tools/test_rt2_*", "tools/rig/*", "tools/scorecard/*", "tools/rt_truth/*",
+    "port/linux/game/lt_sky_fill.h",  # (its sun/fill bound, which only it and the backend read)
+    # bots and AI
+    "source/ai/*", "port/linux/game/bots*", "port/assets/bots/*",
+    # menus and their assets
+    "port/linux/game/menu_*", "port/linux/src/menu_*", "port/linux/include/menu_*", "port/linux/include/halo_menus.h",
+    "port/assets/menus/*", "tools/port_settings.py",
+    # audio
+    "source/sound/*", "port/assets/sounds/*", "port/linux/src/dsound_*", "port/linux/src/acoustic.*",
+    "port/linux/src/hrtf_sofa.*", "port/linux/src/voice_audio.*", "port/linux/game/acoustic_game.c",
+    "port/linux/game/hit_sounds.*", "port/linux/game/mod_sounds.c", "port/linux/game/mcc_audio.c",
+    "port/linux/game/mcc_vorbis.*", "port/linux/game/royale_audio.*", "port/linux/game/coop_sound_sync.*",
+    "port/third_party/opus/*", "port/third_party/libvorbis/*", "port/third_party/libogg/*",
+    "port/third_party/celt/*", "port/third_party/stb_vorbis/*",
+    # networking
+    "source/networking/*", "port/linux/game/network_*", "port/linux/game/matchmaking.*",
+    "port/linux/game/mcc_network.*", "port/linux/game/mcc_load_network*", "port/linux/game/server_*",
+    "port/linux/src/p2p*", "port/linux/src/posix_net.c", "port/linux/src/posix_server.*", "port/linux/src/server_*",
+    "port/linux/src/xnet.c", "port/linux/src/master_list.*", "port/assets/network/*", "port/assets/server_ui/*",
+    "port/third_party/miniupnpc/*", "port/third_party/kcp/*",
+    # saves
+    "source/saved games/*", "port/linux/src/saved_game_*", "port/linux/game/checkpoint_history.*",
+    "port/linux/game/mcc_checkpoint.*",
+    # tools and docs (the moment's staging, tools/rt2_clips.py, is hashed into the key apart: recipe_hash)
+    "tools/*", "docs/*", "website/*", ".github/*", "*.md",
 )
-GAME_SIDE_KEPT = (  # (in port/linux/vulkan, yet the game's: the window's guest and host halves, the imports)
+RENDER_SIDE_KEPT = (  # (in port/linux/vulkan, yet the game's: the window's guest and host halves, the imports)
     "port/linux/vulkan/guest_vulkan.c", "port/linux/vulkan/host_vulkan.c", "port/linux/vulkan/host_imports.list",
 )
 
@@ -83,7 +170,7 @@ def say(*words):
 # ---------- the recording's key
 
 def game_key(tree, platform, excluded, kept):
-    """the game side's hash: `git ls-tree -r` lines ("<mode> <type> <object>\\t<path>"), those whose path is
+    """the render side's hash: `git ls-tree -r` lines ("<mode> <type> <object>\\t<path>"), those whose path is
     excluded (and not kept) left out, and the platform; 12 hex digits (its source runs on the rigs: KEY_SCRIPT)"""
     import fnmatch as _fnmatch
     import hashlib as _hashlib
@@ -143,13 +230,13 @@ print(game_key(tree, {platform!r}, {excluded!r}, {kept!r}))
 """
 
 
-def key_command(host, ref, mirror=False):
+def key_command(host, ref, mirror=False, platform=None):
     """a bash line printing '<sha> <key>' for the ref's build worktree (on the host's builder), or nothing; mirror:
     the ref's commit in the host's mirror instead (a guess for a ref not built there: goat-rig build fetches
-    first)"""
+    first); platform: the key for another platform's game than the host's (a recording copied from another rig)"""
     source = inspect.getsource(game_key)
-    script = KEY_SCRIPT.format(source=source, platform=platform_of(host), excluded=GAME_SIDE_EXCLUDED,
-                               kept=GAME_SIDE_KEPT)
+    script = KEY_SCRIPT.format(source=source, platform=platform or platform_of(host), excluded=NOT_RENDER_SIDE,
+                               kept=RENDER_SIDE_KEPT)
     if mirror:
         git = "git -C ~/goat-rig/repo.git"
         names = " ".join(shlex.quote(n) for n in (f"refs/heads/{ref}", f"refs/remotes/origin/{ref}", ref))
@@ -162,11 +249,33 @@ def key_command(host, ref, mirror=False):
             f"python3 -c {shlex.quote(script)})\"; fi")
 
 
-def key_of(host, ref, recipe):
-    """(sha, key) of the ref as built for the host; the key the recording's game side and the moment's staging"""
+def replay_from_command(host, ref):
+    """a bash line printing '<commit the ref's replay was built from> <the ref's commit in the mirror>' (each '-'
+    when unknown) on the host's builder: the commit from goat-rig build's stamp (<binary>.built-from), unknown when
+    there is none or the binary is newer than it (built some other way); the ref's commit as goat-rig build resolves
+    it (GitHub's branch as last fetched, then one pushed to the mirror, then a sha)"""
+    binary = "build/windows/halo_replay.exe" if rt2_clips.windows(host) else "build/linux_x86_64/halo_replay"
+    replay = f"~/goat-rig/builds/{tree_of(host, ref)}/{binary}"
+    names = " ".join(shlex.quote(n) for n in (f"refs/remotes/origin/{ref}", f"refs/heads/{ref}",
+                                               f"refs/remotes/{ref}", ref))
+    return (f"(r={replay}; f=-; if [ -f \"$r.built-from\" ] && [ -e \"$r\" ] && ! [ \"$r\" -nt \"$r.built-from\" ]; "
+            f"then f=$(head -c 40 \"$r.built-from\"); fi; c=-; for n in {names}; do "
+            f"x=$(git -C ~/goat-rig/repo.git rev-parse --verify -q \"$n^{{commit}}\" 2>/dev/null) && {{ c=$x; break; }}; "
+            f"done; echo \"$f $c\")")
+
+
+def replay_fresh(built_from, wanted):
+    """whether a replay built from built_from is the ref's (wanted: the ref's commit); unknown either way is not"""
+    return built_from not in (None, "", "-") and built_from == wanted
+
+
+def key_of(host, ref, recipe, platform=None):
+    """(sha, key) of the ref as built for the host; the key the recording's game side and the moment's staging;
+    platform: the same tree's key for another platform's game (a recording copied from a rig of that platform)"""
     from rt2_bench import ssh
     builder = builder_of(host)
-    line = (ssh(builder, key_command(host, ref)) if not rt2_clips.windows(builder) else "").strip()
+    line = (ssh(builder, key_command(host, ref, platform=platform)) if not rt2_clips.windows(builder) else ""
+            ).strip()
     if not line:
         raise SystemExit(f"rt2_bench: {ref} is not built for {host} (no worktree on {builder})")
     sha, key = line.split()
@@ -263,6 +372,15 @@ def parse_id(name):
         elif flag.startswith("s"):
             sets = flag[1:]
     return moment, classic, at, sets, key, gen
+
+
+def shared_name(name):
+    """the shared recording a --name (or triage --classic) names, "<id>" or "shared/<id>" (its folder under
+    SHARED: a moment's own, a -classic one), else None (a private recording's folder)"""
+    if not name:
+        return None
+    rid = name[len("shared/"):] if name.startswith("shared/") else name
+    return rid if "/" not in rid and parse_id(rid) else None
 
 
 def generation(name, rid):
@@ -395,20 +513,11 @@ def listed(host, m):
         pass
 
 
-def copy(source, dest, rid):
-    """a shared recording copied between two Linux rigs (rsync from the destination: the rigs reach each other),
-    into a part folder renamed when whole; the copy's manifest says where it came from"""
-    from rt2_bench import ssh
-    if rt2_clips.windows(source) or rt2_clips.windows(dest):
-        raise SystemExit("rt2_bench: recordings are copied between the Linux rigs only (the VM records its own)")
-    part = f".{rid}.part-{int(time.time())}"
-    target = rt2_clips.rig_target(source)
-    ssh(dest, f"set -e; mkdir -p ~/{SHARED}; rsync -a --exclude verify-* --exclude cache "
-              f"{shlex.quote(target)}:{SHARED}/{shlex.quote(rid)}/ ~/{SHARED}/{part}/; "
-              f"cd ~/{SHARED}/{part} && python3 -c \"import json; m = json.load(open('manifest.json')); "
-              f"m['copied_from'] = '{source}'; json.dump(m, open('manifest.json', 'w'))\" && touch used && "
-              f"cd .. && (mv -T {part} {shlex.quote(rid)} 2>/dev/null || rm -rf {part})")
-    collect(dest, keep=(rid,))
+def copy(source, dest, name):
+    """a recording (a private one's name under rt2-bench, or shared/<id>) copied from a Linux rig to another rig or
+    into the VM, its files' sizes and hashes, header and key checked on arrival (tools/rt2_bench_copy.py)"""
+    import rt2_bench_copy
+    return rt2_bench_copy.copy(name, source, dest)
 
 
 # ---------- the hosts: probed, chosen
@@ -423,6 +532,9 @@ def probe_script(host, refs):
                   "2>/dev/null | head -1 | tr -d '\\r ')\""]
         for ref in refs:
             lines.append(f"test -f ~/{rt2_clips_replay(host, ref)} && echo \"built {ref}\"")
+            # (the commit of the replay copied into the VM: its stamp copied with it)
+            lines.append(f"echo \"copied {ref} $(head -c 40 ~/{rt2_clips_replay(host, ref)}.built-from 2>/dev/null "
+                         f"|| echo -)\"")
     else:
         # (the replays drawing (argv0 halo_replay) or queued for one of the GPU's 3 picture slots: each replay's
         # outermost script once, its wrappers not counted again; the larger of the two counts)
@@ -438,6 +550,7 @@ def probe_script(host, refs):
                   "for j in ~/goat-rig/rt2-bench/keep/*.json; do [ -S \"${j%.json}.sock\" ] || continue; b=idle; "
                   "[ -e \"${j%.json}.busy\" ] && b=busy; echo \"kept $b $(cat \"$j\")\"; done"]
         for ref in refs:
+            lines.append(f"echo \"from {ref} $( {replay_from_command(host, ref)})\"")
             lines.append(f"if test -x ~/{rt2_clips_replay(host, ref)}; then echo \"built {ref}\"; "
                          f"echo \"key {ref} $({key_command(host, ref)})\"; "
                          f"else echo \"key {ref} $({key_command(host, ref, mirror=True)})\"; fi")
@@ -456,12 +569,17 @@ def probe(host, refs):
     """the host's state for choose(): replays, util, game, lock, built refs, keys, have (shared ids), named"""
     from rt2_bench import ssh
     state = {"host": host, "replays": 0, "util": 0.0, "game": "", "lock": "free", "built": set(), "keys": {},
-             "have": set(), "named": set(), "kept": [], "error": None}
+             "lkeys": {},
+             "have": set(), "named": set(), "kept": [], "from": {}, "copied": {}, "error": None}
     try:
         text = ssh(host, probe_script(host, refs))
         if rt2_clips.windows(host):
             # (the Windows builds' keys: their worktrees are on the builder)
-            keys = ssh(builder_of(host), "\n".join(f"echo \"key {ref} $({key_command(host, ref)})\"" for ref in refs))
+            # (and the same tree's Linux key: a Linux rig's shared recording of it, copied into the VM, serves too)
+            keys = ssh(builder_of(host), "\n".join(f"echo \"key {ref} $({key_command(host, ref)})\"\n"
+                                                    f"echo \"lkey {ref} $({key_command(host, ref, platform='linux')})\"\n"
+                                                    f"echo \"from {ref} $( {replay_from_command(host, ref)})\""
+                                                    for ref in refs))
             text += "\n" + keys
     except (SystemExit, OSError) as error:
         state["error"] = str(error)[-200:]
@@ -481,10 +599,18 @@ def probe(host, refs):
             state["lock"] = rest.strip()
         elif word == "built":
             state["built"].add(rest.strip())
-        elif word == "key":
+        elif word in ("key", "lkey"):
             ref, _, value = rest.partition(" ")
             if value.split():
-                state["keys"][ref] = tuple(value.split()[:2])
+                state["keys" if word == "key" else "lkeys"][ref] = tuple(value.split()[:2])
+        elif word == "from":
+            ref, _, value = rest.partition(" ")
+            words = value.split()
+            if len(words) == 2:
+                state["from"][ref] = tuple(words)
+        elif word == "copied":
+            ref, _, value = rest.partition(" ")
+            state["copied"][ref] = value.strip() or "-"
         elif word == "have":
             state["have"].add(rest.strip())
         elif word == "named":
@@ -495,6 +621,13 @@ def probe(host, refs):
                 state["kept"].append({**json.loads(info), "busy": busy == "busy"})
             except ValueError:
                 pass
+    # (a replay built from another commit than its ref's, or from one unknown, is not built: it is built again)
+    for ref, copied in state["copied"].items():
+        if ref in state["from"]:
+            state["from"][ref] = (copied, state["from"][ref][1])
+    for ref in refs:
+        if not replay_fresh(*state["from"].get(ref, (None, None))):
+            state["built"].discard(ref)
     # (an idle kept replay is no load)
     state["replays"] = max(0, state["replays"] - sum(1 for k in state["kept"] if not k["busy"]))
     return state
@@ -520,8 +653,8 @@ def score(state, needs, work=1):
             continue
         if need[0] == "built":
             s += BUILD_SECONDS
-        elif need[0] == "shared" and need[1] != "?" and state["copyable"].get(need):
-            s += COPY_SECONDS
+        elif need[0] in ("shared", "shared-named", "named") and need[1] != "?" and state["copyable"].get(need):
+            s += COPY_SECONDS[host]
         else:
             return None  # (a recording it cannot be given, or no guess of its key: not sent there on spec)
     return s
@@ -534,7 +667,8 @@ def score(state, needs, work=1):
 ALONE = {"5900x": 9.3, "omarchy": 35.0, "bosgame": 19.7}
 OVERHEAD = {"5900x": 2.0, "omarchy": 3.0, "bosgame": 8.0}
 SLOWER = {"5900x": 0.4, "omarchy": 1.2, "bosgame": 0.7}
-COPY_SECONDS = 50.0  # (1.8 GB rig to rig, rsync: 50 s measured 5900X to omarchy)
+COPY_SECONDS = {"5900x": 50.0, "omarchy": 50.0, "bosgame": 110.0}  # (1.8 GB rig to rig: 50 s measured 5900X to
+# omarchy; 2.0 GB from the 5900X into the VM through omarchy and its host, hashed at both ends: 106 s measured)
 BUILD_SECONDS = 30.0  # (the replay built warm)
 LOCK_SECONDS = 60.0
 WARM_SECONDS = 3.0  # (run, a kept replay's try from its checkpoint)
@@ -549,7 +683,20 @@ def why(state):
         return ("a game in the VM: " if rt2_clips.windows(state["host"]) else "its owner is playing: ") + \
             state["game"][:60]
     return "lacks " + ", ".join(n[1] for n in state["needs"] if n not in state["ready"] and n[0] != "built") + \
-        " and no rig can copy it"
+        " and no Linux rig holds it to copy"
+
+
+def holds(other, need, state):
+    """whether the probed rig other holds what need asks of state's host: that very shared folder (shared-named),
+    a private folder (named), or a generation of a shared id (shared: in the VM, of the id a Linux rig records for
+    the same tree, state["alt"])"""
+    if need[0] == "shared-named":
+        return need[1] in other["have"]
+    if need[0] == "named":
+        return need[1] in other["named"]
+    if need[0] == "shared" and need[1] != "?":
+        return bool(newest(other["have"], state.get("alt", {}).get(need[1], need[1])))
+    return False
 
 
 def choose(hosts, needs_of, describe=True, work=1):
@@ -561,10 +708,10 @@ def choose(hosts, needs_of, describe=True, work=1):
         state["needs"], state["ready"] = needs_of(state)
     scored = []
     for state in states:
-        state["copyable"] = {need: True for need in state["needs"] if need[0] == "shared" and not
-                             rt2_clips.windows(state["host"]) and
-                             any(o["host"] != state["host"] and not rt2_clips.windows(o["host"]) and
-                                 newest(o["have"], need[1]) for o in states)}
+        # (what another Linux rig holds can be copied here, the VM included: tools/rt2_bench_copy.py)
+        state["copyable"] = {need: True for need in state["needs"] if any(
+            o["host"] != state["host"] and not rt2_clips.windows(o["host"]) and holds(o, need, state)
+            for o in states)}
         state["score"] = score(state, state["needs"], work)
         if state["score"] is not None:
             scored.append(state)
@@ -579,7 +726,8 @@ def choose(hosts, needs_of, describe=True, work=1):
     if not scored:
         raise SystemExit("rt2_bench: no host is eligible now: " + "; ".join(f"{s['host']} {why(s)}" for s in
                                                                          states) +
-                         ". A recording no rig has: record it once (rt2_bench.py record --moment ... --build ...)")
+                         ". A recording no Linux rig has: record it once (rt2_bench.py record --moment ... --build "
+                         "...); one a rig has is copied to the rig chosen (rt2_bench.py copy)")
     best = min(scored, key=lambda s: (s["score"], HOSTS.index(s["host"])))
     return best["host"], best, states
 
@@ -588,7 +736,8 @@ def choose(hosts, needs_of, describe=True, work=1):
 
 def needs_for(args):
     """the function choose() asks: the refs to probe (state None), else (needs, ready) for the host's state. A need
-    is ("built", ref), ("named", name) or ("shared", base id: any generation)"""
+    is ("built", ref), ("named", name), ("shared", base id: any generation) or ("shared-named", id: a shared
+    recording --name or triage --classic names, that very folder)"""
 
     def needs_of(state):
         if state is None:
@@ -600,23 +749,29 @@ def needs_for(args):
         if args.what == "triage" and args.classic and args.classic not in ("auto", "shared"):
             names.append(args.classic)
         for name in names:
-            need = ("named", name)
+            # (a shared recording named: found among the host's shared ones, that very folder)
+            rid = shared_name(name)
+            need = ("shared-named", rid) if rid else ("named", name)
             needs.append(need)
-            if name in state["named"]:
+            if (rid in state["have"]) if rid else (name in state["named"]):
                 ready.add(need)
         key = state["keys"].get(args.build)
         if args.name is None and key:
+            # (in the VM: the Linux recording of the same tree, copied there, serves as the VM's own)
+            linux = state.get("lkeys", {}).get(args.build)
+            state["alt"] = dict(zip(wanted_ids(args, key[1]), wanted_ids(args, linux[1]))) if linux else {}
             for rid in wanted_ids(args, key[1]):
                 need = ("shared", rid)
                 needs.append(need)
-                if newest(state["have"], rid):
+                if newest(state["have"], rid) or newest(state["have"], state["alt"].get(rid, rid)):
                     ready.add(need)
         elif args.name is None:
             needs.append(("shared", "?"))  # (not built there: its key unknown until it is)
-        # (run from a checkpoint: a replay kept there for this build and the recording it would use)
+        # (run from a checkpoint, and view, reference, terms and triage from the same one: a replay kept there for
+        # this build and the recording it would use)
         # (only where a replay is kept: rt2_scorecard's import may re-run python under its numpy venv)
-        if args.what == "run" and not getattr(args, "exact", False) and getattr(args, "warm", None) is None \
-                and state.get("kept"):
+        if args.what in ("run", "view", "reference", "terms", "triage") and not getattr(args, "exact", False) \
+                and getattr(args, "warm", None) is None and state.get("kept"):
             from rt2_scorecard import replay_path
             recordings = {f"goat-rig/rt2-bench/{n}/moment.hrpl" for n in names}
             if args.name is None and key:
@@ -634,7 +789,8 @@ def wanted_ids(args, tree_key):
     auto's classic one"""
     recipe = recipe_hash(args.moment)
     at = ANY_AT if args.at is None else args.at
-    ids = [shared_id(args.moment, tree_key + recipe, at=at)]
+    # (run --setting-off and the rest: the moment's classic recording, the setting off, not its ray-traced one)
+    ids = [shared_id(args.moment, tree_key + recipe, setting_off=bool(getattr(args, "setting_off", False)), at=at)]
     if args.what == "triage" and args.classic in ("auto", "shared"):
         ids.append(shared_id(args.moment, tree_key + recipe, setting_off=True, at=at))
     return ids
@@ -671,10 +827,17 @@ def resolve(args, build_fn):
 def provide(args, host, state, states, needs_of, build_fn):
     args.host = host
     if ("built", args.build) not in state["ready"]:
-        say(f"rt2_bench: building {args.build}'s replay on {host}")
+        built_from, wanted = state.get("from", {}).get(args.build, ("-", "-"))
+        say(f"rt2_bench: building {args.build}'s replay on {host}" +
+            (f" (built from {built_from[:9]}, {args.build} is {wanted[:9]})" if built_from != "-" else ""))
         build_fn(host, args.build, game=False)
         state = probe(host, [args.build])
         state["needs"], state["ready"] = needs_of(state)
+    built_from, wanted = state.get("from", {}).get(args.build, ("-", "-"))
+    if not replay_fresh(built_from, wanted):
+        raise SystemExit(f"rt2_bench: {host}'s replay of {args.build} is not its commit's (built from {built_from}, "
+                         f"{args.build} is {wanted}); not running it")
+    say(f"rt2_bench: the replay on {host} built from {built_from[:9]} ({args.build})")
     if args.name is None:
         key = state["keys"].get(args.build)
         if not key:
@@ -682,9 +845,10 @@ def provide(args, host, state, states, needs_of, build_fn):
         ids = wanted_ids(args, key[1])
         got = []
         for rid in ids:
-            name = newest(state["have"], rid)
+            alt = state.get("alt", {}).get(rid, rid)
+            name = newest(state["have"], rid) or newest(state["have"], alt)
             if not name:
-                name = bring(host, rid, [s for s in states if s["host"] != host])
+                name = bring(host, alt, [s for s in states if s["host"] != host])
             got.append(name)
             touch(host, f"{SHARED}/{name}")
         args.name = f"shared/{got[0]}"
@@ -693,29 +857,221 @@ def provide(args, host, state, states, needs_of, build_fn):
         say(f"rt2_bench: {args.what} on {host}, the recording {args.name}"
             + (f", classic {args.classic}" if args.what == "triage" and args.classic else ""))
     else:
-        missing = [n for n in state["needs"] if n[0] == "named" and n not in state["ready"]]
-        if missing:
-            raise SystemExit(f"rt2_bench: {host} has no recording {', '.join(n[1] for n in missing)} "
-                             "(record without --name for a shared one)")
+        # (a shared recording named: its folder under shared/, copied from another rig where this one has none)
+        for attr in ("name", "classic"):
+            rid = shared_name(getattr(args, attr, None)) if attr == "name" or args.what == "triage" else None
+            if not rid:
+                continue
+            if rid not in state["have"]:
+                bring_exact(host, rid, [s for s in states if s["host"] != host])
+            touch(host, f"{SHARED}/{rid}")
+            setattr(args, attr, f"shared/{rid}")
+        # (a private recording this host lacks: copied from a Linux rig that has it, checked on arrival)
+        for need in [n for n in state["needs"] if n[0] == "named" and n not in state["ready"]]:
+            sources = [s["host"] for s in states if s["host"] != host and holds(s, need, state)]
+            if not sources:
+                raise SystemExit(f"rt2_bench: {host} has no recording {need[1]}, nor does another Linux rig "
+                                 "(record without --name for a shared one)")
+            say(f"rt2_bench: {host} lacks {need[1]}: copying it from {sources[0]}")
+            copy(sources[0], host, need[1])
+
+
+# ---------- the recordings used: their stored key against the build's, however they were named
+
+# (on the rig: each named folder under ~/goat-rig/rt2-bench with every link on the way resolved (an alias, a link
+# made by hand, a shared folder that is itself a link), its manifest.json and meta.json)
+RECORDING_SCRIPT = r"""
+b=$(cd -P ~/goat-rig/rt2-bench 2>/dev/null && pwd -P)
+for n in "$@"; do
+  echo "@@name $n"
+  p=$(cd -P ~/goat-rig/rt2-bench/"$n" 2>/dev/null && pwd -P) || p=
+  echo "@@real ${p#$b/}"
+  [ -n "$p" ] || continue
+  echo "@@manifest"; cat "$p/manifest.json" 2>/dev/null; echo
+  echo "@@meta"; cat "$p/meta.json" 2>/dev/null; echo
+  echo "@@copy"; cat "$p/copy.json" 2>/dev/null; echo
+done
+"""
+
+
+def recording_command(names):
+    return f"set -- {' '.join(shlex.quote(n) for n in names)}\n{RECORDING_SCRIPT}"
+
+
+def parse_recordings(text):
+    """RECORDING_SCRIPT's output: {name: {"real": folder under rt2-bench or "", "manifest": {} | None, "meta": ...}}"""
+    found, entry, part, lines = {}, None, None, []
+
+    def close():
+        if entry is not None and part:
+            body = "\n".join(lines).strip()
+            try:
+                entry[part] = json.loads(body) if body else None
+            except json.JSONDecodeError:
+                entry[part] = None
+
+    for line in text.splitlines():
+        if line.startswith("@@name "):
+            close()
+            entry, part, lines = {"real": "", "manifest": None, "meta": None, "copy": None}, None, []
+            found[line[len("@@name "):]] = entry
+        elif line.startswith("@@real ") and entry is not None:
+            entry["real"] = line[len("@@real "):].strip()
+        elif line.strip() in ("@@manifest", "@@meta", "@@copy") and entry is not None:
+            close()
+            part, lines = line.strip()[2:], []
+        else:
+            lines.append(line)
+    close()
+    return found
+
+
+def stored_keys(entry):
+    """the keys stored with a recording: [(where, key)] from its manifest, its copy's record (a recording copied
+    from another rig: the key it was made by, tools/rt2_bench_copy.py) and its real folder's shared name"""
+    keys = []
+    manifest = entry.get("manifest") or {}
+    if manifest.get("key"):
+        keys.append(("manifest.json", str(manifest["key"])))
+    copied = entry.get("copy") or {}
+    if copied.get("key"):
+        keys.append(("copy.json", str(copied["key"])))
+    real = entry.get("real", "")
+    if real.startswith("shared/"):
+        parsed = parse_id(real.split("/", 1)[1])
+        if parsed:
+            keys.append((f"folder {real}", parsed[4]))
+    return keys
+
+
+def mismatch(name, entry, tree_key, recipe_of, key_at=None):
+    """why the recording named name may not be replayed by a build whose game side's key is tree_key, or None.
+    recipe_of(moment): the moment's staging hash; key_at(sha): a commit's game-side key (12 hex digits, or None),
+    asked only for a recording that stores no key (a play-test's or a private one: its meta.json's commit)"""
+    if not entry or not entry.get("real"):
+        return f"{name}: no such recording"
+    shown = name if entry["real"] == name else f"{name} (really {entry['real']})"
+    meta = entry.get("meta") or {}
+    manifest = entry.get("manifest") or {}
+    moment = manifest.get("moment") or meta.get("moment")
+    keys = stored_keys(entry)
+    if not keys and meta.get("sha") and key_at:
+        tree = key_at(meta["sha"])
+        if tree:
+            recipe = recipe_of(moment, meta["sha"]) if moment else ""
+            keys.append((f"meta.json's commit {meta['sha']}", tree + recipe))
+    if not keys:
+        return f"{shown}: no key stored with it (no manifest.json key, shared folder name or known commit)"
+    # (a moment's key is the tree's and the staging's; a play-test's the tree's alone)
+    wanted = tree_key + (recipe_of(moment, None) if moment else "")
+    wrong = [(where, key) for where, key in keys if key != wanted]
+    if wrong:
+        return (f"{shown}: recorded for game side {wrong[0][1]} ({wrong[0][0]}), the build's is {wanted}: a "
+                "recording from another game side draws false pictures")
+    return None
+
+
+def tree_key_at(builder, sha, platform):
+    """a commit's game-side key (12 hex digits) for platform's game, from the builder's mirror; None when the
+    mirror lacks the commit"""
+    from rt2_bench import ssh
+    script = KEY_SCRIPT.format(source=inspect.getsource(game_key), platform=platform, excluded=NOT_RENDER_SIDE,
+                               kept=RENDER_SIDE_KEPT)
+    key = ssh(builder, f"git -C ~/goat-rig/repo.git ls-tree -r {shlex.quote(sha)} 2>/dev/null | "
+                       f"python3 -c {shlex.quote(script)}", check=False).strip()
+    return key if re.fullmatch(r"[0-9a-f]{12}", key) and key != game_key("", platform, (), ()) else None
+
+
+def let_through(args, what):
+    """False without RT2_DIAGNOSE=<why>; else what (a refusal overridden) said loudly now, again when the command
+    ends and in a file beside its pictures (args.out): nothing it prints is a valid measure of the build"""
+    why = os.environ.get("RT2_DIAGNOSE", "").strip()
+    if not why:
+        return False
+    banner = (f"rt2_bench: !!!!! RT2_DIAGNOSE={why}: {what} let through. NOT A VALID MEASURE of {args.build}: "
+              "never report these numbers or pictures as the build's !!!!!")
+    import atexit
+    say(banner)
+    atexit.register(say, banner)
+    try:
+        out = Path(getattr(args, "out", None) or ".").expanduser()
+        out.mkdir(parents=True, exist_ok=True)
+        with (out / "RT2_DIAGNOSE-NOT-A-MEASURE.txt").open("a") as f:
+            f.write(banner + "\n")
+    except OSError:
+        pass
+    return True
+
+
+def refuse_mismatch(args):
+    """args.name (and triage's args.classic) checked on args.host after every link is resolved: the key stored
+    with each recording must be the build's game side's, or the command is refused. RT2_DIAGNOSE=<why> lets a
+    mismatch through for a deliberate cross-build check, said loudly"""
+    from rt2_bench import ssh
+    names = [n for n in (args.name, getattr(args, "classic", None) if args.what == "triage" else None)
+             if isinstance(n, str) and n not in ("auto", "shared")]
+    if not names:
+        return
+    found = parse_recordings(ssh(args.host, recording_command(names)))
+    builder = builder_of(args.host)
+    tree_keys = {}
+
+    def recipe_of(moment, sha):
+        return recipe_at(builder, sha, moment) if sha else recipe_hash(moment)
+
+    def check(name):
+        # (a recording is checked against the build's game side for the platform it was RECORDED on: a Linux
+        # recording copied into the VM against the build's Linux key)
+        entry = found.get(name) or {}
+        platform = next((p.get("platform") for p in (entry.get("manifest"), entry.get("copy"))
+                         if p and p.get("platform")), platform_of(args.host))
+        if platform not in tree_keys:
+            tree_keys[platform] = (key_of(args.host, args.build, "") if platform == platform_of(args.host) else
+                                   key_of(args.host, args.build, "", platform))[1]
+        return mismatch(name, found.get(name), tree_keys[platform], recipe_of,
+                        lambda sha: tree_key_at(builder, sha, platform))
+
+    problems = [p for p in (check(n) for n in names) if p]
+    if not problems:
+        return
+    if let_through(args, "a recording from another game side (" + "; ".join(problems) + ")"):
+        return
+    raise SystemExit("rt2_bench: REFUSED: " + "; ".join(problems) + f". Use the shared recording for {args.build}"
+                     f" (--moment {args.moment} without --name), or remake it from its source for this build; "
+                     "RT2_DIAGNOSE=<why> only for a deliberate cross-build check")
+
+
+class NoRecording(SystemExit):
+    """bring()'s refusal: no shared recording rid on any Linux rig (rt2_bench.py then records it: remade)"""
+
+    def __init__(self, rid, message):
+        super().__init__(message)
+        self.rid = rid
 
 
 def bring(host, rid, others):
-    """the newest generation of rid copied to host from a Linux rig with it; its name. None anywhere: refused,
-    with the record command (a run never records)"""
-    if not rt2_clips.windows(host):
-        sources = [(newest(s["have"], rid), s["host"]) for s in others
-                   if not rt2_clips.windows(s["host"]) and newest(s["have"], rid)]
-        if sources:
-            name, source = max(sources, key=lambda x: generation(x[0], rid))
-            started = time.monotonic()
-            say(f"rt2_bench: copying the shared recording {name} from {source} to {host}")
-            copy(source, host, name)
-            say(f"rt2_bench: copied in {time.monotonic() - started:.0f} s")
-            return name
-    raise SystemExit(f"rt2_bench: no shared recording {rid} on {host}" +
-                     ("" if rt2_clips.windows(host) else " or another Linux rig") +
-                     ": this game side has none yet. Record it once: rt2_bench.py record --moment ... --build ... "
-                     f"--host {host}" + (" --setting-off" if "-classic" in rid else ""))
+    """the newest generation of rid copied to host (a Linux rig or the VM) from a Linux rig with it; its name. None
+    anywhere: refused, with the record command (a run never records)"""
+    sources = [(newest(s["have"], rid), s["host"]) for s in others
+               if not rt2_clips.windows(s["host"]) and newest(s["have"], rid)]
+    if sources:
+        name, source = max(sources, key=lambda x: generation(x[0], rid))
+        say(f"rt2_bench: {host} lacks the shared recording {name}: copying it from {source}")
+        copy(source, host, f"shared/{name}")
+        return name
+    raise NoRecording(rid, f"rt2_bench: no shared recording {rid} on {host} or a Linux rig: this game side has "
+                           "none yet. Record it once: rt2_bench.py record --moment ... --build ... "
+                           + (" --setting-off" if "-classic" in rid else ""))
+
+
+def bring_exact(host, rid, others):
+    """the shared recording rid itself (that generation) copied to host from a Linux rig with it; refused where
+    none has it"""
+    sources = [s["host"] for s in others if not rt2_clips.windows(s["host"]) and rid in s["have"]]
+    if not sources:
+        raise SystemExit(f"rt2_bench: no shared recording {rid} on {host} or a Linux rig")
+    say(f"rt2_bench: {host} lacks the shared recording {rid}: copying it from {sources[0]}")
+    copy(sources[0], host, f"shared/{rid}")
 
 
 # ---------- files back to the Mac (bosgame: through the hops; no scp in the VM's path)
@@ -763,7 +1119,7 @@ def migrate(host, name, dry=False):
     builder = builder_of(host)
     platform = platform_of(host)
     source = inspect.getsource(game_key)
-    script = KEY_SCRIPT.format(source=source, platform=platform, excluded=GAME_SIDE_EXCLUDED, kept=GAME_SIDE_KEPT)
+    script = KEY_SCRIPT.format(source=source, platform=platform, excluded=NOT_RENDER_SIDE, kept=RENDER_SIDE_KEPT)
     key = ssh(builder, f"git -C {mirror} ls-tree -r {shlex.quote(meta['sha'])} | python3 -c {shlex.quote(script)}"
               ).strip()
     if not re.fullmatch(r"[0-9a-f]{12}", key):

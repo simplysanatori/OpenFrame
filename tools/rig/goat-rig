@@ -62,6 +62,10 @@ def hosts():
 DEFAULT_TARGETS = ["build/linux_x86_64/halo", "build/linux_x86_64/openh1.assets",
                    "build/linux_x86_64/prepared.records"]
 BUILD_SLOTS = 2
+# the replays' ninja targets and binaries: each binary's commit stamped beside it (<binary>.built-from) by the build
+# that made it, so rt2_bench.py can tell a replay built from another commit (goat-rig build <ref> alone builds the
+# game, not the replay) and rebuild it
+REPLAYS = {"linux_replay": "build/linux_x86_64/halo_replay", "windows_replay": "build/windows/halo_replay.exe"}
 # the multiplayer maps' scenario names (--map bloodgulch)
 STOCK_MAPS = {name: f"levels\\test\\{name}\\{name}" for name in (
     "beavercreek", "bloodgulch", "boardingaction", "carousel", "chillout", "damnation", "dangercanyon",
@@ -144,7 +148,10 @@ def gpu_locked(label, shared):
                     handle.truncate()
                     handle.close()
                 return
-            time.sleep(2)
+            # (every slot taken: said to an idle kept workbench replay holding one, which then gives it up,
+            # tools/rt2_bench_keep.py)
+            (LOCKS / "gpu-wanted").touch()
+            time.sleep(1)
 
 
 def git(*arguments, check=True, capture=True, cwd=None):
@@ -204,6 +211,11 @@ def build_env():
     return env
 
 
+def nvidia_rig():
+    """whether this machine's GPU is NVIDIA's (its kernel driver loaded): its builds carry the DLSS add-on"""
+    return Path("/proc/driver/nvidia/version").exists()
+
+
 def cmd_build(argv):
     parser = argparse.ArgumentParser(prog="goat-rig build")
     parser.add_argument("ref", help="a branch, a branch pushed to the mirror, pr/N or a sha")
@@ -235,6 +247,11 @@ def cmd_build(argv):
         if args.windows:
             options += windows_cross_options()
         options += shlex.split(args.configure)
+        # (an NVIDIA rig's Linux builds, and every Windows build (bosgame's GPU is NVIDIA's), always with the DLSS
+        # add-on: a recording made with Ray Reconstruction is replayed with it, and a build without it would replay
+        # it with our denoiser, unlike the player's picture)
+        if (args.windows or nvidia_rig()) and "--dlss" not in options:
+            options.append("--dlss")
         configured = tree / "build.ninja"
         stamp = tree / "build" / ".rig-configure"
         if not configured.exists() or not stamp.exists() or stamp.read_text() != " ".join(options):
@@ -247,6 +264,11 @@ def cmd_build(argv):
             stamp.parent.mkdir(parents=True, exist_ok=True)
             stamp.write_text(" ".join(options))
         targets = args.targets or (["windows"] if args.windows else DEFAULT_TARGETS)
+        # (configured --dlss: the DLSS module, its runtimes and license staged beside the binaries whatever the
+        # targets, so a game or a replay built alone never lacks them)
+        if "--dlss" in options:
+            targets = targets + [t for t in dlss_targets(tree, "windows" if args.windows else "linux_x86_64")
+                                 if t not in targets]
         start = time.monotonic()
         with build_slot():
             with open(tree / "build.log", "w") as log:
@@ -259,9 +281,30 @@ def cmd_build(argv):
             text = (tree / "build.log").read_text(errors="replace").splitlines()
             print("\n".join([line for line in text if "error:" in line or "FAILED" in line][:40] or text[-30:]))
             die(f"build of {args.ref} ({sha[:10]}) failed after {seconds:.0f} s: {tree / 'build.log'}", status=1)
+        for target, binary in REPLAYS.items():
+            if target in targets or binary in targets:
+                (tree / (binary + ".built-from")).write_text(sha + "\n")
     say(f"built {args.ref} ({sha[:10]}) in {seconds:.0f} s")
     print(tree / "build" / ("windows/halo.exe" if args.windows else "linux_x86_64/halo"))
     return tree, sha, seconds
+
+
+# the DLSS add-on's files beside a build's binaries (tools/vulkan_build.py's dlss_module and dlss_module_windows)
+DLSS_FILES = re.compile(r"^build (build/(?:linux_x86_64|windows)/(?:libopenh1_dlss\.so|openh1_dlss\.dll|"
+                        r"libnvidia-ngx-dlssd?\.so\.[0-9.]+|nvngx_dlssd?\.dll|NVIDIA-DLSS-LICENSE\.txt)):",
+                        re.MULTILINE)
+# (... a Windows build's, which go into bosgame's VM beside halo.exe and halo_replay.exe: every Windows build has them)
+WINDOWS_DLSS_FILES = ["openh1_dlss.dll", "nvngx_dlss.dll", "nvngx_dlssd.dll"]
+
+
+def dlss_targets(tree, folder):
+    """the ninja targets of the DLSS module, its runtimes and license beside build/<folder>'s binaries, read from
+    the tree's build.ninja (any commit's); refused where a tree configured --dlss builds no module there"""
+    files = [f for f in DLSS_FILES.findall((tree / "build.ninja").read_text()) if f.startswith(f"build/{folder}/")]
+    if not any(Path(f).name in ("libopenh1_dlss.so", "openh1_dlss.dll") for f in files):
+        die(f"{tree.name} was configured --dlss but builds no DLSS module in build/{folder} ({tree / 'configure.log'}):"
+            " its replay would draw a Ray Reconstruction recording with our denoiser", status=1)
+    return files
 
 
 def windows_cross_options():
@@ -519,11 +562,12 @@ def cmd_run(argv):
             if who:
                 die("the machine's owner is playing; not starting:", who, status=3)
             status = play(folder)
-    summary = collect(spec, args.keep)
-    summary.append(f"run {args.label}: {time.monotonic() - started:.0f} s, in {folder}")
+    summary, failed = collect(spec, args.keep)
+    summary.append(f"run {args.label}: {time.monotonic() - started:.0f} s, in {folder}" +
+                   (": FAILED (the render stream's error above)" if failed else ""))
     (folder / "summary.txt").write_text("\n".join(summary) + "\n")
     print("\n".join(summary))
-    sys.exit(status)
+    sys.exit(status or (1 if failed else 0))
 
 
 def free_port():
@@ -709,9 +753,10 @@ def to_png(path):
 
 
 def collect(spec, keep):
-    """logs, pictures (PNG) and video kept per instance; the rest of its folders removed; the summary"""
+    """logs, pictures (PNG) and video kept per instance; the rest of its folders removed; the summary, and whether
+    an instance's log shows a failure that fails the run (failed_signs)"""
     from concurrent.futures import ProcessPoolExecutor
-    lines = []
+    lines, failed = [], False
     for instance in spec["instances"]:
         run = Path(spec["folder"]) / instance["name"]
         result = json.loads((run / "result.json").read_text()) if (run / "result.json").exists() else {}
@@ -753,15 +798,25 @@ def collect(spec, keep):
             lines.append(f"    fatal assert: {line}")
         log = (run / "halo.log").read_text(errors="replace") if (run / "halo.log").exists() else ""
         lines += ["    " + line for line in failure_signs(log, spec.get("menu"))]
+        failed = failed or bool(failed_signs(log))
         lines.append(f"    {run}")
-    return lines
+    return lines, failed
+
+
+def failed_signs(log):
+    """the lines of a game's log that fail its run whatever it exited with: the render stream refused a record
+    (host_render_stream.c's "render stream: record ... error"; it decodes no more, so nothing is drawn from
+    there on while the game plays on); the Vulkan backend could no longer make an image or a buffer
+    (xgpu_vulkan_fail: the device's memory exhausted, what is missing left out of every picture after)"""
+    return re.findall(r"^.*error: render stream:.*$|^.*error: vulkan: .*the pictures from here on are wrong.*$", log,
+                      re.M)
 
 
 def failure_signs(log, menu=False):
     """the known failure signs in a game's halo.log, a few lines: the port's menus refused, pipelines the map's
     preparation missed, each map's preparation (from its shipped or own record, or walked), stalls that are not
     loads; with --menu, whether it stayed on the main menu's scene (the ui map) and nothing else loaded"""
-    lines = []
+    lines = [f"FAIL {line.strip()[:200]}" for line in failed_signs(log)[:3]]
     if "menus: not added" in log:
         lines.append("FAIL menus: not added (the port's menus refused; the game's own are up)")
     elif "bitmaps added to the map's" in log:
@@ -831,7 +886,7 @@ BOSGAME = os.environ.get("GOAT_RIG_BOSGAME", "bosgame.fabric")
 BOSGAME_BUILDER = "omarchy"
 # what the Windows build's folder in the VM needs (ci_build.py's package, less the licences)
 WINDOWS_FILES = ["halo.exe", "SDL3.dll", "openh1.assets", "prepared.records", "brokers.txt", "masters.txt",
-                 "relays.txt"]
+                 "relays.txt", *WINDOWS_DLSS_FILES]
 # the run's settings in the VM (winvm's run.ps1 adds HALO_DATA_ROOT, HALO_NET_ADDRESS=127.0.0.1, the dummy audio
 # driver, a 1280x720 window, HALO_GPU_STATS and no vsync): muted, loopback only, port 25150, no updates or services
 BOSGAME_ENV = {
@@ -984,7 +1039,7 @@ def cmd_bosgame(argv):
         "pictures": pictures, "build_seconds": round(build_seconds), "run_seconds": round(run_seconds),
         "vm_run": found.group(1)}, indent=1))
     print("\n".join(lines), flush=True)
-    sys.exit(0 if exit_text == "0" else 1)
+    sys.exit(0 if exit_text == "0" and not failed_signs(log) else 1)
 
 
 # ---------- fetch, clean, status, remote

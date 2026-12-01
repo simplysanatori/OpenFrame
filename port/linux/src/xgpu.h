@@ -218,14 +218,31 @@ lighting's world position). Without the bits the draw is as it was */
 #define XGPU_RT_REFLECTION_MODEL 2u
 #define XGPU_RT_REFLECTION_MIRROR 3u
 /* (water: level, so a ray its waves turn below the horizon would meet the
-water itself, and keeps the cube map's lower half, as the game drew it) */
+water itself: without the light pass it keeps the cube map's lower half, as
+the game drew it; with the pass, glass's own mirror ray, its z mirrored up,
+xgpu_spirv.c's glass_layer_words) */
 #define XGPU_RT_REFLECTION_WATER 4u
+/* (glass with the ray-traced lighting, the level's and an object's, a
+dynamic mirror's among them (no mirror's window is drawn): its texel its
+own mirror ray's, traced from its own surface just before it is drawn,
+xgpu_spirv.c's glass_layer_words, lt/indirect.glsl's GLASS; the level's
+glass of a recording made before this class, MIRROR, the same with the
+pass on) */
+#define XGPU_RT_REFLECTION_GLASS 5u
+/* (the level's water's refraction with the ray-traced lighting: a pass of
+the water's reflection pass's stages drawn first, before its own passes,
+whose texel is the screen as it was just before it, at the point the
+pixel's eye ray, bent by the rippled surface by Snell's law, meets under
+it (xgpu_spirv.c's water_refraction; the screen's and the depth's copies:
+xgpu_vulkan_stream.c's refraction_textures). Unhandled (the pass off), its
+draw blends to nothing, as the game sends it) */
+#define XGPU_RT_REFLECTION_REFRACTION 6u
 #define XGPU_RT_REFLECTION_OF(texture_modes) \
 	(((unsigned long)(texture_modes) & XGPU_TEXTURE_MODES_RT_REFLECTION) >> XGPU_TEXTURE_MODES_RT_REFLECTION_SHIFT)
 /* (its class's vertices are in the world) */
 #define XGPU_RT_REFLECTION_WORLD_VERTICES(reflection) \
 	((reflection) == XGPU_RT_REFLECTION_STRUCTURE || (reflection) == XGPU_RT_REFLECTION_MIRROR || \
-	(reflection) == XGPU_RT_REFLECTION_WATER)
+	(reflection) == XGPU_RT_REFLECTION_WATER || (reflection) == XGPU_RT_REFLECTION_REFRACTION)
 /* (the stages' own bits) */
 #define XGPU_TEXTURE_MODES_STAGES 0x000fffffu
 /* display.soft_particles: a first-person weapon's effect drawn over the
@@ -636,7 +653,36 @@ enum
 {
 	XGPU_DYNAMIC_LIGHTS_ENVIRONMENT = 1,
 	XGPU_DYNAMIC_LIGHTS_MODEL,
+	/* the ray-traced lighting's light grid (XGPU_LT_GRID_*): a transparent
+	draw of the 3D view that reflects light (alpha blended, no emitter's or
+	reflection's tag: xgpu_manifest.c's xgpu_draw_lt_grid), its colour the
+	light there times its own, in place of the light its texture assumes
+	(none of the enhanced dynamic lights' own: not "lit by the dynamic
+	lights" anywhere else) */
+	XGPU_DYNAMIC_LIGHTS_GRID,
+	/* ... a draw the game left unlit for it (HALO_HDR_KIND_LIT: a particle,
+	a detail object), any blend, its colour (v0's rgb) its own: the light
+	there multiplies it as the classic light did */
+	XGPU_DYNAMIC_LIGHTS_GRID_LIT,
 };
+
+/* the ray-traced lighting's light grid (xgpu_vulkan_lt_indirect.c,
+lt/indirect.glsl's GRID; read by xgpu_spirv.c's lt_grid_light): the light
+at points of the view's frustum, cells ("froxels") WIDTH x HEIGHT across
+the view's window and DEPTH slices of its view distance (the distance along
+its axis, 1 / gl_FragCoord.w), spaced evenly in its logarithm from the
+camera's near clip to its far one. A cell holds the irradiance a plane there
+has, over its normal n, as E(n) ~ e0 + e1 . n (e1 of the luminance, the
+colour e0's): e0 the mean over every n (a particle's light, a medium's
+in-scattering), e1 its first moment. An RGBA32F image twice WIDTH wide, the
+slices one above the other (HEIGHT rows each): a cell's (e0, 1: a grid's
+cell, the stand-in's 0) at x, its (e1, the frames counted) at x + WIDTH;
+then one row of the view: texel 0 its window's corners in its target's
+pixels, texel 1 the near and far clip */
+#define XGPU_LT_GRID_WIDTH 160
+#define XGPU_LT_GRID_HEIGHT 90
+#define XGPU_LT_GRID_DEPTH 64
+#define XGPU_LT_GRID_ROWS (XGPU_LT_GRID_HEIGHT * XGPU_LT_GRID_DEPTH + 1)
 
 /* the uniform block, as std140 lays it out: [0] the grid's middle (the
 camera) and the light count, [1] each axis's cells a doubling of the offset

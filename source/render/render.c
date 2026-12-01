@@ -99,6 +99,8 @@ symbols in this file:
 #include "royale_beam.h" /* port: port/linux/game/royale_beam.c */
 #include "royale_fx.h" /* port: port/linux/game/royale_fx.c */
 #include "projectile_muzzle.h" /* port: port/linux/game/projectile_muzzle.c */
+#include "galaxy_sky.h" /* port: port/linux/game/galaxy_sky.c */
+#include "lt_lights.h" /* port: port/linux/game/lt_lights.c, the ray-traced lighting on */
 
 #ifdef HALO_VR
 #include "../../port/linux/src/vr.h"
@@ -429,6 +431,24 @@ struct rendered_cluster *rendered_cluster_get(
 	return &render.rendered_clusters[rendered_cluster_index];
 }
 
+/* port: the view vector (one unit along the view's axis) through a point
+of the screen (-1 to 1, x right, y down) as the raster's projection draws
+it: Direct3D's clip position from projection_matrix (x by [0][0] plus z by
+[2][0], y alike, w -z) inverted, which render_camera_view_to_screen agrees
+with. render_camera_screen_to_view takes the projection's offsets ([2][0],
+[2][1]: an off-centre frustum, a split screen's window within its safe
+frame) with the other sign, so the world pre-pass's camera (the ray-traced
+lighting's) is made here */
+static void render_light_pass_view(
+	struct render_frustum const *frustum,
+	real_point2d const *screen_point,
+	real_vector3d *view_vector)
+{
+	view_vector->n[0] = (screen_point->n[0] + frustum->projection_matrix[2][0]) / frustum->projection_matrix[0][0];
+	view_vector->n[1] = (frustum->projection_matrix[2][1] - screen_point->n[1]) / frustum->projection_matrix[1][1];
+	view_vector->n[2] = -1.0f;
+}
+
 static void render_window(
 	short local_player_index,
 	const struct render_camera *camera,
@@ -451,6 +471,9 @@ static void render_window(
 	render.local_player_index = local_player_index;
 	render.camera = *camera;
 	render.frustum = *frustum;
+	/* port: the menu galaxy turns with the main view (port/linux/game/galaxy_sky.c) */
+	if (rasterizer_target == _render_target_primary)
+		galaxy_sky_camera(camera);
 	parameters.camera = *rasterizer_camera;
 	parameters.frustum = *rasterizer_frustum;
 	parameters.rasterizer_target = rasterizer_target;
@@ -557,7 +580,7 @@ static void render_window(
 			and its change a unit of the screen's x and y */
 			screen_point.x = 0.0f;
 			screen_point.y = 0.0f;
-			render_camera_screen_to_view(&parameters.camera, &parameters.frustum, &screen_point, &view_vector);
+			render_light_pass_view(&parameters.frustum, &screen_point, &view_vector);
 			matrix4x3_transform_vector(&parameters.frustum.view_to_world, &view_vector, &middle);
 			pass_camera[1][0] = middle.i;
 			pass_camera[1][1] = middle.j;
@@ -567,7 +590,7 @@ static void render_window(
 			{
 				screen_point.x = axis == 0 ? 1.0f : 0.0f;
 				screen_point.y = axis == 1 ? 1.0f : 0.0f;
-				render_camera_screen_to_view(&parameters.camera, &parameters.frustum, &screen_point, &view_vector);
+				render_light_pass_view(&parameters.frustum, &screen_point, &view_vector);
 				matrix4x3_transform_vector(&parameters.frustum.view_to_world, &view_vector, &step);
 				pass_camera[2 + axis][0] = step.i - middle.i;
 				pass_camera[2 + axis][1] = step.j - middle.j;
@@ -583,6 +606,8 @@ static void render_window(
 				render_enumerate_models();
 				structure_render_preprocess();
 				structure_render_lightmaps();
+				/* port: the material pass (structure_render.h) */
+				structure_render_materials();
 				render_world_ao_prepass = FALSE;
 				world_ao_prepass_end(
 					parameters.camera.viewport_bounds.x0,
@@ -600,6 +625,11 @@ static void render_window(
 			structure_render_preprocess();
 		}
 		structure_render_lightmaps();
+		/* port: the material pass (structure_render.h) where the walk is
+		the pre-pass's too (the backend draws its draws in the pre-pass
+		alone, never as the surfaces') */
+		if (world_ao_walked)
+			structure_render_materials();
 		/* port: (the walk drawn as the pre-pass's, then again as the
 		surfaces': above) */
 		if (world_ao_walked)
@@ -617,6 +647,7 @@ static void render_window(
 				render_objects();
 				render_enumerate_models();
 				structure_render_lightmaps();
+				structure_render_materials(); /* port: (structure_render.h) */
 				render_world_ao_again = FALSE;
 				render_world_ao_prepass = FALSE;
 			}
@@ -1021,6 +1052,7 @@ static void render_player_frame(
 	frame draws one, below (not the VR mode's eyes'). The scope's mono
 	pipelines have an enumeration of their own. */
 	if (render_enumerate_begin(main_get_window_count() == 1 && !render_link_pass /* port: (spartan_link.c) */
+			&& !lt_lights_pass_on() /* port: (no mirror's window: below) */
 #ifdef HALO_VR
 			&& !render_vr_eye_pass && !render_vr_scope_pass, render_vr_scope_pass
 #else
@@ -1051,6 +1083,10 @@ static void render_player_frame(
 		halo_loading_ready();
 
 	if (main_get_window_count() == 1 && !render_link_pass /* port: (spartan_link.c) */
+		/* port: with the ray-traced lighting a dynamic mirror is a perfect
+		specular surface whose reflection is traced (the material record's
+		dynamic mirror bit, world_rt_game.c), so no mirror's window is drawn */
+		&& !lt_lights_pass_on()
 #ifdef HALO_VR
 		/* (a mirror's view would need the eyes' mirrored too; the scope's
 		has none) */
