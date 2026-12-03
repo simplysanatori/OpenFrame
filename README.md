@@ -64,7 +64,7 @@ Other installers (copy your maps into `~/.local/share/OpenFrame/maps` first):
 | Left grip, swing and let go | Throw a grenade |
 | Both grips, held | Recentre |
 
-The added features and left-handed play are in **Settings > CONTROLS > VR SETUP**. [All controls](docs/CONTROLS.md).
+The added features and left-handed play are in **VR SETUP**: press **Menu** (right controller) in a game and pick **VR SETUP**, or go to **Settings > CONTROLS > VR SETUP**. [All controls](docs/CONTROLS.md).
 
 ## Update
 

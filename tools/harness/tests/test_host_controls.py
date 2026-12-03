@@ -235,7 +235,8 @@ def test_pause_host_rows_are_player_ones():
     # (every host row of both pause screens takes one of those actions)
     for name in ("pause.xml", "pause_campaign.xml"):
         for item in re.findall(r"<item [^>]*>", read(f"port/assets/menus/screens/{name}")):
-            if 'if="pause.' in item:
+            # (OpenFrame's VR SETUP, in the headset, is every player's: no host row)
+            if 'if="pause.' in item and 'if="pause.vr_setup"' not in item:
                 assert re.search(r'do="(open host controls|pause end game|pause chapters)"', item), item
 
 

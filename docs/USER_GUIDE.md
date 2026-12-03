@@ -45,7 +45,7 @@ Sit or stand as you mean to play when the loading picture fades: the game recent
 
 ## Settings
 
-Most settings are in the headset: **Settings > CONTROLS > VR SETUP**, in the CONTROLLER section. It appears while the game plays in VR, and also at the foot of the player profile menu. Its pages are **DISPLAY...**, **HUD...**, **PLAYER...**, **MOVEMENT AND COMFORT...** and **HANDS AND WEAPONS...**. The HUD page opens **HUD LAYOUT...**, with sliders to bring the corners in and to move or resize each one. MOVEMENT AND COMFORT opens **GESTURES...**. CROUCH and CROUCH WALK are just below VR SETUP on the CONTROLS tab.
+Most settings are in the headset, in **VR SETUP**. In a game, press **Menu** on the right controller and pick **VR SETUP**, under SETTINGS. It is also at **Settings > CONTROLS > VR SETUP**, in the CONTROLLER section, and at the foot of the player profile menu. It appears while the game plays in VR. Its pages are **DISPLAY...**, **HUD...**, **PLAYER...**, **MOVEMENT AND COMFORT...** and **HANDS AND WEAPONS...**. The HUD page opens **HUD LAYOUT...**, with sliders to bring the corners in and to move or resize each one. MOVEMENT AND COMFORT opens **GESTURES...**. CROUCH and CROUCH WALK are just below VR SETUP on the CONTROLS tab.
 
 Everything is also in `~/.local/share/OpenFrame/config.toml`, with a comment on each line. A line commented out follows the default. A comment is written when its setting first goes into the file, and an update does not rewrite it. Every setting has a `HALO_*` environment variable too, which wins over the file. The ones that matter most on the Frame:
 

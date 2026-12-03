@@ -81,6 +81,7 @@ int xgpu_backend_gpu_count(void);
 int xgpu_backend_gpus(int index, const char **value, const char **name);
 /* (sdl_platform.h's PLATFORM_VRR_*) */
 int platform_vrr_detected(void);
+int halo_vr_running(void);
 
 /* the game's network server (this machine hosts: network_game_globals.c) */
 void *global_network_game_server_get(void);
@@ -128,10 +129,11 @@ adds to */
 #define CAMPAIGN_PAUSE_SCREEN "ui\\shell\\solo_game\\pause_game\\pause_game"
 /* the campaign's split screen pause screen, which shares its box */
 #define CAMPAIGN_PAUSE_SPLIT_SCREEN "ui\\shell\\solo_game\\pause_game\\pause_game_split_screen"
-/* the tags pause_patch or pause_campaign_patch adds: three buttons at most
-and their texts (SETTINGS; HOST CONTROLS, END GAME or CHAPTERS; network
-co-op's FRIENDLY FIRE, and its host's HOST CONTROLS) */
-#define PAUSE_PATCH_TAGS 6
+/* the tags pause_patch or pause_campaign_patch adds: four buttons at most
+and their texts (SETTINGS; OpenFrame's VR SETUP in the headset; HOST
+CONTROLS, END GAME or CHAPTERS; network co-op's FRIENDLY FIRE, and its
+host's HOST CONTROLS) */
+#define PAUSE_PATCH_TAGS 8
 /* what a frame of ui.map's is drawn as in a game map, which has not got it */
 #define BLANK_PNG "ce/port/blank__0.png"
 #define UI_WIDGET_DEFINITION_TAG 'DeLa'
@@ -3208,6 +3210,9 @@ issue 596), here and in the campaign's pause menu. */
 #define PAUSE_HOST_CONTROLS_SCREEN "main_menu/host_controls/host_controls_screen"
 /* (Basic Training's chapters: tools/port_settings.py's _training) */
 #define PAUSE_TRAINING_SCREEN "main_menu/training/training_screen"
+/* (OpenFrame) the pause menu's VR SETUP, while the game plays in the headset:
+Settings' CONTROLS tab's VR SETUP hub */
+#define PAUSE_VR_SETUP_SCREEN "main_menu/settings_select/player_setup/player_profile_edit/vr_setup/vr_setup_screen"
 #define PAUSE_BUTTON_SPACING 35
 /* the port's box's frames (pause/pausebox_*: tools/port_settings.py's
 pause_box_height), one for each number of rows from this, and its layout:
@@ -3350,11 +3355,12 @@ static long pause_list_patch(struct cache_file_tag_instance *instances, struct u
 	struct ui_widget_child_reference *grown;
 	struct ui_widget_definition const *model = tag_get(UI_WIDGET_DEFINITION_TAG, children[quit].widget_tag.index);
 	long settings_widget = widget_named(PAUSE_SETTINGS_SCREEN);
+	long vr_setup_widget = halo_vr_running() ? widget_named(PAUSE_VR_SETUP_SCREEN) : NONE;
 	short spacing = count >= 2 ? (short)(children[count - 1].vertical_offset - children[count - 2].vertical_offset) :
 		PAUSE_BUTTON_SPACING;
-	char const *names[3];
-	void *buttons[3];
-	long tags[3];
+	char const *names[4];
+	void *buttons[4];
+	long tags[4];
 
 	view.host = host;
 	view.coop = build.coop;
@@ -3368,6 +3374,7 @@ static long pause_list_patch(struct cache_file_tag_instance *instances, struct u
 	rows = network_host_controls_pause_rows_for(&view);
 	for (child = 0; child < NUMBER_OF_HOST_CONTROLS_PAUSE_ROWS; child++)
 		added += TEST_FLAG(rows, child) ? 1 : 0;
+	added += vr_setup_widget != NONE ? 1 : 0;
 	if (added > (long)NUMBEROF(names))
 		return 0;
 	grown = allocate((count + added) * sizeof(struct ui_widget_child_reference));
@@ -3378,6 +3385,13 @@ static long pause_list_patch(struct cache_file_tag_instance *instances, struct u
 	buttons[0] = pause_button(instances, model, names[0], "SETTINGS",
 		function_index("port settings begin", "pause", 0), build.widget_tags[settings_widget], NULL, NONE);
 	added = 1;
+	if (vr_setup_widget != NONE)
+	{
+		names[added] = "pause/vr_setup_button";
+		tags[added] = next_tag();
+		buttons[added++] = pause_button(instances, model, "pause/vr_setup_button", "VR SETUP",
+			function_index("port settings begin", "pause", 0), build.widget_tags[vr_setup_widget], NULL, NONE);
+	}
 	if (TEST_FLAG(rows, _host_controls_pause_friendly_fire))
 	{
 		names[added] = "pause/friendly_fire_button";

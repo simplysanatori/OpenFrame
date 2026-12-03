@@ -63,6 +63,7 @@ void menu_tags_background_set(long tag_index, long background_tag_index);
 long menu_tags_flags(long tag_index);
 short menu_tags_legend_growth(long legends_tag);
 unsigned long menu_tags_pause_rows(short local_player_index);
+int halo_vr_running(void);
 int halo_keyboard_prompts(void);
 boolean config_boolean(char const *name);
 struct widget_instance *ui_widget_port_add_child(struct widget_instance *parent, long tag_index,
@@ -409,6 +410,11 @@ static struct screen_action const screen_actions[] =
 	{ "lobby fix", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_coop },
 	{ "open settings", NULL, NULL, "port settings begin", NULL,
 		"main_menu/settings_select/player_setup/player_profile_edit/video_settings/video_settings_screen", NULL },
+	/* (OpenFrame: the pause menu's VR SETUP, while the game plays in the
+	headset: Settings' CONTROLS tab's VR SETUP hub, opened straight from
+	the pause menu, the profile's settings begun as SETTINGS does) */
+	{ "open vr setup", NULL, NULL, "port settings begin", NULL,
+		"main_menu/settings_select/player_setup/player_profile_edit/vr_setup/vr_setup_screen", NULL },
 	{ "open training", NULL, NULL, NULL, NULL, "main_menu/training/training_screen", NULL },
 	/* (the quit question, as QUIT and B on the main menu open it, and its OK:
 	screens/quit.xml) */
@@ -611,6 +617,7 @@ static struct screen_action const screen_actions[] =
 static char const *const screen_action_names[] =
 {
 	"open campaign", "open solo", "open multiplayer", "open coop", "open host", "open host coop", "open settings",
+	"open vr setup",
 	"coop host", "coop join", "coop split", "coop host friends", "coop host anyone", "coop host invite", "coop fix",
 	"coop join link", "lobby fix",
 	"open training", "quit", "quit game", "back", "edit save", "edit discard", "search next", "search clear", "browser back", "browser host", "browser tab all",
@@ -676,7 +683,7 @@ static char const *const screen_binding_names[] =
 	"lobby.friend", "lobby.friend.where", "lobby.friends.said", "lobby.map.picture", "lobby.description",
 	"lobby.where", "lobby.author", "lobby.lineup", "lobby.lineup.names", "add.count", "add.title", "add.profile", "add.color", "add.help",
 	"add.done", "pause.friendly_fire", "pause.host_controls", "pause.end_game",
-	"pause.chapters", "stick.left", "stick.right", "stick.left.drift", "stick.right.drift",
+	"pause.chapters", "pause.vr_setup", "stick.left", "stick.right", "stick.left.drift", "stick.right.drift",
 	"benchmark.failure", "benchmark.verdict", "benchmark.held", "benchmark.pacing",
 	"benchmark.settings", "benchmark.gpu", "benchmark.cpu", "benchmark.file", "benchmark.scenario", "benchmark.player",
 	"benchmark.goat", "benchmark.stock",
@@ -808,7 +815,8 @@ static int screen_value(void *context, char const *name, char *value, unsigned l
 				"FRIENDLY FIRE OFF");
 		else if ((!strcmp(name, "pause.host_controls") && TEST_FLAG(rows, _host_controls_pause_host_controls)) ||
 			(!strcmp(name, "pause.end_game") && TEST_FLAG(rows, _host_controls_pause_end_game)) ||
-			(!strcmp(name, "pause.chapters") && TEST_FLAG(rows, _host_controls_pause_chapters)))
+			(!strcmp(name, "pause.chapters") && TEST_FLAG(rows, _host_controls_pause_chapters)) ||
+			(!strcmp(name, "pause.vr_setup") && halo_vr_running()))
 		{
 			snprintf(value, size, "yes");
 		}

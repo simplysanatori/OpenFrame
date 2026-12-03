@@ -376,6 +376,7 @@ item uses the next of its `<hint>`s. The bindings are listed in
 | `{browser.fix}` | The co-op list's: its empty list's fix's words (`TURN IT ON`, `RETRY`, `SHOW THEM`, `HOST CO-OP`; refilled each frame); none while it lists a game, or elsewhere |
 | `{coop.listing}`, `{coop.link}`, `{coop.problem}`, `{coop.fix}` | A network co-op game's host's lobby: who can join and see it (`FRIENDS CAN JOIN: 3 friends online see it.`), the invite link (its start), what keeps people from finding it in plain words (`Internet play is off, so only players on your network can join.`) and its fix's words; none for anyone else |
 | `{pause.friendly_fire}` | Network co-op's FRIENDLY FIRE row's words, `FRIENDLY FIRE ON` or `OFF` (this machine's choice); none elsewhere |
+| `{pause.vr_setup}` | (for `if`s, OpenFrame) the pause menu's VR SETUP: while the game plays in the headset |
 | `{pause.host_controls}`, `{pause.end_game}`, `{pause.chapters}` | (for `if`s) the pause menu's HOST CONTROLS (a network game's host's), END GAME (the host of a game of this machine alone) and CHAPTERS (Basic Training's), as `menu_tags.c` adds them to the map's; the host machine's first local player's alone (split screen's player 1: the screen's own player), an admin's too |
 | `{stick.left}`, `{stick.right}`, `{stick.left.drift}`, `{stick.right.drift}` | Stick Test's: a stick's reading, raw \| after the dead zones (`12,-3 \| 0,0`; `NO CONTROLLER` without one), and its drift at rest (`4%`; none without a controller) |
 | `{profile.title}` | Select Profile's chosen row: its profile's name, or `Create New Player Profile` on the row that makes one |
@@ -429,6 +430,7 @@ sounds and the fades are the game's.
 | `coop fix`, `coop join link` | The co-op list's: its empty list's fix (HOST CO-OP's: `coop host`); Join by Link |
 | `lobby fix` | The lobby's fix of what keeps people from finding a co-op game (`coop.fix`) |
 | `open settings` | Settings, as the main menu's SETTINGS opens it |
+| `open vr setup` | (OpenFrame) VR Setup, Settings' CONTROLS tab's hub, as the pause menu's VR SETUP opens it (the profile's settings begun as SETTINGS does) |
 | `open training` | The VR tutorial (Basic Training's chapters) |
 | `quit` | The quit question, as the main menu's QUIT and B open it |
 | `quit game` | The game quit (the quit question's OK) |
@@ -1040,9 +1042,10 @@ They look as the map's do as the port has patched them (`menu_tags.c`'s
 `pause_patch` and `pause_campaign_patch`), drawn with the same pictures,
 fonts and the map's legend row, and have the same rows and actions:
 
-- multiplayer: RESUME GAME, SETTINGS, the host's HOST CONTROLS, END GAME or
-  CHAPTERS, LEAVE GAME;
-- campaign: RESUME GAME, SETTINGS, network co-op's FRIENDLY FIRE and its
+- multiplayer: RESUME GAME, SETTINGS, VR SETUP (OpenFrame, in the headset), the
+  host's HOST CONTROLS, END GAME or CHAPTERS, LEAVE GAME;
+- campaign: RESUME GAME, SETTINGS, VR SETUP (OpenFrame, in the headset),
+  network co-op's FRIENDLY FIRE and its
   host's HOST CONTROLS, REVERT TO SAVED, RESTART LEVEL, SAVE AND QUIT, and
   the mission objectives beside them.
 
