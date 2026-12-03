@@ -12,9 +12,9 @@ stick, your body's shadow, the hands keeping their angle on a vehicle's
 controls, smooth turning in a vehicle's seat, blood layers, and the grenade
 in the hand at the size it is thrown at.
 
-The VR Setup menu (Settings > CONTROLS tab > VR SETUP, in the CONTROLLER
-section; also at the foot of the player profile menu) is a tree of pages of
-one purpose each:
+The VR Setup menu (the pause menu's VR SETUP; Settings > CONTROLS tab > VR
+SETUP, in the CONTROLLER section; also at the foot of the player profile
+menu) is a tree of pages of one purpose each:
 
 - VR SETUP: AIM, GAMEPAD VIEW, then DISPLAY..., HUD..., PLAYER..., MOVEMENT
   AND COMFORT..., HANDS AND WEAPONS...
